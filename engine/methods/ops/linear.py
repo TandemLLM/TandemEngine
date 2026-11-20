@@ -5,7 +5,8 @@
                                        loader could not fuse them (EXL3 members at different bit widths)
 
 The step takes rows of any leading shape (x [..., K] -> [..., N]): the rows flattened (made contiguous where they
-are not), each product on them, viewed back. Its properties are the weakest of its products'."""
+are not), each product on them, viewed back. Its properties are the weakest of its products'. `f32`: the products
+asked for fp32 out (a router's scores)."""
 
 from __future__ import annotations
 
@@ -20,10 +21,10 @@ from engine.methods.ops.registry import register
 class Linear(Op):
     name = "linear"
 
-    def __init__(self, w=None, formats=(), parts=(), label: str = ""):
+    def __init__(self, w=None, formats=(), parts=(), label: str = "", f32: bool = False):
         if (w is None) == (not parts):
             raise ValueError("a linear takes one weight or its parts")
-        self.w, self.parts, self.formats, self.label = w, tuple(parts), tuple(formats), label
+        self.w, self.parts, self.formats, self.label, self.f32 = w, tuple(parts), tuple(formats), label, bool(f32)
 
     def weights(self) -> dict:
         if self.w is not None:
@@ -44,11 +45,11 @@ class Linear(Op):
             x2 = x.reshape(-1, x.shape[-1])
             if not x2.is_contiguous():
                 x2 = x2.contiguous()
-            y = prods[0](x2, out) if one else torch.cat([p(x2) for p in prods], -1)
+            y = prods[0](x2, out, self.f32) if one else torch.cat([p(x2, None, self.f32) for p in prods], -1)
             return y.view(*lead, y.shape[-1])
         props = prods[0].props
         for p in prods[1:]:
             props = props.weakest(p.props)
         return [Step(self.name, f"{self.name}/{regime}", run, props,
                      launches=tuple(x for p in prods for x in p.launches),
-                     scalars={"label": self.label, "products": [p.scalars for p in prods]})]
+                     scalars={"label": self.label, "f32": self.f32, "products": [p.scalars for p in prods]})]

@@ -1,0 +1,176 @@
+"""`attn.gqa`: full causal attention with grouped KV heads (ENG-498, R27; design 3.3, D52).
+
+    AttnGQA(layer, qkv, out, heads, kv_heads, head_dim, q_norm, k_norm, cos, sin, eps, group, kv_fp8=False,
+            staging=None, pos_col="pos", slot_col="slot", bufs_key=None, dtype=bf16)
+
+The kernels are the family's group, handed in (D52; the groups of LFM2.5, Flint and Ornith are one pattern whose bits
+R37 compares before any merge):
+
+    group.prep(qkv, pos, slot, qw, kw, cos, sin, kc, vc, hq, hk, eps) -> q   query heads normed and rotated; key heads
+                                         the same and value heads as they are, into the caches at `slot`
+    group.rows(q, kc, vc, ctl, anc, cls, bufs=, out=[, ks=, vs=])           a block's rows: each row's visible keys
+                                         (`ctl`) and its ancestors in the block (`anc`), split partials combined in
+                                         order: one program a row and KV head (block-invariant, R)
+    group.class_of(rows, cap)            the call's attention class (programs a row spreads over; never a row's bits)
+    group.chunk(qh, k, v) -> o | None    the library's fused attention with the KV heads as they are, None where the
+                                         device refuses it; a chunk then takes SDPA on the heads repeated, with the
+                                         lower-right causal mask (G: its bits depend on the chunk's rows)
+    group.quant, group.dequant_cat       an e4m3 cache's coding (default tools/kv_fp8 `kv_quant2`, `kv_dequant_cat`)
+
+Its steps: q|k|v once over every lane's rows (a `linear`); the core a lane at a time on its own rows and caches; the
+output projection once. With `kv_fp8` the rows' K and V go through `staging` (fixed rows a graph holds: `kst`, `vst`
+[kv heads, 33, head_dim], `kix` their row index) and are coded into the cache at their slots; a chunk attends to its
+own rows as computed and to the cached ones decoded, then codes its rows.
+
+State: views "k.<layer>", "v.<layer>" [kv heads, rows, head_dim] (bf16, or uint8 codes), with `kv_fp8` their scales
+"ks.<layer>", "vs.<layer>" [kv heads, rows] fp32, in that order.
+"""
+
+from __future__ import annotations
+
+import torch
+import torch.nn.functional as F
+
+from engine.methods.ops.base import ROWS, Op, Props, StateDecl, Step, View, check_regime, composite
+from engine.methods.ops.registry import register
+
+
+@register
+class AttnGQA(Op):
+    name = "attn.gqa"
+    stateful = True
+
+    def __init__(self, layer: int, qkv, out, heads: int, kv_heads: int, head_dim: int, q_norm, k_norm, cos, sin,
+                 eps: float, group, kv_fp8: bool = False, staging=None, pos_col: str = "pos", slot_col: str = "slot",
+                 bufs_key=None, dtype=torch.bfloat16):
+        if heads % kv_heads:
+            raise ValueError(f"{heads} query heads over {kv_heads} KV heads")
+        if kv_fp8 and staging is None:
+            raise ValueError("an e4m3 cache needs its staging rows")
+        self.layer, self.qkv, self.out = int(layer), qkv, out
+        self.hq, self.hk, self.D, self.eps = int(heads), int(kv_heads), int(head_dim), eps
+        self.qw, self.kw, self.cos, self.sin, self.G = q_norm, k_norm, cos, sin, group
+        self.fp8, self.staging, self.pos_col, self.slot_col = bool(kv_fp8), staging, pos_col, slot_col
+        self.bufs_key, self.dtype = bufs_key, dtype
+        li = self.layer
+        self.k, self.v, self.ks, self.vs = f"k.{li}", f"v.{li}", f"ks.{li}", f"vs.{li}"
+        self.cls_key = "attn"
+
+    def weights(self) -> dict:
+        out = {"q_norm": self.qw, "k_norm": self.kw}
+        out.update({f"qkv.{k}": v for k, v in self.qkv.weights().items()})
+        out.update({f"out.{k}": v for k, v in self.out.weights().items()})
+        return out
+
+    def state(self, cap: int) -> StateDecl:
+        dt = torch.uint8 if self.fp8 else self.dtype
+        views = (View(self.k, (self.hk, ROWS, self.D), dt), View(self.v, (self.hk, ROWS, self.D), dt))
+        if self.fp8:
+            views += (View(self.ks, (self.hk, ROWS), torch.float32), View(self.vs, (self.hk, ROWS), torch.float32))
+        return StateDecl(views=views)
+
+    def columns(self) -> tuple:
+        return (self.pos_col, self.slot_col, "ctl", "anc")
+
+    def ctx_class(self, rows: int, cap: int) -> int:
+        return self.G.class_of(rows, cap)
+
+    def _quant(self):
+        q = getattr(self.G, "quant", None)
+        if q is None:
+            from tools import kv_fp8
+            q = kv_fp8.kv_quant2
+        return q
+
+    def _dequant_cat(self):
+        q = getattr(self.G, "dequant_cat", None)
+        if q is None:
+            from tools import kv_fp8
+            q = kv_fp8.kv_dequant_cat
+        return q
+
+    # ------------------------------------------------------------------ rows: a decode step, a block, a joint pass
+    def _core(self, ctx, qkv, o):
+        G, Hq, Hk, eps = self.G, self.hq, self.hk, self.eps
+        for p in ctx.parts:
+            d, st, r = p.d, p.state, p.sl
+            ns = p.cls.get(self.cls_key) if getattr(p, "cls", None) else None
+            if ns is None:
+                ns = G.class_of(st.length + p.M, st.cap)
+            bufs = p.rb.setdefault("attn", {}).setdefault(ns if self.bufs_key is None else self.bufs_key, {})
+            kc, vc = st[self.k], st[self.v]
+            if self.fp8:
+                S = self.staging
+                ks, vs = st[self.ks], st[self.vs]
+                q = G.prep(qkv[r], d[self.pos_col], S.kix[:p.M], self.qw, self.kw, self.cos, self.sin, S.kst, S.vst,
+                           Hq, Hk, eps)
+                self._quant()(S.kst, S.vst, S.kix[:p.M], kc, ks, vc, vs, d[self.slot_col])
+                G.rows(q, kc, vc, d["ctl"], d["anc"], ns, bufs=bufs, out=o[r], ks=ks, vs=vs)
+                continue
+            q = G.prep(qkv[r], d[self.pos_col], d[self.slot_col], self.qw, self.kw, self.cos, self.sin, kc, vc,
+                       Hq, Hk, eps)
+            G.rows(q, kc, vc, d["ctl"], d["anc"], ns, bufs=bufs, out=o[r])
+
+    def _rows(self, regime, device, rows):
+        qkv_s = self.qkv.bind(regime, device, rows)[0]
+        out_s = self.out.bind(regime, device, rows)[0]
+        core = Step(self.name, f"{self.name}.core/{regime}", self._core, Props(True, "R", False), stateful=True,
+                    lanes="each", launches=("prep", "rows") + (("quant",) if self.fp8 else ()),
+                    scalars={"heads": self.hq, "kv_heads": self.hk, "head_dim": self.D, "eps": self.eps,
+                             "kv_fp8": self.fp8, "pos": self.pos_col, "slot": self.slot_col, "bufs": self.bufs_key})
+
+        def run(ctx, n):
+            qkv = qkv_s(ctx, n)
+            R = n.shape[0]
+            o = torch.empty(R, self.hq, self.D, dtype=self.dtype, device=n.device)
+            core(ctx, qkv, o)
+            return out_s(ctx, o.view(R, -1))
+        return composite(self.name, f"{self.name}/{regime}", run, (qkv_s, core, out_s), stateful=True,
+                         scalars={"layer": self.layer})
+
+    # ------------------------------------------------------------------ a prompt chunk (one lane)
+    def _chunk(self, device, rows):
+        from torch.nn.attention.bias import causal_lower_right
+        qkv_s = self.qkv.bind("chunk", device, rows)[0]
+        out_s = self.out.bind("chunk", device, rows)[0]
+        G, Hq, Hk, D, eps, rep = self.G, self.hq, self.hk, self.D, self.eps, self.hq // self.hk
+
+        def core_fn(ctx, qkv):
+            p = ctx.parts[0]
+            st, pos = p.state, p.d[self.pos_col]
+            T, L = qkv.shape[0], st.length
+            kc, vc = st[self.k], st[self.v]
+            if self.fp8:
+                ks, vs = st[self.ks], st[self.vs]
+                kt = torch.empty(Hk, T, D, dtype=self.dtype, device=qkv.device)
+                vt = torch.empty_like(kt)
+                own = torch.arange(T, device=qkv.device)
+                q = G.prep(qkv, pos, own, self.qw, self.kw, self.cos, self.sin, kt, vt, Hq, Hk, eps)
+                k = self._dequant_cat()(kc, ks, L, kt).unsqueeze(0)
+                v = self._dequant_cat()(vc, vs, L, vt).unsqueeze(0)
+            else:
+                q = G.prep(qkv, pos, pos, self.qw, self.kw, self.cos, self.sin, kc, vc, Hq, Hk, eps)
+                k = kc[:, :L + T].unsqueeze(0)
+                v = vc[:, :L + T].unsqueeze(0)
+            qh = q.transpose(0, 1).unsqueeze(0)
+            chunk = getattr(G, "chunk", None)
+            o = chunk(qh, k, v) if chunk is not None else None
+            if o is None:
+                o = F.scaled_dot_product_attention(qh, k.repeat_interleave(rep, 1), v.repeat_interleave(rep, 1),
+                                                   attn_mask=causal_lower_right(T, L + T))
+            o = o[0].transpose(0, 1).reshape(T, -1)
+            if self.fp8:
+                self._quant()(kt, vt, own, kc, ks, vc, vs, pos)
+            return o
+        core = Step(self.name, f"{self.name}.core/chunk", core_fn, Props(True, "G", False), stateful=True,
+                    lanes="each", launches=("prep", "chunk_attention", "sdpa") + (("quant",) if self.fp8 else ()),
+                    scalars={"heads": Hq, "kv_heads": Hk, "head_dim": D, "eps": eps, "kv_fp8": self.fp8})
+
+        def run(ctx, n):
+            return out_s(ctx, core(ctx, qkv_s(ctx, n)))
+        return composite(self.name, f"{self.name}/chunk", run, (qkv_s, core, out_s), stateful=True,
+                         scalars={"layer": self.layer})
+
+    def bind(self, regime: str, device=None, rows: int | None = None) -> list[Step]:
+        check_regime(regime)
+        return [self._chunk(device, rows) if regime == "chunk" else self._rows(regime, device, rows)]

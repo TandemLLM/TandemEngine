@@ -24,6 +24,19 @@ and opens the next site in the same launch; `absorb` takes the producer's last s
 An op's state is declared (D10): its sections (recurrent tensors, kept whole) and views (position-indexed buffers,
 kept by length on their token axis), named, in the order the op lists them, and its scratch rows for a block. The
 generic state (engine/methods/passes/state.py) builds them.
+
+What a step reads of its call (`ctx`, made by the runtime):
+
+    ctx.regime, ctx.write    the regime; `write`: a decode step, whose stateful steps advance the state in place
+    ctx.parts                the lanes of the call, in order; each `part` has
+        part.state           its sequence's state: `part.state[name]` a section or view by its declared name,
+                             `part.state.length`, `part.state.cap`
+        part.d               its staged device columns (stage.py): "tok", "pos", "slot", "ctl", "anc", ...
+        part.rb              its row buffers: outputs, `part.rb["scratch"][name]` the declared scratch rows, and a
+                             place an op keeps per-buffer workspaces (`part.rb.setdefault(key, {})`)
+        part.M, part.sl      its rows, and their slice of the call's rows
+        part.cls             its context classes by key (an attention kind's class), computed by the runtime
+    ctx.trace                the launch recorder while the call is traced, else None
 """
 
 from __future__ import annotations
@@ -88,14 +101,31 @@ class Step:
     scalars: dict = field(default_factory=dict)
     stateful: bool = False
     lanes: str = "once"
+    #: the steps this one calls, in order (a composite: attention's projections once and its core a lane at a time)
+    subs: tuple = ()
 
     def __call__(self, ctx, *inputs, **kw):
         with _step_scope(ctx, self.name):
             return self.fn(ctx, *inputs, **kw)
 
     def describe(self) -> dict:
-        return {"op": self.op, "name": self.name, "launches": list(self.launches), "scalars": _plain(self.scalars),
-                "props": self.props.as_dict(), "stateful": self.stateful, "lanes": self.lanes}
+        out = {"op": self.op, "name": self.name, "launches": list(self.launches), "scalars": _plain(self.scalars),
+               "props": self.props.as_dict(), "stateful": self.stateful, "lanes": self.lanes}
+        if self.subs:
+            out["subs"] = [s.describe() for s in self.subs]
+        return out
+
+
+def composite(op: str, name: str, fn: Callable, subs, scalars: dict | None = None, stateful: bool = False,
+              lanes: str = "once", props: "Props | None" = None) -> Step:
+    """A step that calls `subs` (and only them, D49): its properties the weakest of theirs unless given."""
+    subs = tuple(s for s in subs if s is not None)
+    if props is None:
+        props = ROW_KERNEL
+        for s in subs:
+            props = props.weakest(s.props)
+    return Step(op, name, fn, props, launches=tuple(x for s in subs for x in s.launches), scalars=dict(scalars or {}),
+                stateful=stateful or any(s.stateful for s in subs), lanes=lanes, subs=subs)
 
 
 def _step_scope(ctx, name: str):
