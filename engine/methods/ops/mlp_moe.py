@@ -7,7 +7,9 @@ experts work on a latent (`latent=(down, up)`, two `linear`s); every (row, slot)
 (`Experts`); the combine (`mlp.combine`); the latent up projection; the shared expert (an `mlp.dense`). The routed and
 the shared outputs then join as the family joins them: "add" (their bf16 sum), "pair" (both handed to the residual's
 close, which adds them in its launch), or the routed alone when there is no shared expert. `post`: a step on the
-joined output (a norm).
+joined output (a norm). `combine=None`: the pairs' outputs, ids and weights are handed on unweighted, to a residual
+whose close takes the combine into its launch (D7's absorb); a shared expert then rides in the bank as one more
+expert, and there is no latent, shared op or post step.
 
 `Experts(bank, rows=None, chunk=None, group_rows=64, clamp=None)`: the pairs' outputs yd [M S, H] fp32, unweighted, in
 the pairs' order. An EXL3 bank (tools/fn_kernels `MoEBank`) takes the shared kernels, unchanged: rows on
@@ -105,6 +107,8 @@ class MoE(Op):
                  post=None, label: str = ""):
         if join not in JOINS:
             raise ValueError(f"join {join!r}: one of {JOINS}")
+        if combine is None and (shared is not None or latent is not None or post is not None):
+            raise ValueError("without a combine the pairs go to the residual's close: no latent, shared op or post")
         self.route, self.experts, self.combine, self.shared = route, experts, combine, shared
         self.latent, self.join, self.post, self.label = latent, join, post, label
 
@@ -123,7 +127,7 @@ class MoE(Op):
 
         def one(op):
             return op.bind(regime, device, rows)[0] if op is not None else None
-        route, ex, comb = one(self.route), one(self.experts), one(self.combine)
+        route, ex, comb = one(self.route), one(self.experts), one(self.combine) if self.combine is not None else None
         down, up = (one(self.latent[0]), one(self.latent[1])) if self.latent is not None else (None, None)
         shared, post = one(self.shared), one(self.post)
         pair = self.join == "pair" and shared is not None
@@ -131,6 +135,8 @@ class MoE(Op):
         def run(ctx, n):
             ids, wts = route(ctx, n)
             z = down(ctx, n) if down is not None else n
+            if comb is None:
+                return ex(ctx, z, ids), ids, wts
             m = comb(ctx, ex(ctx, z, ids), ids, wts)
             if up is not None:
                 m = up(ctx, m)
