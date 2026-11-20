@@ -19,7 +19,8 @@ without an inject.
 
 On a device the shared kernels, unchanged: tools/fn_kernels `hc_norm`, `gemv` (or `gemv_mix` and `mix_up_a` for int8
 mixers with `fused_mix`, one launch fewer and the same bits), `mix_up`, `inject_norm`, `combine_inject_norm`. Off a
-device the torch references below, which take the roundings those kernels document; `gemv` has its own host branch.
+device the torch references below, which take the roundings those kernels document, a row at a time; `gemv` has its
+own host branch.
 One program a row (R, X: a chunk runs them at its rows unless its family hands in its prompt kernels with its landing).
 """
 
@@ -37,24 +38,39 @@ def _w(w) -> torch.Tensor:
     return w.dequant().float() if hasattr(w, "q") else w.float()
 
 
-def hc_norm_reference(x: torch.Tensor, w: torch.Tensor, group: int, eps: float) -> torch.Tensor:
+def _rows(fn, *xs):
+    """`fn` a row at a time, the rows stacked: a CPU's vector math may round a value by where it sits in the vector,
+    and a library product may change a row's bits with the call's row count."""
+    outs = [fn(*(x[i:i + 1] for x in xs)) for i in range(xs[0].shape[0])]
+    return torch.cat(outs)
+
+
+def _hc_norm_row(x, w, group, eps):
     v = x.float().view(x.shape[0], -1, group)
     y = (v * torch.rsqrt(v.pow(2).mean(-1, keepdim=True) + eps)).view(x.shape) * (1 + w.float())
     return y.to(x.dtype)
 
 
+def hc_norm_reference(x: torch.Tensor, w: torch.Tensor, group: int, eps: float) -> torch.Tensor:
+    return _rows(lambda r: _hc_norm_row(r, w, group, eps), x)
+
+
 def mix_up_reference(d: torch.Tensor, n: torch.Tensor, w_up, hc: int) -> torch.Tensor:
     wu = _w(w_up)
-    a = F.silu(d[:, :wu.shape[1]].to(torch.bfloat16).float() / hc).to(torch.bfloat16)
-    u = a.float() @ wu.T
-    M = n.shape[0]
-    return (torch.sigmoid(u) * n.float()).view(M, hc, -1).mean(1).to(torch.bfloat16)
+
+    def row(dr, nr):
+        a = F.silu(dr[:, :wu.shape[1]].to(torch.bfloat16).float() / hc).to(torch.bfloat16)
+        u = a.float() @ wu.T
+        return (torch.sigmoid(u) * nr.float()).view(1, hc, -1).mean(1).to(torch.bfloat16)
+    return _rows(row, d, n)
 
 
 def inject_norm_reference(h0, out, d, R: int, w, hc: int, eps: float):
-    inj = 2 * torch.sigmoid(d[:, R:R + hc].to(torch.bfloat16).float() / hc)
-    prod = (out.float()[:, None, :] * inj[:, :, None]).to(torch.bfloat16)
-    h = (h0.float() + prod.float().reshape(h0.shape)).to(torch.bfloat16)
+    def row(hr, outr, dr):
+        inj = 2 * torch.sigmoid(dr[:, R:R + hc].to(torch.bfloat16).float() / hc)
+        prod = (outr.float()[:, None, :] * inj[:, :, None]).to(torch.bfloat16)
+        return (hr.float() + prod.float().reshape(hr.shape)).to(torch.bfloat16)
+    h = _rows(row, h0, out, d)
     return h, (hc_norm_reference(h, w, h.shape[1] // hc, eps) if w is not None else None)
 
 

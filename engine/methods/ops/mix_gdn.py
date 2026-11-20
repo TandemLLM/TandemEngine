@@ -37,14 +37,18 @@ def gdn_pre_reference(x, state, wc, src, ab, a_log, dt_bias, shift: bool = False
     C, H, M = wc.shape[0], a_log.numel(), x.shape[0]
     xc, w, st = x[:, :C].float(), wc.float(), state[0].float()
     y = torch.empty(M, C, dtype=torch.float32, device=x.device)
+    g = torch.empty(M, H, dtype=torch.float32, device=x.device)
+    beta = torch.empty(M, H, dtype=torch.float32, device=x.device)
+    a, A = ab.float(), -torch.exp(a_log.float())
+    # a row at a time: a CPU's vector math may round a value by where it sits in the vector, so a row's bits would
+    # depend on the rows beside it
     for m in range(M):
         acc = torch.zeros(C, dtype=torch.float32, device=x.device)
         for j, s in enumerate(src[m].tolist()):                       # the taps oldest first, then the row itself
             acc = acc + w[:, j] * (xc[s] if s >= 0 else st[:, -1 - s])
         y[m] = F.silu(acc + w[:, -1] * xc[m])
-    a = ab.float()
-    g = -torch.exp(a_log.float()) * F.softplus(a[:, :H] + dt_bias.float())
-    beta = torch.sigmoid(a[:, H:2 * H])
+        g[m] = A * F.softplus(a[m, :H] + dt_bias.float())
+        beta[m] = torch.sigmoid(a[m, H:2 * H])
     if shift:
         state.copy_(torch.cat([state[..., 1:], x[:1, :C].T.unsqueeze(0).to(state.dtype)], -1))
     return y.to(x.dtype), g, beta
