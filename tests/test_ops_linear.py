@@ -75,6 +75,7 @@ class _Packed:
 
     def __init__(self, w):
         self.w, self.shape = w, tuple(w.shape)
+        self.N, self.K = self.shape
 
     def matmul(self, x, out=None, f32=False):
         y = torch.nn.functional.linear(x, self.w)
