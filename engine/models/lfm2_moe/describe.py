@@ -51,7 +51,7 @@ def formats() -> list:
 def attn_group():
     from tools import kv_fp8
     return types.SimpleNamespace(prep=K.qk_prep, rows=K.attn_rows, class_of=K.class_of, chunk=E.chunk_attention,
-                                 quant=kv_fp8.kv_quant2, dequant_cat=kv_fp8.kv_dequant_cat)
+                                 quant=kv_fp8.kv_quant2, dequant_cat=kv_fp8.kv_dequant_cat, anc=K.ANC)
 
 
 def conv_group():
