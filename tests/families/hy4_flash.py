@@ -47,8 +47,16 @@ class Hy4Driver(Driver):
 
 
 def build(perturb: bool = False) -> Driver:
-    from tests.test_hy4_engine import tiny
-    cfg, _, eng = tiny()
+    import torch
+    import tests.test_hy4_engine as TE
     if perturb:
+        # a fresh engine (the test module's cached one stays as built)
+        kept = TE._T.pop(torch.float32, None)
+        cfg, _, eng = TE.tiny()
+        TE._T.pop(torch.float32)
+        if kept is not None:
+            TE._T[torch.float32] = kept
         one_ulp(eng.W[PERTURB])
+    else:
+        cfg, _, eng = TE.tiny()
     return Hy4Driver(eng)

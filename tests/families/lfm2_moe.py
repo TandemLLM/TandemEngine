@@ -12,9 +12,15 @@ PERTURB = "layers.0.operator_norm.weight"
 
 
 def build(perturb: bool = False) -> BoardDriver:
+    import tests.test_lfm2_moe_engine as TE
     from engine.models.lfm2_moe.serving import Lfm2CacheState
-    from tests.test_lfm2_moe_engine import tiny
-    cfg, eng, _ = tiny()
     if perturb:
+        # a fresh engine (the test module's cached one stays as built)
+        kept = list(TE._TINY)
+        TE._TINY.clear()
+        cfg, eng, _ = TE.tiny()
+        TE._TINY[:] = kept
         one_ulp(eng.W[PERTURB])
+    else:
+        cfg, eng, _ = TE.tiny()
     return BoardDriver("lfm2_moe", eng, Lfm2CacheState, 128)

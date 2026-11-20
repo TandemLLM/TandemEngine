@@ -12,9 +12,16 @@ PERTURB = "layers.0.norm.weight"
 
 
 def build(perturb: bool = False) -> BoardDriver:
+    import tests.test_nemotron_h_engine as TE
     from engine.models.nemotron_h.serving import NemotronHCacheState
-    from tests.test_nemotron_h_engine import tiny
-    cfg, eng, _ = tiny("tiny")
     if perturb:
+        # a fresh engine (the test module's cached one stays as built)
+        kept = TE._ENG.pop("tiny", None)
+        cfg, eng, _ = TE.tiny("tiny")
+        TE._ENG.pop("tiny")
+        if kept is not None:
+            TE._ENG["tiny"] = kept
         one_ulp(eng.W[PERTURB])
+    else:
+        cfg, eng, _ = TE.tiny("tiny")
     return BoardDriver("nemotron_h", eng, NemotronHCacheState, 256)
