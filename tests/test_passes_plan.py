@@ -80,7 +80,7 @@ def test_ops_state_and_scratch():
     names = [n for d in m.state_decls(64) for n in d.names()]
     assert names == ["gdn.S.0", "gdn.conv.0", "gdn.S.1", "gdn.conv.1"], names
     assert [s[0] for s in m.scratch(64)] == ["gdn.tiles.0", "gdn.tiles.1"]
-    assert m.rows_for("row") == 1 and m.rows_for("chunk") == 4096
+    assert m.rows_for("row") == 1 and m.rows_for("chunk") == 4096 * 8, "a pass of 8 chunks at most"
 
 
 if __name__ == "__main__":

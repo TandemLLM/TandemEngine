@@ -50,3 +50,18 @@ class Head(Op):
                 q.rb["logits"].copy_(logits[q.sl])
         return Step(self.name, f"{self.name}.outputs/{regime}", run, p.props, launches=p.launches,
                     scalars=dict(p.scalars), subs=(p,))
+
+    def chunk_outputs(self, device=None, rows: int | None = None) -> Step:
+        """A prompt chunk's outputs, each part's by its `rb["head"]`: its final rows (`rb["hidden"]`, a view of the
+        pass's rows) and its logits (`rb["logits"]`): of its last row ("last"), of every row ("all"), none ("none").
+        The head runs a part at a time at that part's rows, as a family's prefill calls it."""
+        p = self.bind("chunk", device, rows)[0]
+
+        def run(ctx, n):
+            for q in ctx.parts:
+                nq = n if len(ctx.parts) == 1 else n[q.sl]
+                mode = q.rb.get("head", "last")
+                q.rb["hidden"] = nq
+                q.rb["logits"] = None if mode == "none" else p(ctx, nq[-1:] if mode == "last" else nq)
+        return Step(self.name, f"{self.name}.chunk/chunk", run, p.props, launches=p.launches,
+                    scalars=dict(p.scalars), lanes="each", subs=(p,))

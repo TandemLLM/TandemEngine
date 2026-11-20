@@ -3,7 +3,8 @@ as blocks, bit for bit. Any difference leaves speculation off.
 
     self_check(rt, prompt, steps=None, widths=None, feed=None, log=print) -> dict
 
-The prompt is fed (`feed(rt, tokens, state) -> last logits`: the prompt pass, R30; without one, decode steps), then
+The prompt is fed (`feed(rt, tokens, state) -> last logits`; by default the runtime's prompt pass, `"decode"`: one
+decode step a token), then
 `steps` greedy tokens decoded one at a time (by default the widest block the runtime admits, `block_rows`), each
 row's logits kept. `widths`: the chains' widths, by default every width from 2 to the widest. From the state as the prompt left it (its
 sections put back in place, its length moved back; the rows past the length are written again by every block):
@@ -40,7 +41,9 @@ def self_check(rt, prompt: list, steps: int | None = None, widths=None, feed=Non
 
     def fed():
         st = rt.new_state(cap)
-        if feed is not None:
+        if feed is None:
+            return st, rt.prompt(st, list(prompt))
+        if feed != "decode":
             return st, feed(rt, list(prompt), st)
         lg = None
         for t in prompt:

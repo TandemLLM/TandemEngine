@@ -9,6 +9,7 @@ interface every cache tier already reads (engine/models/state.py `ModelState`, `
     nbytes(), clone(), restore(snap), signature()   as `SectionState`'s (a snapshot is the sections, by value)
     length, cap       rows the sequence holds, rows it can hold
     block             the last verify block (tokens, parents, its rows' paths, its row buffers' key)
+    hidden            the final normed rows of the last prompt pass, every chunk's (what a drafter syncs from)
     pages             the KV pool's paged set of its views, or None
 
 The names and their order are a stored format: the tiers compare layouts by position, so two views of the same shape
@@ -32,6 +33,7 @@ class GenericState(SectionState):
         from engine import kvpool as _kvp
         self.cap, self.length = int(cap), 0
         self.block = None
+        self.hidden = None
         self.pages = None
         dev = torch.device(device)
         if paged and _kvp.POOL is not None and self.cap >= _kvp.PAGED_MIN_ROWS and dev.type == "cuda":
@@ -79,5 +81,6 @@ class GenericState(SectionState):
         never read)."""
         self.length = 0
         self.block = None
+        self.hidden = None
         for n in self._sec:
             self._t[n].zero_()

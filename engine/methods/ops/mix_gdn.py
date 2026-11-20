@@ -92,6 +92,9 @@ class _GdnSrc:
 
     def __call__(self, w):
         import numpy as np
+        if w.chain:
+            from engine.methods.passes.stage import chain_window
+            return chain_window(w.M, self.S)
         from tools import fn_seq_kernels as SK
         return np.asarray(SK.window_src(w.parents, tuple(range(self.S, 0, -1)), self.S), dtype=np.int32)
 

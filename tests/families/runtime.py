@@ -2,7 +2,8 @@
 engine/methods/passes/runtime.py, held to its engine by P1.
 
     RuntimeDriver(family, rt, cap, feed=None)   the script's verbs on the runtime: a lane is a generic state; the
-                                                prompt through `feed(rt, tokens, state)` (the prompt pass, R30)
+                                                prompt through the runtime's prompt pass (R30), or `feed(rt, tokens,
+                                                state)`
     RowsPrompt(driver)                          any driver with its prompt fed as decode steps: the row pass alone,
                                                 for comparing two row passes before the prompt pass exists
 """
@@ -22,9 +23,8 @@ class RuntimeDriver(Driver):
         return self.rt.new_state(self.cap)
 
     def prefill(self, st, tokens):
-        if self.feed is None:
-            raise NotImplementedError("no prompt pass here: wrap the driver in RowsPrompt")
-        return self.feed(self.rt, list(tokens), st).reshape(-1).float().clone()
+        lg = self.rt.prompt(st, list(tokens)) if self.feed is None else self.feed(self.rt, list(tokens), st)
+        return lg.reshape(-1).float().clone()
 
     def decode(self, st, token):
         lg = self.rt.decode(int(token), st)["logits"][0].clone()

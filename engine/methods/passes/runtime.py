@@ -15,6 +15,29 @@
                                               a matrix state walked over the path), then the length moved; captured
                                               with `graphs` for a lone block when every op's commit step can be
 
+The prompt pass (ENG-506, R30; design 3.5, D5, D9, D21, D62):
+
+    rt.prompt(st, tokens, head="last", chunk=None, window=1, yield_=None)
+                                              a prompt of any length on the state at its length, in chunks of
+                                              `chunk` rows (the model's `chunk_rows`, cut from the call's first row
+                                              as every family's prefill cuts), `window` consecutive chunks a pass
+                                              (layer-major, at most `chunk_parts`) where the chunk plan is joint; the
+                                              logits of its last
+                                              row ("last"), of every row of its last chunk ("all") or None ("none");
+                                              the final rows of every chunk on the state (`st.hidden`)
+    rt.prompts([(st, tokens)], head="last", chunk=None, yield_=None)
+                                              a burst: round r takes every prompt's r-th chunk, in one pass where the
+                                              chunk plan is joint (the joint prefill), else a prompt at a time
+    rt.chunks([(st, tokens, head)], yield_=None)
+                                              one pass over chunks: prompts of a burst, or consecutive chunks of one
+                                              prompt (the same state again: each chunk starts where the one before it
+                                              ends); each part's {"logits", "hidden"}; the lengths moved
+    rt.prefill_joint_ok                       the chunk plan runs some op that reads weights once over every part
+
+`yield_(site)` is called after each site of every pass: the turn may go to another lane there (D62). A chunk's
+control columns are staged on the host like a block's (a chain: its window sources in closed form, no ancestors) into
+the call's own buffers and copied in one launch a part.
+
 One part and one row is a decode step, one part and M rows a verify block, several parts the joint pass (D9). A
 lane's rows get the bits of its lone call: the steps that run once are block-invariant and R, and the plan runs the
 others a lane at a time in the same pass. The runtime holds no value of a sequence after a call returns; everything a sequence owns is on its
@@ -29,6 +52,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import torch
 
+from engine.methods.ops.base import Step
 from engine.methods.passes import plan as P
 from engine.methods.passes import stage as S
 from engine.methods.passes.state import GenericState
@@ -43,6 +67,8 @@ class Part:
     sl: slice
     cls: dict = field(default_factory=dict)
     key: object = None
+    #: the position of the part's first row (a chunk of a window: past the earlier chunks of the same state)
+    start: int = 0
 
 
 @dataclass
@@ -51,6 +77,8 @@ class Ctx:
     parts: list
     write: bool = False
     trace: object = None
+    #: called with a site's index after its close (a prompt pass), or None
+    yield_: object = None
 
 
 @dataclass
@@ -71,6 +99,7 @@ class Runtime:
         self.model, self.device, self.max_len = model, torch.device(device), int(max_len)
         self.plans = {r: P.compile(model, r, self.device) for r in ("row", "block")}
         self.cols = S.columns(model.ops())
+        self.ccols = S.columns(model.ops(), chunk=True)
         self.classed = [op for op in model.ops() if hasattr(op, "ctx_class")]
         self.committers = [op for op in model.ops() if hasattr(op, "commit_step")]
         #: a commit is captured only when every op's commit step can be (`commit_graph`, default true)
@@ -78,6 +107,15 @@ class Runtime:
         self._ccols = _commit_columns(self.committers)
         self._rb: dict = {}
         self._cb: dict = {}
+        self._join = Step("prompt", "prompt.hidden", lambda ctx, xs: torch.cat(xs), launches=("cat",))
+
+    def plan(self, regime: str) -> P.Plan:
+        """A regime's plan; the chunk plan is compiled at its first use (a device without a family's prompt kernels
+        serves blocks all the same)."""
+        got = self.plans.get(regime)
+        if got is None:
+            got = self.plans[regime] = P.compile(self.model, regime, self.device)
+        return got
 
     # ------------------------------------------------------------------ state and buffers
     def new_state(self, cap: int | None = None, paged: bool = False, owner=None) -> GenericState:
@@ -94,7 +132,7 @@ class Runtime:
         return rb
 
     def plan_digest(self, regime: str) -> str:
-        return self.plans[regime].digest()
+        return self.plan(regime).digest()
 
     # ------------------------------------------------------------------ rows
     def stage(self, st, tokens, parents, key=None, trace=None) -> Part:
@@ -109,7 +147,7 @@ class Runtime:
         S.stage(rb, self.cols, w)
         st.block = (w.tokens, w.parents, w.paths, M if key is None else key)
         cls = {op.cls_key: op.ctx_class(st.length + M, st.cap) for op in self.classed}
-        return Part(st, rb["d"], rb, M, slice(0, M), cls, M if key is None else key)
+        return Part(st, rb["d"], rb, M, slice(0, M), cls, M if key is None else key, st.length)
 
     def rows(self, parts: list, write: bool = False, trace=None, graphs=None) -> None:
         r0 = 0
@@ -153,6 +191,101 @@ class Runtime:
         self.rows(parts, trace=trace)
         self._sync()
         return [p.rb for p in parts]
+
+    # ------------------------------------------------------------------ the prompt pass (R30)
+    @property
+    def prefill_joint_ok(self) -> bool:
+        return self.plan("chunk").joint
+
+    @torch.no_grad()
+    def chunks(self, items: list, yield_=None, trace=None) -> list:
+        """One pass over chunks [(state, tokens, head)]: each part starts where its state's earlier part of the call
+        ends. Returns each part's {"logits", "hidden"}; every state's length moves by its rows."""
+        plan = self.plan("chunk")
+        if len(items) > self.model.chunk_parts:
+            raise ValueError(f"{len(items)} chunks in one pass: at most {self.model.chunk_parts} (the chunk plan's width)")
+        if sum(len(t) for _, t, _ in items) > plan.rows:
+            raise ValueError(f"a prompt pass of {sum(len(t) for _, t, _ in items)} rows: at most {plan.rows}")
+        moved: dict = {}
+        parts, r0 = [], 0
+        for j, (st, toks, head) in enumerate(items):
+            M = len(toks)
+            if not M:
+                raise ValueError("an empty chunk")
+            start = st.length + moved.get(id(st), 0)
+            if start + M > st.cap:
+                raise ValueError(f"{start + M} rows exceed the state's capacity {st.cap}")
+            moved[id(st)] = moved.get(id(st), 0) + M
+            # the call's own control image (not the runtime's: a pass that yields may meet another lane's prompt)
+            kb = S.chunk_buffers(self.ccols, M, self.device)
+            if trace is not None:
+                trace.control(kb["hbuf"], kb["dbuf"])
+            S.stage(kb, self.ccols, S.chain(toks, start, getattr(st, "delta", 0)))
+            rb = {"head": head, "hidden": None, "logits": None, "control": kb}
+            parts.append(Part(st, kb["d"], rb, M, slice(r0, r0 + M), {}, ("chunk", j), start))
+            r0 += M
+        plan.run(Ctx("chunk", parts, True, trace, yield_))
+        lengths = {}
+        for p in parts:
+            lengths[id(p.state)] = (p.state, max(lengths.get(id(p.state), (None, 0))[1], p.start + p.M))
+        for st, end in lengths.values():
+            st.length = end
+        self._sync()
+        return [{"logits": p.rb["logits"], "hidden": p.rb["hidden"]} for p in parts]
+
+    def _hidden(self, rows: list, trace=None):
+        return rows[0] if len(rows) == 1 else self._join(Ctx("chunk", [], trace=trace), rows)
+
+    def _cuts(self, n: int, chunk: int | None) -> list:
+        c = int(chunk or self.model.chunk_rows)
+        return [(a, min(a + c, n)) for a in range(0, n, c)]
+
+    @torch.no_grad()
+    def prompt(self, st, tokens, head: str = "last", chunk: int | None = None, window: int = 1, yield_=None,
+               trace=None):
+        """A prompt on the state: its last chunk's logits by `head`, every chunk's final rows on `st.hidden`."""
+        toks = [int(t) for t in (tokens.view(-1).tolist() if torch.is_tensor(tokens) else tokens)]
+        if not toks:
+            raise ValueError("an empty prompt")
+        cuts = self._cuts(len(toks), chunk)
+        w = min(max(1, int(window)), self.model.chunk_parts) if self.prefill_joint_ok else 1
+        rows, out = [], None
+        for g in range(0, len(cuts), w):
+            group = cuts[g:g + w]
+            last = g + w >= len(cuts)
+            res = self.chunks([(st, toks[a:b], head if last and k == len(group) - 1 else "none")
+                               for k, (a, b) in enumerate(group)], yield_, trace)
+            rows += [r["hidden"] for r in res]
+            out = res[-1]["logits"]
+        st.hidden = self._hidden(rows, trace)
+        return out
+
+    @torch.no_grad()
+    def prompts(self, items: list, head: str = "last", chunk: int | None = None, yield_=None, trace=None) -> list:
+        """A burst [(state, tokens)]: round r passes every prompt's r-th chunk together where the chunk plan is joint,
+        else each prompt alone. Each prompt's last chunk's logits by `head`; its final rows on its state."""
+        if not self.prefill_joint_ok or len(items) == 1:
+            return [self.prompt(st, toks, head, chunk, 1, yield_, trace) for st, toks in items]
+        seqs = [(st, [int(t) for t in (t_.view(-1).tolist() if torch.is_tensor(t_) else t_)]) for st, t_ in items]
+        if len({id(st) for st, _ in seqs}) != len(seqs):
+            raise ValueError("a burst's prompts are on states of their own")
+        cuts = [self._cuts(len(t), chunk) for _, t in seqs]
+        rows: list = [[] for _ in seqs]
+        outs: list = [None] * len(seqs)
+        P_ = self.model.chunk_parts
+        for r in range(max(len(c) for c in cuts)):
+            live = [i for i, c in enumerate(cuts) if r < len(c)]
+            for g in range(0, len(live), P_):
+                grp = live[g:g + P_]
+                res = self.chunks([(seqs[i][0], seqs[i][1][cuts[i][r][0]:cuts[i][r][1]],
+                                    head if r == len(cuts[i]) - 1 else "none") for i in grp], yield_, trace)
+                for i, x in zip(grp, res):
+                    rows[i].append(x["hidden"])
+                    if r == len(cuts[i]) - 1:
+                        outs[i] = x["logits"]
+        for (st, _), rs in zip(seqs, rows):
+            st.hidden = self._hidden(rs, trace)
+        return outs
 
     # ------------------------------------------------------------------ commit (R29b)
     def _commit_buffers(self, key: tuple) -> dict:

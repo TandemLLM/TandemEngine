@@ -45,6 +45,9 @@ class _ConvSrc:
         self.__qualname__ = f"conv_window_src.{taps}"
 
     def __call__(self, w):
+        if w.chain:
+            from engine.methods.passes.stage import chain_window
+            return chain_window(w.M, self.taps - 1)
         return self.np.asarray(self.fn(w.parents, self.taps), dtype=self.np.int32)
 
 
@@ -103,13 +106,19 @@ class MixConv(Op):
         G, H, S = self.G, self.H, self.taps - 1
         scal = {"taps": self.taps, "hidden": H}
         if regime == "chunk":
-            def core_fn(ctx, bcx):
-                p = ctx.parts[0]
+            def chunk(p, x):
                 state = p.state[self.sec]
-                bx = torch.empty(bcx.shape[0], H, dtype=self.dtype, device=bcx.device)
-                y = G.conv_rows(bcx, state, self.wc, p.d["csrc"], bx)
+                bx = torch.empty(x.shape[0], H, dtype=self.dtype, device=x.device)
+                y = G.conv_rows(x, state, self.wc, p.d["csrc"], bx)
                 state.copy_(torch.cat([state, bx], 0)[-S:])
                 return y
+
+            def core_fn(ctx, bcx):
+                # several parts: prompts of a burst, or consecutive chunks of one prompt (a window: each reads the
+                # window the one before it left)
+                if len(ctx.parts) == 1:
+                    return chunk(ctx.parts[0], bcx)
+                return torch.cat([chunk(p, bcx[p.sl]) for p in ctx.parts])
         else:
             def core_fn(ctx, bcx):
                 y = torch.empty(bcx.shape[0], H, dtype=self.dtype, device=bcx.device)

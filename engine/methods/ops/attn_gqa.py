@@ -77,7 +77,7 @@ class AttnGQA(Op):
         if name != "anc" or not hasattr(self.G, "anc"):
             return None
         from engine.methods.passes import stage
-        return stage.Column("anc", stage.INT32, int(self.G.anc), stage.anc_fill, partial=True)
+        return stage.Column("anc", stage.INT32, int(self.G.anc), stage.anc_fill, partial=True, rows_only=True)
 
     def ctx_class(self, rows: int, cap: int) -> int:
         return self.G.class_of(rows, cap)
@@ -157,10 +157,11 @@ class AttnGQA(Op):
         out_s = self.out.bind("chunk", device, rows)[0]
         G, Hq, Hk, D, eps, rep = self.G, self.hq, self.hk, self.D, self.eps, self.hq // self.hk
 
-        def core_fn(ctx, qkv):
-            p = ctx.parts[0]
+        def lane(p, qkv):
             st, pos = p.state, p.d[self.pos_col]
-            T, L = qkv.shape[0], st.length
+            # the chunk's first row: the state's length, or after the earlier chunks of a window on the same state
+            start = getattr(p, "start", None)
+            T, L = qkv.shape[0], st.length if start is None else start
             kc, vc = st[self.k], st[self.v]
             if self.fp8:
                 ks, vs = st[self.ks], st[self.vs]
@@ -184,6 +185,11 @@ class AttnGQA(Op):
             if self.fp8:
                 self._quant()(kt, vt, own, kc, ks, vc, vs, pos)
             return o
+
+        def core_fn(ctx, qkv):
+            if len(ctx.parts) == 1:
+                return lane(ctx.parts[0], qkv)
+            return torch.cat([lane(p, qkv[p.sl]) for p in ctx.parts])
         core = Step(self.name, f"{self.name}.core/chunk", core_fn, Props(True, "G", False), stateful=True,
                     lanes="each", launches=("prep", "chunk_attention", "sdpa") + (("quant",) if self.fp8 else ()),
                     scalars={"heads": Hq, "kv_heads": Hk, "head_dim": D, "eps": eps, "kv_fp8": self.fp8})

@@ -35,6 +35,8 @@ What a step reads of its call (`ctx`, made by the runtime):
         part.rb              its row buffers: outputs, `part.rb["scratch"][name]` the declared scratch rows, and a
                              place an op keeps per-buffer workspaces (`part.rb.setdefault(key, {})`)
         part.M, part.sl      its rows, and their slice of the call's rows
+        part.start           the position of its first row: the state's length, or for a chunk of a window past
+                             the earlier chunks of the same state (a stateful chunk step reads this, not the length)
         part.cls             its context classes by key (an attention kind's class), computed by the runtime
     ctx.trace                the launch recorder while the call is traced, else None
 """

@@ -164,4 +164,4 @@ def describe(cfg, W: dict, experts: dict, device="cuda", max_len: int = 32768, k
         sites.append(Site(P.mlp(li), close={"next_norm": P.norm(li + 1)}))
     return Model(embed=P.embed(), residual=P.residual(), sites=sites, head=P.head(), pick=Pick(),
                  vocab=cfg.vocab_size, hidden=cfg.hidden_size, dtype=torch.bfloat16, begin={"norm": P.norm(0)},
-                 block_rows=E.ROWS_MAX)
+                 block_rows=E.ROWS_MAX, chunk_rows=E.PREFILL_CHUNK)
