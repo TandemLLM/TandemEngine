@@ -85,6 +85,23 @@ def gdn_rows_reference_ctl(y, key_dim: int, g, beta, S, tiles, ctl, rep: int, wr
     return out
 
 
+class _GdnSrc:
+    def __init__(self, S):
+        self.S = S
+        self.__qualname__ = f"gdn_window_src.{S}"
+
+    def __call__(self, w):
+        import numpy as np
+        from tools import fn_seq_kernels as SK
+        return np.asarray(SK.window_src(w.parents, tuple(range(self.S, 0, -1)), self.S), dtype=np.int32)
+
+
+def _gdn_ctl(w):
+    import numpy as np
+    from tools import fn_seq_kernels as SK
+    return np.asarray(SK.tree_ctl(w.parents)[0], dtype=np.int32)
+
+
 @register
 class MixGDN(Op):
     name = "mix.gdn"
@@ -120,8 +137,37 @@ class MixGDN(Op):
     def columns(self) -> tuple:
         return ("csrc", "gctl")
 
+    def column(self, name: str):
+        """"csrc": the conv's sources at distances taps - 1 .. 1; "gctl": each row's (load, save) of the delta rule's
+        state over the block's tree (tools/fn_seq_kernels `window_src`, `tree_ctl`)."""
+        from engine.methods.passes import stage
+        S = self.taps - 1
+        if name == "csrc":
+            return stage.Column("csrc", stage.INT32, S, _GdnSrc(S))
+        if name == "gctl":
+            return stage.Column("gctl", stage.INT32, 2, _gdn_ctl)
+        return None
+
     def _host(self, device) -> bool:
         return device is None or torch.device(device).type != "cuda"
+
+    def commit_step(self) -> Step:
+        """The second commit kind (design 3.5): the state walked over the path's rows from the entry state (the decode
+        step's arithmetic on the block's own conv outputs and gates, kept by its verify), and the window the path's last
+        taps - 1 conv inputs."""
+        rep = self.Hv // self.Hk
+
+        def run(cctx):
+            rec, idx, st = cctx.rb[("gdn", self.layer)], cctx.d["idx"], cctx.state
+            S, conv = st[self.S], st[self.conv]
+            s = S.view(self.Hv, self.Dk, self.Dv).float()
+            for r in idx.tolist():
+                s, _ = _gdn_step(s, rec["y"][r], self.key_dim, self.Dk, rec["g"][r], rec["beta"][r], rep)
+            S.view(self.Hv, self.Dk, self.Dv).copy_(s)
+            x = rec["x"].index_select(0, idx)
+            conv.copy_(torch.cat([conv, x.T.unsqueeze(0).to(conv.dtype)], -1)[..., 1 - self.taps:])
+        return Step(self.name, f"{self.name}.commit", run, Props(True, "R", True), stateful=True, lanes="each",
+                    launches=("gdn_walk", "index_select"), scalars={"layer": self.layer})
 
     def _lane(self, device, regime):
         rep = self.Hv // self.Hk
@@ -172,7 +218,7 @@ class MixGDN(Op):
         def one(ctx, p, qkvz, ab):
             y, g, beta, o = lane(ctx, p, qkvz, ab)
             if not ctx.write and regime != "chunk":
-                p.rb.setdefault(("gdn", self.layer), {}).update(y=y, g=g, beta=beta)
+                p.rb.setdefault(("gdn", self.layer), {}).update(y=y, g=g, beta=beta, x=qkvz[:, :C])
             return norm_s(ctx, o.reshape(-1, Dv), qkvz[:, C:].reshape(-1, Dv)).view(o.shape[0], -1)
 
         def core_fn(ctx, qkvz, ab):

@@ -30,3 +30,23 @@ class Head(Op):
             return p(n, out, True)
         return [Step(self.name, f"{self.name}/{regime}", run, p.props, launches=p.launches,
                      scalars={"product": p.scalars})]
+
+    def outputs(self, regime: str, device=None, rows: int | None = None) -> Step:
+        """The head over the call's final rows into each lane's buffers: one lane's final rows to its `hidden` and its
+        logits straight into its `logits`; several lanes' logits in one product, then each lane's rows of both copied
+        to its buffers."""
+        p = self.bind(regime, device, rows)[0]
+
+        def run(ctx, n):
+            parts = ctx.parts
+            if len(parts) == 1:
+                rb = parts[0].rb
+                rb["hidden"].copy_(n)
+                p(ctx, n, rb["logits"])
+                return
+            logits = p(ctx, n)
+            for q in parts:
+                q.rb["hidden"].copy_(n[q.sl])
+                q.rb["logits"].copy_(logits[q.sl])
+        return Step(self.name, f"{self.name}.outputs/{regime}", run, p.props, launches=p.launches,
+                    scalars=dict(p.scalars), subs=(p,))

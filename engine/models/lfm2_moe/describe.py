@@ -1,6 +1,10 @@
-"""LFM2.5 as a description (design D2, 3.4): its parts as library ops over the kernels it runs today (ENG-498 for
-the parts; the whole model and its plan come with ENG-504, R28c). Not served: the engine (engine.py) serves LFM2.5
-until its landing (R31a), and no manifest reaches this file.
+"""LFM2.5 as a description (design D2, 3.4): its parts as library ops over the kernels it runs today (ENG-498) and
+the whole forward as sites (ENG-504, R28c: `describe`). Not served: the engine (engine.py) serves LFM2.5 until its
+landing (R31a), and no manifest reaches this file.
+
+The forward, as engine.py's `_rows` runs it: the embedding, the first layer's operator norm (the residual's begin),
+then two sites a layer, its mixer (a short conv or attention) closed with the layer's ffn norm and its MLP (dense or
+MoE) closed with the next layer's operator norm (after the last layer the embedding norm), the head, the pick.
 
 Every kernel is the one engine.py launches, handed to the ops as this family's group (D52): the projections on
 tools/fn_kernels.dense to 32 rows (the rates it decodes) and the library EXL3 GEMM past them, or kernels.linear_rows
@@ -28,8 +32,10 @@ from engine.methods.ops.mix_conv import MixConv
 from engine.methods.ops.mlp_combine import Combine
 from engine.methods.ops.mlp_dense import DenseMLP
 from engine.methods.ops.mlp_moe import Experts, MoE
+from engine.methods.ops.pick import Pick
 from engine.methods.ops.residual_add import ResidualAdd
 from engine.methods.ops.route_topk import RouteTopK
+from engine.methods.passes.plan import Model, Site
 from engine.models.lfm2_moe import engine as E
 from engine.models.lfm2_moe import kernels as K
 
@@ -147,3 +153,15 @@ class Parts:
         if li < self.cfg.num_hidden_layers:
             return self.W[self.pre(li) + "operator_norm.weight"]
         return self.W["embedding_norm.weight"]
+
+
+def describe(cfg, W: dict, experts: dict, device="cuda", max_len: int = 32768, kv_fp8: bool = False) -> Model:
+    """The whole forward of a loaded model as sites (engine.py `_rows`)."""
+    P = Parts(cfg, W, experts, device=device, max_len=max_len, kv_fp8=kv_fp8)
+    sites = []
+    for li in range(cfg.num_hidden_layers):
+        sites.append(Site(P.mixer(li), close={"next_norm": W[P.pre(li) + "ffn_norm.weight"]}))
+        sites.append(Site(P.mlp(li), close={"next_norm": P.norm(li + 1)}))
+    return Model(embed=P.embed(), residual=P.residual(), sites=sites, head=P.head(), pick=Pick(),
+                 vocab=cfg.vocab_size, hidden=cfg.hidden_size, dtype=torch.bfloat16, begin={"norm": P.norm(0)},
+                 block_rows=E.ROWS_MAX)

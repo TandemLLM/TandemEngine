@@ -19,6 +19,14 @@ gates on as the pending inject, which the next site's open takes in (or, before 
     head(regime, weights, norm)           (ctx, h, pend) -> x: the head's input
 
 One program a row in every kernel (R, X: a chunk runs them at its rows).
+
+The seam as the generic passes run it (engine/methods/passes/plan.py): the stream between sites is one value, and
+    begin_step(regime, device, **begin)           (ctx, e) -> stream          the embedding rows into the stream
+    open_step(regime, device, **site.open)        (ctx, stream) -> (x, carry, stream)   a site's input
+    close_step(regime, device, **site.close)      (ctx, stream, y, carry) -> stream     its output put back
+    pre_step(regime, device, step)                (ctx, stream) -> stream     a pre-site op's step on the stream
+    end_step(regime, device, **end)               (ctx, stream) -> n          the head's input
+Here the stream is (h, pend): the streams and the pending inject (None after a flush or at the start).
 """
 
 from __future__ import annotations
@@ -79,3 +87,33 @@ class ResidualGatedHC(Residual):
 
     def bind(self, regime: str, device=None, rows: int | None = None) -> list:
         raise TypeError("a residual binds its open and its close at a site, each with its weights")
+
+    # ------------------------------------------------------------------ the seam as the passes run it
+    def begin_step(self, regime: str, device=None) -> Step:
+        st = self.start(regime, device)
+        return Step(self.name, f"{self.name}.begin/{regime}", lambda ctx, e: (st(ctx, e), None), st.props,
+                    launches=st.launches, scalars=st.scalars, subs=(st,))
+
+    def open_step(self, regime: str, device=None, weights=None, norm=None) -> Step:
+        o = self.open(regime, device, weights, norm)
+
+        def run(ctx, s):
+            x, post, h = o(ctx, s[0], s[1])
+            return x, post, (h, None)
+        return Step(self.name, f"{self.name}.site/{regime}", run, o.props, launches=o.launches, scalars=o.scalars,
+                    subs=(o,))
+
+    def close_step(self, regime: str, device=None, absorb=None) -> Step:
+        c = self.close(regime, device, absorb)
+        return Step(self.name, c.name, lambda ctx, s, y, post: (s[0], c(ctx, y, post)), c.props, scalars=c.scalars,
+                    subs=(c,))
+
+    def pre_step(self, regime: str, device=None, step=None) -> Step:
+        fl = self.flush(regime, device)
+        return Step(self.name, f"{self.name}.pre/{regime}", lambda ctx, s: (step(ctx, fl(ctx, s[0], s[1])), None),
+                    step.props, launches=fl.launches + step.launches, subs=(fl, step))
+
+    def end_step(self, regime: str, device=None, weights=None, norm=None) -> Step:
+        hd = self.head(regime, device, weights, norm)
+        return Step(self.name, f"{self.name}.end/{regime}", lambda ctx, s: hd(ctx, s[0], s[1]), hd.props,
+                    launches=hd.launches, scalars=hd.scalars, subs=(hd,))

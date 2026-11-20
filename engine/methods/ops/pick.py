@@ -24,5 +24,15 @@ class Pick(Op):
             return nxt
         return [Step(self.name, f"{self.name}/{regime}", run, Props(True, "R", True), launches=("argmax",))]
 
+    def outputs(self, regime: str, device=None, rows: int | None = None) -> Step:
+        """Each lane's greedy tokens from its logits into its `next`, and their copy to its pinned `next_h`."""
+        p = self.bind(regime, device, rows)[0]
+
+        def run(ctx):
+            for q in ctx.parts:
+                p(ctx, q.rb["logits"], q.rb["next"], q.rb["next_h"])
+        return Step(self.name, f"{self.name}.outputs/{regime}", run, Props(True, "R", True), launches=("argmax",),
+                    subs=(p,))
+
     def reference(self, ctx, logits):
         return logits.argmax(dim=-1)

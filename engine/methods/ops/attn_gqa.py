@@ -72,8 +72,30 @@ class AttnGQA(Op):
     def columns(self) -> tuple:
         return (self.pos_col, self.slot_col, "ctl", "anc")
 
+    def column(self, name: str):
+        """The ancestors' width is the group's kernel's (`group.anc`, the rows a block's path holds)."""
+        if name != "anc" or not hasattr(self.G, "anc"):
+            return None
+        from engine.methods.passes import stage
+        return stage.Column("anc", stage.INT32, int(self.G.anc), stage.anc_fill, partial=True)
+
     def ctx_class(self, rows: int, cap: int) -> int:
         return self.G.class_of(rows, cap)
+
+    def commit_step(self) -> Step:
+        """A moved path's cache rows to their positions (K, V and, with an e4m3 cache, their scales); a path that is
+        the block's first rows is in place already."""
+        names = (self.k, self.v) + ((self.ks, self.vs) if self.fp8 else ())
+
+        def run(cctx):
+            if not cctx.moved:
+                return
+            st, d = cctx.state, cctx.d
+            for name in names:
+                t = st[name]
+                t.index_copy_(1, d["dst"], t.index_select(1, d["src"]))
+        return Step(self.name, f"{self.name}.commit", run, Props(True, "R", True), stateful=True, lanes="each",
+                    launches=("index_copy",), scalars={"layer": self.layer, "kv_fp8": self.fp8})
 
     def _quant(self):
         q = getattr(self.G, "quant", None)

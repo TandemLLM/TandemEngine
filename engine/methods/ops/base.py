@@ -196,6 +196,10 @@ class Op:
         """The staging columns its steps read (engine/methods/passes/stage.py)."""
         return ()
 
+    def column(self, name: str):
+        """Its own definition of a column it names (a `stage.Column`), or None: the standard one."""
+        return None
+
     def read_floor(self) -> int:
         """Rows past the length its kernels may touch (a sparse gather)."""
         return 0
@@ -204,7 +208,10 @@ class Op:
         raise NotImplementedError(f"{type(self).__name__}.bind")
 
     def commit(self, ctx, path: list[int]) -> None:
-        """Move a verified path's rows into the state (a stateless op has nothing to move)."""
+        """Move a verified path's rows into the state (a stateless op has nothing to move). A stateful op gives its
+        commit as `commit_step() -> Step` run on the commit's context (engine/methods/passes/runtime.py `CommitCtx`:
+        the state, the block's row buffers, the commit's device columns "idx", "src", "dst" and the op's own from
+        `commit_columns() -> [(name, width, fill(path))]`), in the plan's order."""
 
     def reference(self, ctx, *inputs):
         """The arithmetic's definition in torch."""

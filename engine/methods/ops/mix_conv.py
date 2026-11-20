@@ -24,6 +24,30 @@ from engine.methods.ops.base import ROWS, Op, Props, Section, StateDecl, Step, c
 from engine.methods.ops.registry import register
 
 
+class _ConvCols:
+    """A commit's window: the last taps - 1 inputs along the path, as rows of [state (taps - 1 rows) | the block's B * x
+    rows]."""
+
+    def __init__(self, S):
+        self.S = S
+        self.__qualname__ = f"conv_commit_cols.{S}"
+
+    def __call__(self, path):
+        S = self.S
+        return (list(range(S)) + [S + r for r in path])[-S:]
+
+
+class _ConvSrc:
+    """The conv window's sources of a block (one definition for every conv layer of a model: equal by kernel and taps)."""
+
+    def __init__(self, fn, taps, np):
+        self.fn, self.taps, self.np = fn, taps, np
+        self.__qualname__ = f"conv_window_src.{taps}"
+
+    def __call__(self, w):
+        return self.np.asarray(self.fn(w.parents, self.taps), dtype=self.np.int32)
+
+
 @register
 class MixConv(Op):
     name = "mix.conv"
@@ -51,6 +75,26 @@ class MixConv(Op):
 
     def window_src(self, parents: list[int]) -> list[list[int]]:
         return self.G.window_src(parents, self.taps)
+
+    def column(self, name: str):
+        """"csrc": where each row's taps - 1 earlier inputs live (`group.window_src`)."""
+        if name != "csrc":
+            return None
+        import numpy as np
+        from engine.methods.passes import stage
+        return stage.Column("csrc", stage.INT32, self.taps - 1,
+                            _ConvSrc(self.G.window_src, self.taps, np))
+
+    def commit_columns(self) -> list:
+        return [("cols", self.taps - 1, _ConvCols(self.taps - 1))]
+
+    def commit_step(self) -> Step:
+        """The window after the path: its rows from [state | the block's B * x rows] by the commit's `cols`."""
+        def run(cctx):
+            state = cctx.state[self.sec]
+            state.copy_(torch.cat([state, cctx.rb["scratch"][self.bx]], 0).index_select(0, cctx.d["cols"]))
+        return Step(self.name, f"{self.name}.commit", run, Props(True, "R", True), stateful=True, lanes="each",
+                    launches=("index_select",), scalars={"layer": self.layer, "taps": self.taps})
 
     def bind(self, regime: str, device=None, rows: int | None = None) -> list[Step]:
         check_regime(regime)

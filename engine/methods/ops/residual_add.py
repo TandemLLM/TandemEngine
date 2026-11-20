@@ -12,6 +12,14 @@
 `add_rms(h, d, w, eps, **kw)` is the family's kernel group's (d None: no add), `add2(h, d1, d2, w, eps)` its two-addend
 form; `kw` the launch's extra arguments (a programmatic dependent launch). One program a row: R and X.
 `absorb`: the producer's last step taken into the close; the plain stream has none to take (D7).
+
+The seam as the generic passes run it (engine/methods/passes/plan.py): the stream between sites is one value, and
+    begin_step(regime, device, **begin)           (ctx, e) -> stream          the embedding rows into the stream
+    open_step(regime, device, **site.open)        (ctx, stream) -> (x, carry, stream)   a site's input
+    close_step(regime, device, **site.close)      (ctx, stream, y, carry) -> stream     its output put back
+    pre_step(regime, device, step)                (ctx, stream) -> stream     a pre-site op's step on the stream
+    end_step(regime, device, **end)               (ctx, stream) -> n          the head's input
+Here the stream is (h, n): a site's input is the n the last close (or the begin) made, with no launch of its own.
 """
 
 from __future__ import annotations
@@ -56,3 +64,23 @@ class ResidualAdd(Residual):
 
     def bind(self, regime: str, device=None, rows: int | None = None) -> list:
         raise TypeError("a residual binds its open and its close at a site (`open`, `close`), each with its norm")
+
+    # ------------------------------------------------------------------ the seam as the passes run it
+    def begin_step(self, regime: str, device=None, norm=None) -> Step:
+        return self.open(regime, device, norm=norm)
+
+    def open_step(self, regime: str, device=None) -> Step:
+        check_regime(regime)
+        return Step(self.name, f"{self.name}.site/{regime}", lambda ctx, s: (s[1], None, s), Props(True, "R", True))
+
+    def close_step(self, regime: str, device=None, absorb=None, next_norm=None) -> Step:
+        c = self.close(regime, device, absorb, next_norm)
+        return Step(self.name, c.name, lambda ctx, s, y, carry: c(ctx, s[0], y), c.props, launches=c.launches,
+                    scalars=c.scalars, subs=(c,))
+
+    def pre_step(self, regime: str, device=None, step=None) -> Step:
+        raise ValueError("the plain stream takes no pre-site op (its next norm is made in the close's launch)")
+
+    def end_step(self, regime: str, device=None) -> Step:
+        check_regime(regime)
+        return Step(self.name, f"{self.name}.end/{regime}", lambda ctx, s: s[1], Props(True, "R", True))

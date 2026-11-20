@@ -22,6 +22,15 @@ mixers with `fused_mix`, one launch fewer and the same bits), `mix_up`, `inject_
 device the torch references below, which take the roundings those kernels document, a row at a time; `gemv` has its
 own host branch.
 One program a row (R, X: a chunk runs them at its rows unless its family hands in its prompt kernels with its landing).
+
+The seam as the generic passes run it (engine/methods/passes/plan.py): the stream between sites is one value, and
+    begin_step(regime, device, **begin)           (ctx, e) -> stream          the embedding rows into the stream
+    open_step(regime, device, **site.open)        (ctx, stream) -> (x, carry, stream)   a site's input
+    close_step(regime, device, **site.close)      (ctx, stream, y, carry) -> stream     its output put back
+    pre_step(regime, device, step)                (ctx, stream) -> stream     a pre-site op's step on the stream
+    end_step(regime, device, **end)               (ctx, stream) -> n          the head's input
+Here the stream is (h, n), n None where the last close made no norm (a pre-site op follows): the next open norms the
+streams first. The begin is the embedding row repeated over the streams.
 """
 
 from __future__ import annotations
@@ -167,3 +176,41 @@ class ResidualMixerHC(Residual):
 
     def bind(self, regime: str, device=None, rows: int | None = None) -> list:
         raise TypeError("a residual binds its open and its close at a site, each with its weights")
+
+    # ------------------------------------------------------------------ the seam as the passes run it
+    def begin_step(self, regime: str, device=None) -> Step:
+        check_regime(regime)
+        hc = self.hc
+        return Step(self.name, f"{self.name}.begin/{regime}", lambda ctx, e: (e.repeat(1, hc), None),
+                    Props(True, "R", True), launches=("repeat",), scalars=self._sc())
+
+    def open_step(self, regime: str, device=None, norm=None, down=None, up=None) -> Step:
+        start, mix = self.start(regime, device, norm), self.open(regime, device, down, up)
+
+        def run(ctx, s):
+            h, n = s
+            if n is None:
+                n = start(ctx, h)
+            x, di = mix(ctx, n)
+            return x, di, (h, n)
+        return Step(self.name, f"{self.name}.site/{regime}", run, Props(True, "R", True), subs=(start, mix),
+                    launches=start.launches + mix.launches, scalars=self._sc())
+
+    def close_step(self, regime: str, device=None, absorb=None, rank: int = 0, next_norm=None) -> Step:
+        c = self.close(regime, device, absorb, rank, next_norm)
+        return Step(self.name, c.name, lambda ctx, s, y, di: c(ctx, s[0], y, di), c.props, launches=c.launches,
+                    scalars=c.scalars, subs=(c,))
+
+    def pre_step(self, regime: str, device=None, step=None) -> Step:
+        check_regime(regime)
+        return Step(self.name, f"{self.name}.pre/{regime}", lambda ctx, s: (step(ctx, s[0]), None),
+                    step.props, launches=step.launches, subs=(step,))
+
+    def end_step(self, regime: str, device=None, norm=None, down=None, up=None) -> Step:
+        start, fin = self.start(regime, device, norm), self.final(regime, device, down, up)
+
+        def run(ctx, s):
+            h, n = s
+            return fin(ctx, start(ctx, h) if n is None else n)
+        return Step(self.name, f"{self.name}.end/{regime}", run, Props(True, "R", True), subs=(start, fin),
+                    launches=start.launches + fin.launches, scalars=self._sc())
