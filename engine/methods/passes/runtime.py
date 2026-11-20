@@ -12,7 +12,8 @@
     rt.decode(token, st), rt.verify(tokens, parents, st), rt.verify_multi([(tokens, parents, st)])
     rt.commit(st, path)                       keep a root path of the lane's last block: each op's commit step in the
                                               plan's order (window rows taken from the block, cache rows moved down,
-                                              a matrix state walked over the path), then the length moved
+                                              a matrix state walked over the path), then the length moved; captured
+                                              with `graphs` for a lone block when every op's commit step can be
 
 One part and one row is a decode step, one part and M rows a verify block, several parts the joint pass (D9). A
 lane's rows get the bits of its lone call: the steps that run once are block-invariant and R, and the plan runs the
@@ -72,6 +73,8 @@ class Runtime:
         self.cols = S.columns(model.ops())
         self.classed = [op for op in model.ops() if hasattr(op, "ctx_class")]
         self.committers = [op for op in model.ops() if hasattr(op, "commit_step")]
+        #: a commit is captured only when every op's commit step can be (`commit_graph`, default true)
+        self.commit_graph = all(getattr(op, "commit_graph", True) for op in self.committers)
         self._ccols = _commit_columns(self.committers)
         self._rb: dict = {}
         self._cb: dict = {}
@@ -200,7 +203,7 @@ class Runtime:
             def run():
                 for step in steps:
                     step(cctx)
-            if graphs is None or trace is not None:
+            if graphs is None or trace is not None or not self.commit_graph:
                 run()
             else:
                 # a joint pass's block has its own buffers: its commit runs eagerly, as the families' do

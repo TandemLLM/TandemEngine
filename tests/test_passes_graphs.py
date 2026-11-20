@@ -5,7 +5,8 @@ stand-in for the CUDA calls of a capture and a replay (a captured pass is run ag
      replayed after; another key captures its own; a drop resets them all
   2  what the warm-ups write is put back: a state's sections whole, its views' rows from its length on, so a captured
      pass writes the state once (a decode step's window advances one row, not three)
-  3  the runtime's decode steps and blocks from the cache equal the eager ones, logits and state, over several steps
+  3  the runtime's decode steps and blocks from the cache equal the eager ones, logits and state, over several steps;
+     a commit of the delta-rule model is never captured (its walk reads the path on the host) and equals the eager one
 
 Run: python tests/test_passes_graphs.py
 """
@@ -104,6 +105,13 @@ def test_the_runtimes_graphs_are_its_eager_passes(monkeypatch):
         assert torch.equal(rt.verify(*blk, a, graphs=gc)["logits"][:3].clone(), rt.verify(*blk, b)["logits"][:3])
     assert all(torch.equal(x, y) for x, y in zip(a.sections().values(), b.sections().values()))
     assert gc.captures == 2, gc.captures            # the decode step once, the block of 3 once (one context class)
+    assert not rt.commit_graph
+    rt.verify([7, 11, 23], [-1, 0, 1], a, graphs=gc)
+    rt.commit(a, [0, 1], graphs=gc)
+    rt.verify([7, 11, 23], [-1, 0, 1], b)
+    rt.commit(b, [0, 1])
+    assert gc.captures == 2 and a.length == b.length
+    assert all(torch.equal(x, y) for x, y in zip(a.sections().values(), b.sections().values()))
     return f"7 decode steps and 2 blocks from {gc.captures} graphs, equal to the eager passes"
 
 

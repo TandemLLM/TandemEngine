@@ -2,7 +2,8 @@
 
   1  a compiled plan's steps are the forward in order: the embedding, the residual's begin, each site's open, op and
      close, the end, the head's outputs, the pick's
-  2  the digest is the same for the same model and moves with the regime and with a bound scalar
+  2  the digest is the same for the same model and for one built again (no address in it), and moves with the regime
+     and with a bound scalar
   3  D9: a step whose kernels are block-invariant and R runs once over every lane's rows; a product that is not (a
      library GEMM past its row kernel's limit) makes its op (or the head) run a lane at a time in the same pass; the
      plan is joint while some op that reads weights still runs once
@@ -42,6 +43,7 @@ def test_the_digest():
     m = toy.model(layers=1)
     a, b = P.compile(m, "block").digest(), P.compile(m, "block").digest()
     assert a == b and len(a) == 64
+    assert P.compile(toy.model(layers=1), "block").digest() == a, "a model built again has the same digest"
     assert P.compile(m, "row").digest() != a, "the regime is in the digest"
     m.residual.eps = 1e-3
     assert P.compile(m, "block").digest() != a, "a bound scalar is in the digest"

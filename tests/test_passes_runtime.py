@@ -3,7 +3,8 @@
   1  P1 on LFM2.5's tiny model (its row kernels in the Triton interpreter): its description run by the runtime gives
      every digest of P1's script that its engine gives (both prompts fed by decode steps until the prompt pass,
      R30): decode steps, a chain block and a rollback, a tree and a moved path's commit, two lanes in one joint pass,
-     the cache state of both lanes
+     the cache state of both lanes; neither of its plans runs a step a lane at a time (its `_rows` is D9's rule);
+     its description built twice has the same plan digests
   2  D49: a decode step, a block, a commit and a joint pass issue no tensor operation outside a step (the staging
      copies of the control buffers aside)
   3  the matrix-state commit (tests/families/toy.py's gated delta-rule model): a tree's moved path committed leaves
@@ -20,6 +21,7 @@ from __future__ import annotations
 
 import os
 import sys
+import unittest
 
 os.environ.setdefault("TRITON_INTERPRET", "1")
 
@@ -47,21 +49,27 @@ def _lfm():
     from families import lfm2_moe as FL
     d = FL.build()
     eng = d.eng
-    rt = Runtime(describe(eng.cfg, eng.W, eng.experts, device="cpu", max_len=eng.max_len), "cpu", eng.max_len)
+
+    def rt():
+        return Runtime(describe(eng.cfg, eng.W, eng.experts, device="cpu", max_len=eng.max_len), "cpu", eng.max_len)
     return d, rt
 
 
 def test_p1_on_lfm_is_its_engines():
     if not _triton():
-        return "skipped: no Triton (LFM2.5's row kernels run in its interpreter here)"
+        raise unittest.SkipTest("no Triton (LFM2.5's row kernels run in its interpreter here)")
     from families import script
     from families.runtime import RowsPrompt, RuntimeDriver
-    d, rt = _lfm()
+    d, build = _lfm()
+    rt = build()
+    again = build()
+    assert all(rt.plan_digest(r) == again.plan_digest(r) for r in ("row", "block")), "a description built again"
     a = script.digests(RowsPrompt(d))
     b = script.digests(RowsPrompt(RuntimeDriver("lfm2_moe", rt, 128)))
     moved = sorted(k for k in set(a) | set(b) if a.get(k) != b.get(k))
     assert not moved, f"{len(moved)} of {len(a)} digests differ: {moved[:10]}"
-    assert rt.plans["block"].joint
+    fan = [s.name for pl in rt.plans.values() for s in pl.steps() if s.name.startswith("lanes/")]
+    assert not fan and rt.plans["block"].joint, f"LFM2.5's rows are D9's rule already: nothing a lane at a time {fan}"
     st = rt.new_state(128)
     with T.Recorder() as rec:
         rt.decode(5, st, trace=rec)

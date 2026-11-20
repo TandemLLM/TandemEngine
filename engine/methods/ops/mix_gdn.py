@@ -106,6 +106,9 @@ def _gdn_ctl(w):
 class MixGDN(Op):
     name = "mix.gdn"
     stateful = True
+    #: its commit walks the path on the host (`idx.tolist()`, the decode step's arithmetic a row at a time): the pass
+    #: runs it eagerly, never inside a captured graph, until a device commit kernel is handed in
+    commit_graph = False
 
     def __init__(self, layer: int, qkvz, ab, out, conv_weight, a_log, dt_bias, norm, key_heads: int, value_heads: int,
                  key_dim: int, value_dim: int, eps: float, sigmoid_gate: bool = False, chunk=None, dtype=torch.bfloat16):
