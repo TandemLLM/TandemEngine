@@ -9,8 +9,9 @@ record of the tree after.
 
 Pins (D46):
     p2     the launch record (engine/methods/passes/trace.py) of a chunk of 127, 128 and 129 rows, a decode
-           step, and blocks of 32 and 33 rows, each on a fresh lane; with the shared kernels' flags and the
-           attention backend context as events and Triton launches as events
+           step, and blocks of 32 and 33 rows, each on a fresh lane after one unrecorded run of the same case (the
+           steady pass, without a shape's first-call setup); with the shared kernels' flags and the attention
+           backend context as events and Triton launches as events
     p3     the digests of every row's logits and of the cache state after a prompt (two chunks and a tail where
            the lane holds them), 32 plain steps, drafted rounds of every width (one row kept a round), a tree,
            and two lanes in one pass
@@ -95,6 +96,13 @@ def record_p2(d, chunks=P2_CHUNKS, blocks=P2_BLOCKS) -> dict:
     cases = {}
 
     def one(name, fn):
+        try:
+            # once on a lane of its own first: an engine makes its constants and row buffers at a shape's first call
+            # and keeps them, and the record is of the pass a graph captures, not of that first call
+            fn(d.lane())
+        except (ValueError, RuntimeError, IndexError, AssertionError) as e:
+            cases[name] = {"skipped": f"{type(e).__name__}: {str(e)[:200]}"}
+            return
         lane = d.lane()
         try:
             with T.Recorder() as rec:
