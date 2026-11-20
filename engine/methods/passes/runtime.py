@@ -99,8 +99,9 @@ class Runtime:
     # ------------------------------------------------------------------ rows
     def stage(self, st, tokens, parents, key=None, trace=None) -> Part:
         M = len(tokens)
-        if M > self.model.block_rows + 1:
-            raise ValueError(f"a block of {M} rows: the row pass takes {self.model.block_rows + 1} at most")
+        if M > self.model.block_rows:
+            raise ValueError(f"a block of {M} rows: the row pass takes {self.model.block_rows} at most (the width "
+                             "its block plan is compiled for)")
         w = S.walk(tokens, parents, st.length, getattr(st, "delta", 0))
         rb = self.row_buffers(M, key)
         if trace is not None:

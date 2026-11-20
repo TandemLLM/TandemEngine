@@ -9,7 +9,9 @@ A description is data (D2):
         stream before it (a table lookup, image rows), the observers that read its input and output and write nothing
     Model(embed, residual, begin={...}, sites=[...], end={...}, head, pick, vocab, hidden, dtype, block_rows=32)
         the whole forward: the embedding, the residual op and its begin and end arguments, the flat list of sites, the
-        head and the pick; `block_rows`: the most rows a joint pass of several lanes takes
+        head and the pick; `block_rows`: the most rows a block takes, alone or with other lanes' blocks in one pass.
+        The block plan is compiled at that width and the runtime admits no wider block, so every property the plan
+        claims holds at every width it runs (a family's drafter cuts at it: `max_rows`)
 
 `compile(model, regime, device, rows)` binds every op for the regime (one step a part, in the forward's order) and
 decides the lane mode (D9) of each op's step (the embedding, each site's op and observers, the head): "once" over

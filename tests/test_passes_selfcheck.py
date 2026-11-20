@@ -1,7 +1,7 @@
 """ENG-504 (R29d): the self-check (engine/methods/passes/selfcheck.py) on the CPU.
 
-  1  on tests/families/toy.py's model it passes every case: chains of every width, a tree, two lanes in one pass, a
-     state rebuilt from the sequence's image
+  1  on tests/families/toy.py's model it passes every case: chains of every width up to the widest block the runtime
+     admits (its defaults), a tree, two lanes in one pass, a state rebuilt from the sequence's image
   2  on LFM2.5's description (its row kernels in the Triton interpreter) it passes
   3  a block regime that is not the decode step's (one ulp added to a block's logits) fails at the first chain's first
      row, and the result says where
@@ -31,11 +31,12 @@ PROMPT = [5, 9, 31, 17, 22, 3, 40, 41, 12, 7]
 
 
 def test_every_case_passes_on_a_model_of_library_ops():
-    rt = Runtime(toy.model(), "cpu", 128)
-    res = self_check(rt, PROMPT, steps=12, widths=(2, 3, 4, 8, 12), log=None)
+    rt = Runtime(toy.model(layers=1, block_rows=12), "cpu", 128)
+    res = self_check(rt, PROMPT, log=None)
     assert res["ok"], res
     kinds = {c for c, _ in res["cases"]}
     assert kinds == {"chain", "tree", "lanes", "image"} and res["rows"] == 12, res
+    assert sorted(w for c, w in res["cases"] if c == "chain") == list(range(2, 13)), "every width to the widest"
     return f"{len(res['cases'])} cases over {res['rows']} rows"
 
 

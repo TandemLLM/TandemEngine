@@ -11,8 +11,8 @@
      the state its decode steps leave, and the next decode step's logits; a chain's first rows likewise
   4  two lanes in one pass are each lane's lone verify; so are they when the MLP and the head are G past 3 rows (the
      plan runs them a lane at a time inside the pass, D9: 5 rows together, 2 and 3 alone)
-  5  refused: more rows than a joint pass takes, a block past the row pass's width, a commit of a path that is not a
-     root path of the last block
+  5  refused: more rows than a joint pass takes, a block one row past the width the block plan is compiled for (a
+     block of that width runs), a commit of a path that is not a root path of the last block
 
 Run: python tests/test_passes_runtime.py
 """
@@ -178,7 +178,7 @@ def test_what_the_runtime_refuses():
     a = _fed(rt, PROMPT)
     cases = ((lambda: Runtime(toy.model(layers=1, block_rows=4), "cpu", 64).verify_multi(
                  [([1, 2, 3], [-1, 0, 1], _fed(rt, [1])), ([3, 4], [-1, 0], _fed(rt, [2]))]), "at most 4"),
-             (lambda: rt.verify(list(range(4, 22)), list(range(-1, 17)), a), "17 at most"),
+             (lambda: rt.verify(list(range(4, 21)), list(range(-1, 16)), a), "16 at most"),
              (lambda: (rt.verify([1, 2, 3], [-1, 0, 0], a), rt.commit(a, [0, 2, 1])), "not a root path"))
     for fn, why in cases:
         try:
@@ -187,6 +187,7 @@ def test_what_the_runtime_refuses():
             assert why in str(e), (why, str(e))
         else:
             raise AssertionError(why)
+    assert rt.verify(list(range(4, 20)), list(range(-1, 15)), a)["logits"].shape[0] == 16
 
 
 if __name__ == "__main__":

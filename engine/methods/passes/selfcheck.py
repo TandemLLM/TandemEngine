@@ -1,10 +1,11 @@
 """The load-time self-check, once for every description (ENG-504, R29d; design D41): a recorded plain decode replayed
 as blocks, bit for bit. Any difference leaves speculation off.
 
-    self_check(rt, prompt, steps=24, widths=(2, 3, 4, 8, 16, 32), feed=None, log=print) -> dict
+    self_check(rt, prompt, steps=None, widths=None, feed=None, log=print) -> dict
 
 The prompt is fed (`feed(rt, tokens, state) -> last logits`: the prompt pass, R30; without one, decode steps), then
-`steps` greedy tokens decoded one at a time, each row's logits kept. From the state as the prompt left it (its
+`steps` greedy tokens decoded one at a time (by default the widest block the runtime admits, `block_rows`), each
+row's logits kept. `widths`: the chains' widths, by default every width from 2 to the widest. From the state as the prompt left it (its
 sections put back in place, its length moved back; the rows past the length are written again by every block):
 
     chains   the decoded tokens as one chain block of each width: row i is decode step i's row
@@ -31,9 +32,11 @@ def _first_diff(got, want, rows) -> int | None:
 
 
 @torch.no_grad()
-def self_check(rt, prompt: list, steps: int = 24, widths=(2, 3, 4, 8, 16, 32), feed=None, log=print) -> dict:
-    cap = min(rt.max_len, len(prompt) + steps + 96)
+def self_check(rt, prompt: list, steps: int | None = None, widths=None, feed=None, log=print) -> dict:
     B = rt.model.block_rows
+    steps = B if steps is None else int(steps)
+    widths = range(2, B + 1) if widths is None else widths
+    cap = min(rt.max_len, len(prompt) + steps + 96)
 
     def fed():
         st = rt.new_state(cap)
