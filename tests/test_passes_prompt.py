@@ -9,6 +9,8 @@
   2  a model of row-wise kernels (tests/families/toy.py: R and X at every row count): a prompt cut into chunks of 1, 3,
      5 and 14 rows, a chunk a pass and in windows of 2 and 3 chunks a pass (one pass each, layer-major), leaves its
      decode steps' bits: the last logits, the state, every row's final rows
+  2b with the MLP G past 3 rows (a library GEMM), its step runs a part at a time inside a window's and a burst's pass
+     ("lanes/mlp.dense/chunk") while the rest runs once: a window and a burst leave a chunk a pass's bits
   3  the joint prefill: a burst of three prompts in lockstep chunks (one pass a round) leaves each prompt's own bits;
      more prompts than a pass takes run in groups; a pass of more chunks than the plan's width is refused
   4  the yield: a prompt that gives the turn after every site to another lane (its decode step, a verify block and its
@@ -128,6 +130,34 @@ def test_chunks_and_windows_leave_the_decode_steps_bits():
             assert torch.equal(st.hidden, ref_h), (chunk, window)
             n += 1
     return f"{n} cuts and windows: the decode steps' bits"
+
+
+def test_a_g_step_a_part_at_a_time_inside_a_window_and_a_burst():
+    from engine.methods.formats.bf16 import Plain
+    m = toy.model()
+    small = (Plain(rows=toy.rowwise, rows_max=3),)
+    for site in m.sites[1::2]:
+        site.op.gate_up.formats = small
+        site.op.down.formats = small
+    rt = Runtime(m, "cpu", 96)
+    pl = rt.plan("chunk")
+    assert rt.prefill_joint_ok and [b.op.name for b in pl.sites][1::2] == ["lanes/mlp.dense/chunk"] * 2
+    ref = rt.new_state(96)
+    ref_lg = rt.prompt(ref, PROMPT, chunk=5)
+    st = rt.new_state(96)
+    with T.Recorder() as rec:
+        lg = rt.prompt(st, PROMPT, chunk=5, window=3, trace=rec)
+    assert "lanes/mlp.dense/chunk" in {e["step"] for e in rec.events} and rec.outside() == []
+    assert torch.equal(lg, ref_lg) and not _same_state(st, ref) and torch.equal(st.hidden, ref.hidden)
+    alone = []
+    for p in (PROMPT, PROMPT[:8]):
+        s_ = rt.new_state(96)
+        alone.append((s_, rt.prompt(s_, p, chunk=5)))
+    states = [rt.new_state(96), rt.new_state(96)]
+    outs = rt.prompts(list(zip(states, (PROMPT, PROMPT[:8]))), chunk=5)
+    for (ref_, lg_), s_, got in zip(alone, states, outs):
+        assert torch.equal(got, lg_) and not _same_state(s_, ref_) and torch.equal(s_.hidden, ref_.hidden)
+    return "a window of 3 chunks and a burst of 2 with the MLP a part at a time: a chunk a pass's bits"
 
 
 def test_a_burst_in_one_pass_a_round():

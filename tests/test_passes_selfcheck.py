@@ -1,10 +1,11 @@
 """ENG-504 (R29d): the self-check (engine/methods/passes/selfcheck.py) on the CPU.
 
   1  on tests/families/toy.py's model it passes every case: chains of every width up to the widest block the runtime
-     admits (its defaults), a tree, two lanes in one pass, a state rebuilt from the sequence's image
+     admits (its defaults), a tree, two lanes in one pass, a state rebuilt from the sequence's image; with the prompt
+     fed by decode steps (the row pass alone) and by the prompt pass (its default)
   2  on LFM2.5's description (its row kernels in the Triton interpreter) it passes
   3  a block regime that is not the decode step's (one ulp added to a block's logits) fails at the first chain's first
-     row, and the result says where
+     row, and the result says where (the prompt fed by decode steps: the row pass alone)
 
 Run: python tests/test_passes_selfcheck.py
 """
@@ -32,11 +33,12 @@ PROMPT = [5, 9, 31, 17, 22, 3, 40, 41, 12, 7]
 
 def test_every_case_passes_on_a_model_of_library_ops():
     rt = Runtime(toy.model(layers=1, block_rows=12), "cpu", 128)
-    res = self_check(rt, PROMPT, log=None)
-    assert res["ok"], res
-    kinds = {c for c, _ in res["cases"]}
-    assert kinds == {"chain", "tree", "lanes", "image"} and res["rows"] == 12, res
-    assert sorted(w for c, w in res["cases"] if c == "chain") == list(range(2, 13)), "every width to the widest"
+    for feed in ("decode", None):
+        res = self_check(rt, PROMPT, feed=feed, log=None)
+        assert res["ok"], (feed, res)
+        kinds = {c for c, _ in res["cases"]}
+        assert kinds == {"chain", "tree", "lanes", "image"} and res["rows"] == 12, res
+        assert sorted(w for c, w in res["cases"] if c == "chain") == list(range(2, 13)), "every width to the widest"
     return f"{len(res['cases'])} cases over {res['rows']} rows"
 
 
@@ -64,7 +66,7 @@ def test_a_block_that_is_not_the_decode_step_fails():
         for p in ctx.parts:
             p.rb["logits"].view(-1)[:1].view(torch.int32).add_(1)
     pl.head = off
-    res = self_check(rt, PROMPT, steps=6, widths=(2, 4), log=None)
+    res = self_check(rt, PROMPT, steps=6, widths=(2, 4), feed="decode", log=None)
     assert not res["ok"] and res["first_diff"] == ("chain", 2, 0), res
 
 
