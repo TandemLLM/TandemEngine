@@ -14,7 +14,9 @@ A record is what a pass issues at the launch boundary, in order, one event each:
 
 Inside a launch or a call nothing else is recorded: it is one unit. An argument's producer is the event that
 last wrote its storage ("e<i>"), else the caller's name for it (`name`, `names`), else the order in which the
-record first saw it ("in<k>"), so two runs of the same plan give the same labels. An operation writes its
+record first saw it ("in<k>"), so two runs of the same plan give the same labels: every tensor the record labels
+is kept alive while it is open, so no storage's address is taken again by another (P2 runs on a tiny model). A
+Python scalar reaches the dispatcher as a 0-dim host tensor; its value is recorded with it. An operation writes its
 outputs and every argument its schema marks written; a launch writes what it returns, what the caller says it
 writes (`writes`), and every tensor argument nothing had written since its allocation.
 
@@ -108,6 +110,8 @@ class Recorder:
         self._names: dict = {}        # storage -> the caller's name
         self._seen: dict = {}         # storage -> "in<k>"
         self._control: set = set()    # storages of control buffers
+        self._keep: list = []         # every tensor the record labelled or saw written, alive until it closes: no
+                                      # storage is freed and its address taken again while a label points at it
         self._steps: list = []
         self._flags: dict = {}
         self._last: dict = {}
@@ -139,6 +143,7 @@ class Recorder:
         k = _key(t)
         if k is None:
             return None
+        self._keep.append(t)
         if k in self._writer:
             return self._writer[k]
         if k in self._names:
@@ -150,8 +155,16 @@ class Recorder:
 
     def _arg(self, v):
         if torch.is_tensor(v):
-            return {"t": list(v.shape), "s": list(v.stride()), "dtype": str(v.dtype).replace("torch.", ""),
-                    "src": self._label(v)}
+            d = {"t": list(v.shape), "s": list(v.stride()), "dtype": str(v.dtype).replace("torch.", ""),
+                 "src": self._label(v)}
+            if v.dim() == 0 and v.device.type == "cpu":
+                # a Python scalar reaches the dispatcher as a 0-dim host tensor: its value is a scalar of the call
+                self._quiet += 1
+                try:
+                    d["v"] = _scalar(v.item())
+                finally:
+                    self._quiet -= 1
+            return d
         if isinstance(v, (list, tuple)):
             return [self._arg(x) for x in v]
         return _scalar(v)
@@ -169,6 +182,7 @@ class Recorder:
         k = _key(t)
         if k is None:
             return
+        self._keep.append(t)
         self._writer[k] = f"e{ev['i']}"
         if alloc:
             self._fresh.add(k)
@@ -360,6 +374,7 @@ class Recorder:
             self._mode.__exit__(*exc)
         finally:
             self._active = False
+            self._keep = []
             while self._undo:
                 self._undo.pop()()
         return False
