@@ -17,12 +17,17 @@ from engine.methods.ops.base import Op, Props, Step, check_regime
 from engine.methods.ops.registry import register
 
 
-def gated_reference(o: torch.Tensor, z: torch.Tensor, w: torch.Tensor, eps: float, sigmoid: bool) -> torch.Tensor:
+def _gated_row(o, z, w, eps, sigmoid):
     v = o.float()
     n = (v * torch.rsqrt(v.pow(2).mean(-1, keepdim=True) + eps)).to(torch.bfloat16)
     y = (w.float() * n.float()).to(torch.bfloat16)
     g = torch.sigmoid(z.float()) if sigmoid else F.silu(z.float())
     return (y.float() * g).to(torch.bfloat16)
+
+
+def gated_reference(o: torch.Tensor, z: torch.Tensor, w: torch.Tensor, eps: float, sigmoid: bool) -> torch.Tensor:
+    """A row at a time (a CPU's vector math may round a value by where it sits in the vector)."""
+    return torch.cat([_gated_row(o[i:i + 1], z[i:i + 1], w, eps, sigmoid) for i in range(o.shape[0])])
 
 
 @register
