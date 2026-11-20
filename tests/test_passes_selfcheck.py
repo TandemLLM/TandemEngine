@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import sys
+import unittest
 
 os.environ.setdefault("TRITON_INTERPRET", "1")
 
@@ -42,7 +43,7 @@ def test_it_passes_on_lfm():
     try:
         import triton  # noqa: F401
     except ImportError:
-        return "skipped: no Triton (LFM2.5's row kernels run in its interpreter here)"
+        raise unittest.SkipTest("no Triton (LFM2.5's row kernels run in its interpreter here)")
     from engine.models.lfm2_moe.describe import describe
     from tests.test_lfm2_moe_engine import tiny
     cfg, eng, _ = tiny()

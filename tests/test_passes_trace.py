@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 import sys
+import unittest
 import types
 
 os.environ.setdefault("TRITON_INTERPRET", "1")         # before triton is imported: test 7 runs on the CPU
@@ -210,7 +211,7 @@ def test_triton_launches_are_events():
         import triton
         import triton.language as tl
     except ImportError:
-        return "skipped: no Triton here"
+        raise unittest.SkipTest("no Triton here")
 
     @triton.jit
     def _twice(x_ptr, y_ptr, N: tl.constexpr):

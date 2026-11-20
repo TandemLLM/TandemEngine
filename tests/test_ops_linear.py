@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import os
 import sys
+import unittest
 import types
 
 os.environ.setdefault("TRITON_INTERPRET", "1")         # the families' row kernels in the interpreter, on the CPU
@@ -133,7 +134,7 @@ def hy4(cuts):
 
 def test_lfm2_moe_lin_and_head():
     if not _triton():
-        return "skipped: no Triton (the row kernels run in its interpreter here)"
+        raise unittest.SkipTest("no Triton (the row kernels run in its interpreter here)")
     from engine.models.lfm2_moe.engine import Lfm2MoeEngine as E
     fmts = lfm()
     n = _check("lfm2_moe", fmts, lambda x, w: E.lin(None, x, w), [("exl3", _exl3()), ("exl3.k25", _exl3(kb=25)),
@@ -145,7 +146,7 @@ def test_lfm2_moe_lin_and_head():
 
 def test_flint_lin_and_head():
     if not _triton():
-        return "skipped: no Triton (the row kernels run in its interpreter here)"
+        raise unittest.SkipTest("no Triton (the row kernels run in its interpreter here)")
     from engine.models.flint.engine import FlintEngine as E
     fmts = flint()
     n = _check("flint", fmts, lambda x, w: E.lin(None, x, w),
@@ -157,7 +158,7 @@ def test_flint_lin_and_head():
 
 def test_nemotron_h_lin_mm_and_head():
     if not _triton():
-        return "skipped: no Triton (the row kernels run in its interpreter here)"
+        raise unittest.SkipTest("no Triton (the row kernels run in its interpreter here)")
     from engine.models.nemotron_h.engine import NemotronHEngine as E
     fmts = nemotron_h()
     ws = [("exl3", _exl3()), ("packed", _Packed(_plain())), ("bf16", _plain())]

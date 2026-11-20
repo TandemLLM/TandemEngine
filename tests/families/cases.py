@@ -7,6 +7,7 @@ which the CPU suite runs in a process of its own):
 
 from __future__ import annotations
 
+import unittest
 from families import base, script
 
 
@@ -21,7 +22,7 @@ def have_triton() -> bool:
 def check(name: str) -> str:
     mod = base.family(name)
     if mod.NEEDS == "triton" and not have_triton():
-        return f"skipped: {name} runs its Triton kernels in the interpreter, and Triton is not installed"
+        raise unittest.SkipTest(f"{name} runs its Triton kernels in the interpreter, and Triton is not installed")
     d = mod.build()
     a = script.digests(d)
     b = script.digests(d)

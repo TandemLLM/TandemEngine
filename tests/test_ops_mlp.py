@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import os
 import sys
+import unittest
 import types
 
 os.environ.setdefault("TRITON_INTERPRET", "1")
@@ -39,7 +40,7 @@ def _skip():
     try:
         import triton  # noqa: F401
     except ImportError:
-        return "skipped: no Triton (LFM2.5's row kernels run in its interpreter here)"
+        raise unittest.SkipTest("no Triton (LFM2.5's row kernels run in its interpreter here)")
     return None
 
 

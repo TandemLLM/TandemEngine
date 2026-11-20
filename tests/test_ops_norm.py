@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import sys
+import unittest
 import types
 
 os.environ.setdefault("TRITON_INTERPRET", "1")
@@ -55,7 +56,7 @@ def _triton():
 
 def test_the_seam_is_the_groups_kernels():
     if not _triton():
-        return "skipped: no Triton (the row kernels run in its interpreter here)"
+        raise unittest.SkipTest("no Triton (the row kernels run in its interpreter here)")
     from engine.models.flint import kernels as FLK
     from engine.models.lfm2_moe import kernels as K
     eps = 1e-5
@@ -79,7 +80,7 @@ def test_the_seam_is_the_groups_kernels():
 
 def test_the_seam_twins():
     if not _triton():
-        return "skipped: no Triton (the row kernels run in its interpreter here)"
+        raise unittest.SkipTest("no Triton (the row kernels run in its interpreter here)")
     from engine.models.lfm2_moe import kernels as K
     close = ResidualAdd(K.add_rms, 1e-5).close("block", next_norm=_t(1, 7)[0])
     h, d = _t(24, 4), _t(24, 5)
