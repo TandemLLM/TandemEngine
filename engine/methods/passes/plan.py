@@ -12,11 +12,14 @@ A description is data (D2):
         head and the pick; `block_rows`: the most rows a joint pass of several lanes takes
 
 `compile(model, regime, device, rows)` binds every op for the regime (one step a part, in the forward's order) and
-decides each top-level step's lane mode (D9): "once" over every lane's rows when its steps that run once are
-block-invariant and R (their kernels give a row the bits of its lone call), else "each", the whole step a lane at a
-time. A stateful op's core runs a lane at a time inside its step either way. The plan runs (`run`) the forward's
-dataflow and nothing else: every tensor operation is a step's (D49), and the fan-out of an "each" step is a step of
-its own ("lanes/<name>").
+decides the lane mode (D9) of each op's step (the embedding, each site's op and observers, the head): "once" over
+every lane's rows when its steps that run once are block-invariant and R (their kernels give a row the bits of its
+lone call), else "each", the whole step a lane at a time inside the same pass. A stateful op's core runs a lane at a
+time inside its step either way. The residual's seam steps must run once (a residual's kernel is R by its contract);
+a plan whose seam would not is refused. `joint` (the `joint_verify` capability): some op that reads weights (a site's
+op, the head) runs once over every lane's rows, so a pass of several lanes saves reads. The plan runs (`run`) the
+forward's dataflow and nothing else: every tensor operation is a step's (D49), and the fan-out of an "each" step is a
+step of its own ("lanes/<name>").
 
 The digest (D49): the regime, the rows, and each step in order with its op, name, launches, bound scalars, properties,
 lane mode and sub-steps. A pass edit then moves a family's fingerprint only when that family's plan changes.
@@ -106,6 +109,8 @@ def _fan_out(step: Step, nin: int) -> Step:
         for p in parts:
             sub = _One(ctx, p)
             outs.append(step(sub, *[x[p.sl] if i < nin and torch.is_tensor(x) else x for i, x in enumerate(a)]))
+        if all(o is None for o in outs):
+            return None
         return torch.cat(outs)
     return Step("lanes", f"lanes/{step.name}", run, step.props, launches=step.launches, stateful=step.stateful,
                 lanes="each", subs=(step,))
@@ -125,14 +130,26 @@ class _One:
 class Plan:
     def __init__(self, regime: str, rows: int, embed: Step, begin: Step, sites: list, end: Step, head: Step, pick: Step):
         self.regime, self.rows = regime, rows
-        self.embed, self.begin, self.sites, self.end, self.head, self.pick = embed, begin, sites, end, head, pick
-        self.lanes = {}
+        for st in [begin, end] + [x for b in sites for x in list(b.pre) + [b.open, b.close]]:
+            if lane_mode(st) != "once":
+                raise ValueError(f"{st.name}: the residual's seam runs once over every lane's rows (block-invariant "
+                                 "and R)")
+        self.lanes: list = []
+
+        def mode(step, nin):
+            m = lane_mode(step)
+            self.lanes.append((step.name, m))
+            return step if m == "once" else _fan_out(step, nin)
+        embed = mode(embed, 0)
+        weighty = []
         for b in sites:
-            mode = lane_mode(b.op)
-            self.lanes[id(b.op)] = mode
-            if mode == "each":
-                b.op = _fan_out(b.op, 1)
-        self.joint = all(m == "once" for m in self.lanes.values())
+            b.op = mode(b.op, 1)
+            weighty.append(self.lanes[-1][1])
+            b.observers = [mode(o, 2) for o in b.observers]
+        head = mode(head, 1)
+        weighty.append(self.lanes[-1][1])
+        self.joint = "once" in weighty
+        self.embed, self.begin, self.sites, self.end, self.head, self.pick = embed, begin, sites, end, head, pick
 
     def steps(self) -> list:
         out = [self.embed, self.begin]

@@ -4,7 +4,8 @@
      close, the end, the head's outputs, the pick's
   2  the digest is the same for the same model and moves with the regime and with a bound scalar
   3  D9: a step whose kernels are block-invariant and R runs once over every lane's rows; a product that is not (a
-     library GEMM past its row kernel's limit) makes its op run a lane at a time, and the plan is then not joint
+     library GEMM past its row kernel's limit) makes its op (or the head) run a lane at a time in the same pass; the
+     plan is joint while some op that reads weights still runs once
   4  the model's ops, their declared state in order, and their scratch rows
 
 Run: python tests/test_passes_plan.py
@@ -50,16 +51,24 @@ def test_the_digest():
 
 def test_lane_modes():
     m = toy.model(layers=1, block_rows=16)
-    small = [Plain(rows=toy.rowwise, rows_max=8)]
-    mlp = m.sites[1].op
+    small = (Plain(rows=toy.rowwise, rows_max=8),)
+    mlp, mix = m.sites[1].op, m.sites[0].op
     for lin in (mlp.gate_up, mlp.down):
-        lin.formats = tuple(small)
+        lin.formats = small
     pl = P.compile(m, "block")
-    assert not pl.joint
     ops = [b.op for b in pl.sites]
     assert ops[0].name == "mix.gdn/block" and ops[1].name == "lanes/mlp.dense/block", [o.name for o in ops]
     assert P.lane_mode(ops[1].subs[0]) == "each" and P.lane_mode(ops[0]) == "once"
-    assert P.compile(m, "block", rows=8).joint, "within the row kernel's limit the plan is joint again"
+    assert pl.joint, "the mixer's projections and the head still run once over every lane's rows"
+    assert pl.head.name == "head.outputs/block" and pl.embed.name == "embed/block"
+    m.head.formats = small
+    for lin in (mix.qkvz, mix.outp):
+        lin.formats = small
+    pl = P.compile(m, "block")
+    assert [b.op.name for b in pl.sites] == ["lanes/mix.gdn/block", "lanes/mlp.dense/block"]
+    assert pl.head.name == "lanes/head.outputs/block" and not pl.joint, "nothing that reads weights runs once"
+    pl = P.compile(m, "block", rows=8)
+    assert pl.joint and not any(s.name.startswith("lanes/") for s in pl.steps()), "within the row kernels' limit"
 
 
 def test_ops_state_and_scratch():

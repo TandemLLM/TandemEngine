@@ -8,9 +8,10 @@
      copies of the control buffers aside)
   3  the matrix-state commit (tests/families/toy.py's gated delta-rule model): a tree's moved path committed leaves
      the state its decode steps leave, and the next decode step's logits; a chain's first rows likewise
-  4  two lanes in one pass are each lane's lone verify
-  5  refused: a joint pass over a plan that cannot run once over several lanes, more rows than a joint pass takes, a
-     block past the row pass's width, a commit of a path that is not a root path of the last block
+  4  two lanes in one pass are each lane's lone verify; so are they when the MLP and the head are G past 3 rows (the
+     plan runs them a lane at a time inside the pass, D9: 5 rows together, 2 and 3 alone)
+  5  refused: more rows than a joint pass takes, a block past the row pass's width, a commit of a path that is not a
+     root path of the last block
 
 Run: python tests/test_passes_runtime.py
 """
@@ -141,15 +142,33 @@ def test_two_lanes_in_one_pass_are_each_lanes_own():
     return "4 and 3 rows: each lane's lone rows"
 
 
-def test_what_the_runtime_refuses():
+def test_a_lane_at_a_time_inside_the_joint_pass():
     from engine.methods.formats.bf16 import Plain
     m = toy.model(layers=1, block_rows=16)
+    small = (Plain(rows=toy.rowwise, rows_max=3),)
     for lin in (m.sites[1].op.gate_up, m.sites[1].op.down):
-        lin.formats = (Plain(rows=toy.rowwise, rows_max=8),)
+        lin.formats = small
+    m.head.formats = small
     rt = Runtime(m, "cpu", 64)
-    a, b = _fed(rt, PROMPT), _fed(rt, PROMPT)
-    cases = ((lambda: rt.verify_multi([([1, 2], [-1, 0], a), ([3], [-1], b)]), "cannot run once"),
-             (lambda: Runtime(toy.model(layers=1, block_rows=4), "cpu", 64).verify_multi(
+    pl = rt.plans["block"]
+    assert pl.sites[1].op.name == "lanes/mlp.dense/block" and pl.head.name == "lanes/head.outputs/block"
+    a, b, a2, b2 = _fed(rt, PROMPT), _fed(rt, PROMPT[:2]), _fed(rt, PROMPT), _fed(rt, PROMPT[:2])
+    blocks = (([7, 11], [-1, 0]), ([5, 6, 47], [-1, 0, 0]))
+    with T.Recorder() as rec:
+        rbs = rt.verify_multi([(t, p, st) for (t, p), st in zip(blocks, (a, b))], trace=rec)
+    assert {"lanes/mlp.dense/block", "lanes/head.outputs/block"} <= {e["step"] for e in rec.events}
+    assert rec.outside() == []
+    for rb, (t, p), st in zip(rbs, blocks, (a2, b2)):
+        want = rt.verify(t, p, st)["logits"][:len(t)].clone()
+        assert torch.equal(rb["logits"][:len(t)], want)
+        assert torch.equal(rb["next"][:len(t)], want.argmax(-1))
+    return "2 and 3 rows with a G MLP and head: each lane's lone rows"
+
+
+def test_what_the_runtime_refuses():
+    rt = Runtime(toy.model(layers=1, block_rows=16), "cpu", 64)
+    a = _fed(rt, PROMPT)
+    cases = ((lambda: Runtime(toy.model(layers=1, block_rows=4), "cpu", 64).verify_multi(
                  [([1, 2, 3], [-1, 0, 1], _fed(rt, [1])), ([3, 4], [-1, 0], _fed(rt, [2]))]), "at most 4"),
              (lambda: rt.verify(list(range(4, 22)), list(range(-1, 17)), a), "17 at most"),
              (lambda: (rt.verify([1, 2, 3], [-1, 0, 0], a), rt.commit(a, [0, 2, 1])), "not a root path"))

@@ -15,8 +15,8 @@
                                               a matrix state walked over the path), then the length moved
 
 One part and one row is a decode step, one part and M rows a verify block, several parts the joint pass (D9). A
-lane's rows get the bits of its lone call: the steps that run once are block-invariant and R, or the plan runs them a
-lane at a time. The runtime holds no value of a sequence after a call returns; everything a sequence owns is on its
+lane's rows get the bits of its lone call: the steps that run once are block-invariant and R, and the plan runs the
+others a lane at a time in the same pass. The runtime holds no value of a sequence after a call returns; everything a sequence owns is on its
 state, everything a call needs on its row buffers. It computes nothing itself: staging fills host buffers, the plan
 runs steps, and the copies of the control buffers to the device are the recorder's staging copies (D49).
 """
@@ -113,11 +113,8 @@ class Runtime:
             p.sl = slice(r0, r0 + p.M)
             r0 += p.M
         plan = self.plans["row" if r0 == 1 else "block"]
-        if len(parts) > 1:
-            if not plan.joint:
-                raise ValueError("this model's block regime has a step that cannot run once over several lanes")
-            if r0 > self.model.block_rows:
-                raise ValueError(f"a joint pass of {r0} rows: at most {self.model.block_rows}")
+        if len(parts) > 1 and r0 > self.model.block_rows:
+            raise ValueError(f"a joint pass of {r0} rows: at most {self.model.block_rows}")
         ctx = Ctx("row" if r0 == 1 else "block", parts, write, trace)
         if graphs is None or trace is not None:
             plan.run(ctx)

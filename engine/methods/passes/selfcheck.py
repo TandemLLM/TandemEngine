@@ -8,7 +8,8 @@ The prompt is fed (`feed(rt, tokens, state) -> last logits`: the prompt pass, R3
 sections put back in place, its length moved back; the rows past the length are written again by every block):
 
     chains   the decoded tokens as one chain block of each width: row i is decode step i's row
-    tree     a block whose root path is the chain and whose other branches are not: the path's rows are the steps'
+    tree     a block in DFS pre-order with a side leaf before the chain's branch: the path's rows (each at a cache row
+             one past its position) are the steps'
     lanes    two lanes' chains in one joint pass (a second state fed the same prompt): each lane's rows are the steps'
     image    a fresh state given the sequence's image (its sections, its views' rows below the length): its chain's
              rows are the steps'
@@ -70,10 +71,10 @@ def self_check(rt, prompt: list, steps: int = 24, widths=(2, 3, 4, 8, 16, 32), f
     if M >= 4:
         back()
         side = (toks[1] + 1) % rt.model.vocab
-        got = rt.verify([toks[0], toks[1], side, toks[2], toks[3]], [-1, 0, 0, 1, 3], st)["logits"]
-        note("tree", 5, _first_diff(got, rows, [0, 1, 3, 4]))
+        got = rt.verify([toks[0], side, toks[1], toks[2], toks[3]], [-1, 0, 0, 2, 3], st)["logits"]
+        note("tree", 5, _first_diff(got, rows, [0, 2, 3, 4]))
     w1, w2 = min(M, B // 2), min(M, B - B // 2)
-    if w1 and w2 and rt.plans["block"].joint:
+    if w1 and w2:
         back()
         other, _ = fed()
         rbs = rt.verify_multi([(toks[:w1], _chain(w1), st), (toks[:w2], _chain(w2), other)])
