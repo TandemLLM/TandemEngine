@@ -16,6 +16,8 @@ from __future__ import annotations
 import os
 import sys
 
+os.environ.setdefault("TRITON_INTERPRET", "1")
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, HERE)
