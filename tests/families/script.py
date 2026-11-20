@@ -2,9 +2,9 @@
 
 On one lane: a prompt, three decode steps, a chain block of five rows and a rollback to three of them,
 a decode step, a tree of nine rows and the commit of a moved path, a decode step, the cache state. Then
-a second lane with a shorter prompt, and a block on each lane in one pass (the family's joint pass, or
-each alone where it has none here), each lane's commit of a path, a decode step on each, both lanes'
-cache states. Every token is in [4, 60): the smallest tiny vocabulary is 64 and ids below 4 are special
+a second lane with a shorter prompt, and a block on each lane in one pass and each lane's commit of a path
+(where the family has no joint pass here, each lane verifies and commits in turn), a decode step on each,
+both lanes' cache states. Every token is in [4, 60): the smallest tiny vocabulary is 64 and ids below 4 are special
 in some families.
 
 `run(driver)` returns name -> tensor; `digests(driver)` name -> sha256 of the bytes (tests/byte_pins.py
@@ -44,9 +44,13 @@ def run(d) -> dict:
         items = [(a, *LANES[0]), (b, *LANES[1])]
         joint = d.joint(items)
         for j, (lane, toks, par) in enumerate(items):
+            # a lone lane verifies and commits in turn: an engine may keep its last block on itself, not the lane
             out[f"lanes.{j}.block"] = joint[j] if joint is not None else d.verify(lane, toks, par)
-        for j, (lane, _, _) in enumerate(items):
-            d.commit(lane, LANE_PATHS[j])
+            if joint is None:
+                d.commit(lane, LANE_PATHS[j])
+        if joint is not None:
+            for j, (lane, _, _) in enumerate(items):
+                d.commit(lane, LANE_PATHS[j])
         for j, lane in enumerate((a, b)):
             out[f"lanes.{j}.decode"] = d.decode(lane, 9)
             out.update({f"state.lane{j}.{k}": v for k, v in d.state(lane).items()})
