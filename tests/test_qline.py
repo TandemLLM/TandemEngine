@@ -133,8 +133,10 @@ class QToy:
         self.kv = types.SimpleNamespace(length=0, max_len=max_len, pages=None)
         self.cfg = types.SimpleNamespace(vocab_size=Q.CFG.vocab)
         self.hidden_post_norm = None
-        # the view a late-landing block writes in the guest scenario (`Toy.va`: [heads, rows, dim], axis 1)
+        # the views those scenarios read by the Toy's names: a late-landing block writes `va` ([heads, rows, dim]);
+        # a drafter's resume reads `vb` (rows first): the attention layer's keys
         self.va = self.st[f"k.{Q.CFG.layers.index('attn')}"]
+        self.vb = self.va.transpose(0, 1)
 
     def cache_state(self):
         return self.st

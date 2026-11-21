@@ -41,8 +41,9 @@ from engine.methods.ops.route_topk import RouteTopK
 from engine.methods.passes.plan import Model, Site
 
 NEEDS = "host"
-#: a weight every call reads (the token table)
-PERTURB = "embed_tokens.weight"
+#: a weight every row of every call reads (the first site's stream norm; the token table's first row is token 0's,
+#: which the suite's script never feeds)
+PERTURB = "layers.0.mix.hc_norm"
 
 CFG = types.SimpleNamespace(
     vocab=128, hidden=128, layers=("gdn", "gdn", "gdn", "attn"), streams=2, rank=8, eps=1e-6,
