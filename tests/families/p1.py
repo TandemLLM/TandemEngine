@@ -158,7 +158,7 @@ def _families(args: list[str]) -> list[str]:
     sys.path.insert(0, os.path.dirname(HERE))
     from families import base
     got = [args[i + 1] for i, a in enumerate(args) if a == "--family"]
-    return got or list(base.FAMILIES)
+    return got or [f for f in base.FAMILIES if f not in base.MADE_UP]
 
 
 def _opt(args: list[str], name: str, default=None):
