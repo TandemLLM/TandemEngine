@@ -2,7 +2,8 @@
 bf16, its kernels (engine/models/hy4_flash/kernels.py) in the Triton interpreter, the engine's served row pass
 (`_run_fused`) taken on the CPU.
 
-  1  the plan is `_run_fused`'s order: on a decode step and on a tree block, after a prompt long enough that the
+  1  the plan is `_run_fused`'s order (the tiny model with two experts a token, as the served pass's tiles need): on
+     a decode step and on a tree block, after a prompt long enough that the
      window layers read their ring and the sparse layers select, the compiled plan calls the family's kernels and the
      engine's helpers in the order `_run_fused` (and the head after it) calls them, with arguments of the same shapes,
      dtypes and scalars; its final rows, logits and greedy tokens are the engine's to the bit
@@ -44,10 +45,19 @@ def _triton():
         raise unittest.SkipTest("no Triton (Hy4-flash's kernels run in its interpreter here)")
 
 
+_E: list = []
+
+
 def _engine():
-    import tests.test_hy4_engine as TE
-    _, _, eng = TE.tiny(torch.bfloat16)
-    return eng
+    """The tiny model in bf16 with two experts a token: the served row pass's tiles take a power of two (its `fused`
+    asks for one; the tiny config's three would refuse the router kernel)."""
+    if not _E:
+        from engine.models.hy4_flash import engine as E
+        from tests.hy4_tiny import random_weights, tiny_config
+        cfg = tiny_config(num_experts_per_tok=2)
+        W, tables = random_weights(cfg)
+        _E.append(E.Hy4FlashEngine(cfg, W, tables, dtype=torch.bfloat16, max_len=256))
+    return _E[0]
 
 
 def _shape(v):

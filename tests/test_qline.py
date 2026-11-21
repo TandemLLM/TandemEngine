@@ -8,10 +8,10 @@ the passes, beyond the family suite's P1 script (tests/test_family_qline.py):
      attention's rows moved down, the delta rule's state walked over the path, its window taken from the block) leaves
      its decode steps' state and their next logits
   4  every cache tier, through a test-side adapter that gives its runtime and its generic state the model interface
-     the tiers drive (tests/test_cache_any_model.py's `Toy`): the snapshot round trip, the resident prefix's resume,
-     a guest whose block lands late, a drafter's resume over the restored rows, a prewarm that yields between blocks
-     (those scenarios unchanged), the disk tier after a restart and the session spill, plain and compressed (written
-     here with the family's state names): each equal to a cold run
+     the tiers drive (tests/test_cache_any_model.py's `Toy`): the snapshot round trip, a guest whose block lands late,
+     a drafter's resume over the restored rows, a prewarm that yields between blocks (those scenarios unchanged); the
+     resident prefix's resume, the disk tier after a restart and the session spill, plain and compressed (written here
+     with the family's sections and names, where that file asserts the Toy's): each equal to a cold run
   5  its multi-token-prediction head is a description of its own, compiled by the same plan compiler for the row,
      block and chunk regimes: drafting one token a round from the main model's final rows, verified by the main model,
      gives plain greedy decoding's tokens
@@ -133,6 +133,8 @@ class QToy:
         self.kv = types.SimpleNamespace(length=0, max_len=max_len, pages=None)
         self.cfg = types.SimpleNamespace(vocab_size=Q.CFG.vocab)
         self.hidden_post_norm = None
+        # the view a late-landing block writes in the guest scenario (`Toy.va`: [heads, rows, dim], axis 1)
+        self.va = self.st[f"k.{Q.CFG.layers.index('attn')}"]
 
     def cache_state(self):
         return self.st
@@ -172,21 +174,43 @@ class QToy:
         return lg.view(1, 1, -1)
 
 
-UNCHANGED = ("test_a_snapshot_round_trips_every_section_and_view", "test_the_resident_prefix_resumes_a_new_model_exactly",
+UNCHANGED = ("test_a_snapshot_round_trips_every_section_and_view",
              "test_a_guest_whose_last_block_lands_late_leaves_the_resident_rows_intact",
              "test_a_drafter_resumes_over_committed_rows_and_again_over_the_restored_ones",
              "test_a_prewarm_yields_between_blocks_and_keeps_what_it_did_not_finish")
 
 
 def test_the_tier_scenarios_on_the_family():
+    import traceback
     base = TC.Toy
     TC.Toy = QToy
+    bad = []
     try:
         for name in UNCHANGED:
-            getattr(TC, name)()
+            try:
+                getattr(TC, name)()
+            except Exception:                                       # noqa: BLE001
+                bad.append((name, traceback.format_exc(limit=3)))
     finally:
         TC.Toy = base
+    assert not bad, "\n".join(f"{n}:\n{t}" for n, t in bad)
     return f"{len(UNCHANGED)} scenarios of tests/test_cache_any_model.py on the family's runtime and state"
+
+
+def test_the_resident_prefix_resumes():
+    """tests/test_cache_any_model.py's resident scenario with the family's sections (the Toy has two)."""
+    eng, res = QToy(), cache.ResidentPrefix(TC.BIG, TC.CH, stash_bytes=TC.BIG)
+    turn1 = TC.tokens(100, seed=3)
+    cache.prefill(eng, None, turn1, "cpu", chunk=TC.CH, resident=res)
+    n = len(eng.st.sections())
+    assert sorted(res.anchors)[-1] == 96 and len(res.anchors[96]) == n, (sorted(res.anchors), n)
+    turn2 = turn1 + TC.tokens(30, seed=4)
+    lg, reused, _ = cache.prefill(eng, None, turn2, "cpu", chunk=TC.CH, resident=res)
+    assert reused == 96, reused
+    ref = QToy()
+    ref_lg, _, _ = cache.prefill(ref, None, turn2, "cpu", chunk=TC.CH)
+    TC._same(eng, ref, len(turn2), lg, ref_lg)
+    return f"anchors of {n} sections on the grid; turn 2 resumed at 96, equal to a cold run"
 
 
 def test_the_disk_tier_after_a_restart():

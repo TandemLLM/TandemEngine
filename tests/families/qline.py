@@ -48,7 +48,7 @@ CFG = types.SimpleNamespace(
     vocab=128, hidden=128, layers=("gdn", "gdn", "gdn", "attn"), streams=2, rank=8, eps=1e-6,
     key_heads=2, value_heads=4, key_dim=16, value_dim=16, taps=4,
     heads=4, kv_heads=2, head_dim=32, experts=4, topk=2, expert_width=128, shared_width=128,
-    block_rows=8, chunk_rows=16, rope_theta=10000.0)
+    block_rows=16, chunk_rows=16, rope_theta=10000.0)
 
 
 def weights(seed: int = 0) -> dict:
