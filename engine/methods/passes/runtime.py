@@ -10,6 +10,9 @@
                                               final rows land in its row buffers. `write`: a decode step, whose
                                               stateful ops advance the state in place. The caller moves the length.
     rt.decode(token, st), rt.verify(tokens, parents, st), rt.verify_multi([(tokens, parents, st)])
+                                              `inputs` ({name: rows}, a lane's 4th item in verify_multi): rows the
+                                              call hands its ops (a draft head's: the main model's final rows),
+                                              read as `part.rb["inputs"]`; a pass with inputs is not captured
     rt.commit(st, path)                       keep a root path of the lane's last block: each op's commit step in the
                                               plan's order (window rows taken from the block, cache rows moved down,
                                               a matrix state walked over the path), then the length moved; captured
@@ -135,7 +138,7 @@ class Runtime:
         return self.plan(regime).digest()
 
     # ------------------------------------------------------------------ rows
-    def stage(self, st, tokens, parents, key=None, trace=None) -> Part:
+    def stage(self, st, tokens, parents, key=None, trace=None, inputs=None) -> Part:
         M = len(tokens)
         if M > self.model.block_rows:
             raise ValueError(f"a block of {M} rows: the row pass takes {self.model.block_rows} at most (the width "
@@ -145,6 +148,7 @@ class Runtime:
         if trace is not None:
             trace.control(rb["hbuf"], rb["dbuf"])
         S.stage(rb, self.cols, w)
+        rb["inputs"] = dict(inputs or {})
         st.block = (w.tokens, w.parents, w.paths, M if key is None else key)
         cls = {op.cls_key: op.ctx_class(st.length + M, st.cap) for op in self.classed}
         return Part(st, rb["d"], rb, M, slice(0, M), cls, M if key is None else key, st.length)
@@ -158,7 +162,7 @@ class Runtime:
         if len(parts) > 1 and r0 > self.model.block_rows:
             raise ValueError(f"a joint pass of {r0} rows: at most {self.model.block_rows}")
         ctx = Ctx("row" if r0 == 1 else "block", parts, write, trace)
-        if graphs is None or trace is not None:
+        if graphs is None or trace is not None or any(p.rb.get("inputs") for p in parts):
             plan.run(ctx)
             return
         from engine.methods.passes import graphs as G
@@ -169,17 +173,17 @@ class Runtime:
             torch.cuda.current_stream().synchronize()
 
     @torch.no_grad()
-    def decode(self, token: int, st, key=None, trace=None, graphs=None) -> dict:
+    def decode(self, token: int, st, key=None, trace=None, graphs=None, inputs=None) -> dict:
         """One decode token at the state's length: the stateful ops advance in place; the caller moves the length."""
-        part = self.stage(st, [int(token)], [-1], key, trace)
+        part = self.stage(st, [int(token)], [-1], key, trace, inputs)
         self.rows([part], write=True, trace=trace, graphs=graphs)
         self._sync()
         return part.rb
 
     @torch.no_grad()
-    def verify(self, tokens, parents, st, key=None, trace=None, graphs=None) -> dict:
+    def verify(self, tokens, parents, st, key=None, trace=None, graphs=None, inputs=None) -> dict:
         """A block in DFS pre-order at the state's length: every row's logits; nothing kept until `commit`."""
-        part = self.stage(st, tokens, parents, key, trace)
+        part = self.stage(st, tokens, parents, key, trace, inputs)
         self.rows([part], trace=trace, graphs=graphs)
         self._sync()
         return part.rb
@@ -187,7 +191,8 @@ class Runtime:
     @torch.no_grad()
     def verify_multi(self, items: list, trace=None) -> list:
         """The blocks of several lanes [(tokens, parents, state)] in one pass: each lane's rows its lone verify's."""
-        parts = [self.stage(st, toks, par, ("joint", j, len(toks)), trace) for j, (toks, par, st) in enumerate(items)]
+        parts = [self.stage(it[2], it[0], it[1], ("joint", j, len(it[0])), trace, it[3] if len(it) > 3 else None)
+                 for j, it in enumerate(items)]
         self.rows(parts, trace=trace)
         self._sync()
         return [p.rb for p in parts]

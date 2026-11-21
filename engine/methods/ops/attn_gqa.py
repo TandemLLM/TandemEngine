@@ -1,7 +1,11 @@
 """`attn.gqa`: full causal attention with grouped KV heads (ENG-498, R27; design 3.3, D52).
 
     AttnGQA(layer, qkv, out, heads, kv_heads, head_dim, q_norm, k_norm, cos, sin, eps, group, kv_fp8=False,
-            staging=None, pos_col="pos", slot_col="slot", bufs_key=None, dtype=bf16)
+            staging=None, pos_col="pos", slot_col="slot", bufs_key=None, dtype=bf16, gate=None)
+
+`gate`: the Qwen line's output gate, a `linear` of the site's input to [heads * head_dim]; the attention's output is
+multiplied by its sigmoid before the output projection (element-wise; off a device a row at a time, as a CPU's
+vector math may round a value by where it sits in the vector).
 
 The kernels are the family's group, handed in (D52; the groups of LFM2.5, Flint and Ornith are one pattern whose bits
 R37 compares before any merge):
@@ -42,7 +46,7 @@ class AttnGQA(Op):
 
     def __init__(self, layer: int, qkv, out, heads: int, kv_heads: int, head_dim: int, q_norm, k_norm, cos, sin,
                  eps: float, group, kv_fp8: bool = False, staging=None, pos_col: str = "pos", slot_col: str = "slot",
-                 bufs_key=None, dtype=torch.bfloat16):
+                 bufs_key=None, dtype=torch.bfloat16, gate=None):
         if heads % kv_heads:
             raise ValueError(f"{heads} query heads over {kv_heads} KV heads")
         if kv_fp8 and staging is None:
@@ -51,7 +55,7 @@ class AttnGQA(Op):
         self.hq, self.hk, self.D, self.eps = int(heads), int(kv_heads), int(head_dim), eps
         self.qw, self.kw, self.cos, self.sin, self.G = q_norm, k_norm, cos, sin, group
         self.fp8, self.staging, self.pos_col, self.slot_col = bool(kv_fp8), staging, pos_col, slot_col
-        self.bufs_key, self.dtype = bufs_key, dtype
+        self.bufs_key, self.dtype, self.gate = bufs_key, dtype, gate
         li = self.layer
         self.k, self.v, self.ks, self.vs = f"k.{li}", f"v.{li}", f"ks.{li}", f"vs.{li}"
         self.cls_key = "attn"
@@ -60,7 +64,23 @@ class AttnGQA(Op):
         out = {"q_norm": self.qw, "k_norm": self.kw}
         out.update({f"qkv.{k}": v for k, v in self.qkv.weights().items()})
         out.update({f"out.{k}": v for k, v in self.out.weights().items()})
+        if self.gate is not None:
+            out.update({f"gate.{k}": v for k, v in self.gate.weights().items()})
         return out
+
+    def _gate_step(self, regime, device, rows):
+        """o [R, heads * head_dim] times sigmoid(gate(n)), or None without a gate."""
+        if self.gate is None:
+            return None
+        g_s = self.gate.bind(regime, device, rows)[0]
+
+        def run(ctx, n, o):
+            g = g_s(ctx, n)
+            if o.is_cuda:
+                return o * torch.sigmoid(g)
+            return torch.cat([o[i:i + 1] * torch.sigmoid(g[i:i + 1]) for i in range(o.shape[0])])
+        return Step(self.name, f"{self.name}.gate/{regime}", run, g_s.props, launches=g_s.launches + ("sigmoid_mul",),
+                    subs=(g_s,))
 
     def state(self, cap: int) -> StateDecl:
         dt = torch.uint8 if self.fp8 else self.dtype
@@ -141,13 +161,16 @@ class AttnGQA(Op):
                     scalars={"heads": self.hq, "kv_heads": self.hk, "head_dim": self.D, "eps": self.eps,
                              "kv_fp8": self.fp8, "pos": self.pos_col, "slot": self.slot_col, "bufs": self.bufs_key})
 
+        gate_s = self._gate_step(regime, device, rows)
+
         def run(ctx, n):
             qkv = qkv_s(ctx, n)
             R = n.shape[0]
             o = torch.empty(R, self.hq, self.D, dtype=self.dtype, device=n.device)
             core(ctx, qkv, o)
-            return out_s(ctx, o.view(R, -1))
-        return composite(self.name, f"{self.name}/{regime}", run, (qkv_s, core, out_s), stateful=True,
+            o = o.view(R, -1)
+            return out_s(ctx, o if gate_s is None else gate_s(ctx, n, o))
+        return composite(self.name, f"{self.name}/{regime}", run, (qkv_s, core, gate_s, out_s), stateful=True,
                          scalars={"layer": self.layer})
 
     # ------------------------------------------------------------------ a prompt chunk (one lane)
@@ -194,9 +217,12 @@ class AttnGQA(Op):
                     lanes="each", launches=("prep", "chunk_attention", "sdpa") + (("quant",) if self.fp8 else ()),
                     scalars={"heads": Hq, "kv_heads": Hk, "head_dim": D, "eps": eps, "kv_fp8": self.fp8})
 
+        gate_s = self._gate_step("chunk", device, rows)
+
         def run(ctx, n):
-            return out_s(ctx, core(ctx, qkv_s(ctx, n)))
-        return composite(self.name, f"{self.name}/chunk", run, (qkv_s, core, out_s), stateful=True,
+            o = core(ctx, qkv_s(ctx, n))
+            return out_s(ctx, o if gate_s is None else gate_s(ctx, n, o))
+        return composite(self.name, f"{self.name}/chunk", run, (qkv_s, core, gate_s, out_s), stateful=True,
                          scalars={"layer": self.layer})
 
     def bind(self, regime: str, device=None, rows: int | None = None) -> list[Step]:
