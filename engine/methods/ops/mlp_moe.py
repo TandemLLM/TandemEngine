@@ -17,6 +17,13 @@ the pairs' order. An EXL3 bank (tools/fn_kernels `MoEBank`) takes the shared ker
 a group, its clamp). Experts of another form take the family's kernels, handed in: `rows(n, ids, bank)` and
 `chunk(n, ids, bank)`; a chunk of plain experts (`w13` [E, 2I, H], `w2` [E, H, I]) without one takes each expert once
 over its rows on the library GEMM, the loop LFM2.5 and Flint run on a host.
+
+`clamp`: one SwiGLU limit, the shared grouped kernel's (a bank's chunk: the gate to at most it, the up within it), or
+the clamp pair (gate_max, up_lim): the gate|up products clamped between the two launches, the gate to at most
+gate_max, the up to [-up_lim, up_lim]. A gate limit whose rounded SiLU is the up limit makes the pair the clamp after
+the activation, min(silu(gate), up_lim) (tools/clamp_threshold.py finds it). The pair is handed to the family's pair
+group as its last two arguments, `rows(n, ids, bank, gate_max, up_lim)` (and `chunk`); the shared kernels take no
+pair, so without the group it is refused.
 """
 
 from __future__ import annotations
@@ -59,7 +66,11 @@ def _is_bank(bank) -> bool:
 class Experts(Op):
     name = "mlp.experts"
 
-    def __init__(self, bank, rows=None, chunk=None, group_rows: int = 64, clamp: float | None = None):
+    def __init__(self, bank, rows=None, chunk=None, group_rows: int = 64, clamp: float | tuple | None = None):
+        if isinstance(clamp, (tuple, list)):
+            clamp = tuple(float(x) for x in clamp)
+            if len(clamp) != 2 or not clamp[1] > 0:
+                raise ValueError(f"a clamp pair is (gate_max, up_lim), up_lim > 0: {clamp}")
         self.bank, self.rows, self.chunk, self.group_rows, self.clamp = bank, rows, chunk, int(group_rows), clamp
 
     def weights(self) -> dict:
@@ -68,6 +79,19 @@ class Experts(Op):
     def bind(self, regime: str, device=None, rows: int | None = None) -> list[Step]:
         check_regime(regime)
         bank = self.bank
+        pair = self.clamp if isinstance(self.clamp, tuple) else None
+        if pair is not None:
+            # the pair group in the place the family's kernels take today; a shared kernel's place refuses it
+            plain_chunk = regime == "chunk" and not _is_bank(bank)
+            grp = (self.chunk if plain_chunk else
+                   None if _is_bank(bank) and regime == "chunk" and self.chunk is None else self.rows)
+            if grp is None:
+                raise ValueError(f"a clamp pair {pair} takes the family's pair group, handed in (rows=, and chunk= "
+                                 "for a chunk): the shared kernels clamp gate and up by one limit or not at all")
+            kind, props = ("chunk", Props(False, "G", False)) if plain_chunk else ("rows", Props(True, "R", False))
+            return [Step(self.name, f"{self.name}/{regime}", lambda ctx, n, ids: grp(n, ids, bank, *pair), props,
+                         launches=(kind,),
+                         scalars={"bank": type(bank).__name__, "group_rows": self.group_rows, "clamp": self.clamp})]
         if _is_bank(bank):
             if regime == "chunk" and self.chunk is None:
                 from tools import fn_prefill_kernels as PK

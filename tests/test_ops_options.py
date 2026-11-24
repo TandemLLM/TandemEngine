@@ -10,6 +10,12 @@
      parked rows dropped decodes as the snapshot did; the held rows are no part of the stored state; nothing is
      computed outside a step; the self-check passes at every width
   3  options off: each op's steps describe themselves as before (no option in the plan digest); a set option is in it
+  4  `route.topk`'s groups and fp32 logits: the experts the grouped rule names (a transcription of it, ids as sets,
+     weights to 1e-6) on near-tie scores; out-of-group experts never chosen, even past a bias that makes every kept
+     score negative; ties to the lower id; fp32 logits keep an order bf16 would tie; M rows are M one-row calls
+  5  `Experts`' clamp pair: handed to the family's pair group as its last two arguments; M rows are M one-row calls;
+     with E0's gate limits (tools/clamp_threshold.py) it is the clamp after the activation on every bf16 gate value
+     and on every pair; refused where only a shared kernel would take it; one limit as before
 
 Run: python tests/test_ops_options.py
 """
@@ -367,6 +373,167 @@ def test_options_off_are_todays_steps_and_set_options_are_in_the_digest():
             assert {k for k in sc if k not in keys} == {named[k] for k in opts} | ({"commit"} if commit == "parked"
                                                                                   else set()), sc
     return f"{len(seen)} option sets, a digest each"
+
+
+def _grouped_rule(logits, bias, G, keep, k, scale):
+    """The group-limited sigmoid router as its reference composes it (fp32 logits): each group's two best biased
+    scores summed, the `keep` best groups, top k of their biased scores (-inf elsewhere), weights the unbiased scores
+    normalised (+ 1e-20) times the scale. -> (ids as sets, {id: weight}) a row."""
+    s = logits.float().sigmoid()
+    sc = s + bias.unsqueeze(0)
+    M, E = sc.shape
+    gs = sc.view(M, G, E // G).topk(2, dim=-1)[0].sum(dim=-1)
+    gi = torch.topk(gs, k=keep, dim=-1, sorted=False)[1]
+    gm = torch.zeros_like(gs).scatter_(1, gi, 1)
+    sm = gm.unsqueeze(-1).expand(-1, G, E // G).reshape(-1, E)
+    ids = torch.topk(sc.masked_fill(~sm.bool(), float("-inf")), k=k, dim=-1, sorted=False)[1]
+    w = s.gather(1, ids)
+    w = w / (w.sum(dim=-1, keepdim=True) + 1e-20) * scale
+    return [dict(zip(i.tolist(), x.tolist())) for i, x in zip(ids, w)]
+
+
+def _router(groups=(8, 4, 2), k=8, E=64, logits_dtype=torch.float32, bias=None, w=None):
+    from engine.methods.ops.route_topk import RouteTopK
+    g = torch.Generator().manual_seed(9)
+    w = torch.randn(E, H, generator=g) * 0.3 if w is None else w
+    bias = torch.randn(E, generator=g) * 0.01 if bias is None else bias
+    rt = RouteTopK(None, logits=Linear(w, [Plain(rows=rows32, rows_max=1 << 30)], f32=True), k=k, rule="sigmoid",
+                   bias=bias, renorm=True, scale=2.5, eps=1e-20, groups=groups, logits_dtype=logits_dtype)
+    rt.select = lambda logits: rt.reference(None, logits)
+    return rt, w, bias
+
+
+def test_the_grouped_router_and_fp32_logits():
+    rt, w, bias = _router()
+    g = torch.Generator().manual_seed(4)
+    x = torch.randn(24, H, generator=g).to(torch.bfloat16)
+    logits = rows32(x, w)
+    ids, wts = rt.reference(None, logits)
+    want = _grouped_rule(logits, bias, 8, 4, 8, 2.5)
+    for r in range(x.shape[0]):
+        got = dict(zip(ids[r].tolist(), wts[r].tolist()))
+        assert set(got) == set(want[r]), (r, sorted(got), sorted(want[r]))
+        assert all(abs(got[e] - want[r][e]) <= 1e-6 * abs(want[r][e]) for e in got), r
+    # the step over M rows is M one-row calls (rows and block regimes)
+    for regime in ("row", "block"):
+        step = rt.bind(regime, "cpu")[0]
+        blk = step(None, x) if regime == "block" else None
+        one = [step(None, x[i:i + 1]) for i in range(x.shape[0])]
+        if blk is not None:
+            _same(blk[0], torch.cat([o[0] for o in one]), "ids: a block against its rows")
+            _same(blk[1], torch.cat([o[1] for o in one]), "weights: a block against its rows")
+    # out of the kept groups is out of the choice, even when every kept score is negative (-inf, not 0)
+    E = 64
+    lg = torch.full((1, E), -4.0)
+    lg[0, 40:56] = 4.0                                          # groups 5 and 6 score high, the rest low
+    neg = torch.full((E,), -3.0)                                # every choice score below 0: a 0 mask would win
+    r2, _, _ = _router(groups=(8, 2, 2), k=6, bias=neg)
+    i2, _ = r2.reference(None, lg)
+    assert {e // 8 for e in i2[0].tolist()} == {5} and len(i2[0].unique()) == 6, i2
+    r2b, _, _ = _router(groups=(8, 2, 2), k=12, bias=neg)
+    assert {e // 8 for e in r2b.reference(None, lg)[0][0].tolist()} == {5, 6}, "the two kept groups only"
+    # ties go to the lower id
+    tie = torch.zeros(1, E)
+    r3, _, _ = _router(groups=(8, 8, 2), k=8, bias=torch.zeros(E))
+    assert r3.reference(None, tie)[0][0].tolist() == list(range(8))
+    # fp32 logits keep an order that the bf16 round would tie: 1.0 and 1.0 + 2^-12 are one bf16 value
+    near = torch.zeros(1, E) - 8.0
+    near[0, 3], near[0, 2] = 1.0, 1.0 + 2.0 ** -12
+    r4, _, _ = _router(groups=None, k=1, bias=torch.zeros(E))
+    r5, _, _ = _router(groups=None, k=1, bias=torch.zeros(E), logits_dtype=torch.bfloat16)
+    assert r4.reference(None, near)[0].tolist() == [[2]] and r5.reference(None, near)[0].tolist() == [[2]]
+    near[0, 3], near[0, 2] = 1.0 + 2.0 ** -12, 1.0
+    assert r4.reference(None, near)[0].tolist() == [[3]], "fp32: the higher score"
+    assert r5.reference(None, near)[0].tolist() == [[2]], "bf16: a tie, the lower id"
+    return f"{x.shape[0]} rows as the grouped rule; groups, ties and fp32 logits"
+
+
+#: E0's gate limits (tools/clamp_threshold.py, ling3-serve wp1-wp2 e0): bf16(silu(min(g, g*))) == min(bf16(silu(g)), L)
+GATE_LIMITS = {4.0: 4.0625, 5.0: 5.03125, 7.0: 7.0}
+
+
+def _silu_bf16(g):
+    """The bank kernels' activation rounding: bf16(g / (1 + exp(-g))) in fp32."""
+    return (g / (1.0 + torch.exp(-g))).to(torch.bfloat16).float()
+
+
+def _pairs_clamped(n, ids, bank, gate_max=None, up_lim=None, after=False):
+    """Every (row, slot) pair through its expert, a pair at a time, with the bank kernels' roundings (gate and up to
+    bf16, the activation bf16(bf16(silu(g)) u)); the gate|up clamped between the two products; `after`: the clamp
+    after the activation instead, min(bf16(silu(g)), up_lim) times the clamped up."""
+    M, S = ids.shape
+    I = bank.w13.shape[1] // 2
+    out = []
+    for p, e in enumerate(ids.reshape(-1).tolist()):
+        xr = n[p // S].float()
+        g = (bank.w13[e, :I].float() @ xr).to(torch.bfloat16).float()
+        u = (bank.w13[e, I:].float() @ xr).to(torch.bfloat16).float()
+        if up_lim is not None:
+            u = u.clamp(min=-up_lim, max=up_lim)
+            if after:
+                a = (_silu_bf16(g).clamp(max=up_lim) * u).to(torch.bfloat16).float()
+                out.append(bank.w2[e].float() @ a)
+                continue
+            g = g.clamp(max=gate_max)
+        a = (_silu_bf16(g) * u).to(torch.bfloat16).float()
+        out.append(bank.w2[e].float() @ a)
+    return torch.stack(out)
+
+
+def test_the_clamp_pair():
+    import types
+    from engine.methods.ops.mlp_moe import Experts
+    from tools import fn_kernels as FK
+    # on every bf16 gate value (the NaNs aside), the gate limit is the clamp after the activation, torch's exp
+    g = torch.arange(1 << 16, dtype=torch.int32).to(torch.int16).view(torch.bfloat16).float()
+    g = g[~g.isnan()]
+    for L, gs in GATE_LIMITS.items():
+        a, b = _silu_bf16(g.clamp(max=gs)), _silu_bf16(g).clamp(max=L)
+        # bit for bit (-inf's activation is NaN on both sides: its bits compared, not its value)
+        _same(a.view(torch.int32), b.view(torch.int32), f"L={L}: every bf16 gate value")
+    gen = torch.Generator().manual_seed(6)
+    E, I, M, S = 6, 16, 7, 2
+    bank = types.SimpleNamespace(w13=(torch.randn(E, 2 * I, H, generator=gen) * 2.0).to(torch.bfloat16),
+                                 w2=(torch.randn(E, H, I, generator=gen) * 0.2).to(torch.bfloat16), E=E)
+    x = (torch.randn(M, H, generator=gen) * 2.0).to(torch.bfloat16)
+    ids = torch.stack([torch.randperm(E, generator=gen)[:S] for _ in range(M)]).to(torch.int32)
+    seen = []
+
+    def grp(n, ids_, bank_, gate_max, up_lim):
+        seen.append((gate_max, up_lim))
+        return _pairs_clamped(n, ids_, bank_, gate_max, up_lim)
+    for L, gs in GATE_LIMITS.items():
+        ex = Experts(bank, rows=grp, chunk=grp, clamp=(gs, L))
+        blk = ex.bind("block")[0](None, x, ids)
+        _same(blk, torch.cat([ex.bind("row")[0](None, x[i:i + 1], ids[i:i + 1]) for i in range(M)]),
+              f"L={L}: a block against its rows")
+        _same(ex.bind("chunk")[0](None, x, ids), blk, f"L={L}: a chunk against the block")
+        _same(blk, _pairs_clamped(x, ids, bank, up_lim=L, after=True), f"L={L}: the clamp after the activation")
+        assert seen[-1] == (gs, L) and set(seen) <= {(b_, a_) for a_, b_ in GATE_LIMITS.items()}, seen[-3:]
+        gu = torch.stack([(bank.w13[e].float() @ x[p // S].float()) for p, e in enumerate(ids.reshape(-1).tolist())])
+        assert int((gu[:, :I] > gs).sum()) > 0, f"L={L}: no gate value above the limit: the case is not tested"
+    # one limit, and none, as before: the family's group gets (n, ids, bank)
+    three = []
+    Experts(bank, rows=lambda n, i, b: three.append(1) or n, clamp=4.0).bind("row")[0](None, x[:1], ids[:1])
+    Experts(bank, rows=lambda n, i, b: three.append(1) or n).bind("row")[0](None, x[:1], ids[:1])
+    assert three == [1, 1]
+    # refused where a shared kernel would take the pair
+    bare = object.__new__(FK.MoEBank)
+    # (a bank's chunk with no `chunk=` goes to the shared grouped kernel, as without the pair)
+    cases = ((bank, {}, "row"), (bank, {"rows": grp}, "chunk"), (bare, {}, "row"), (bare, {"chunk": grp}, "block"),
+             (bare, {"rows": grp}, "chunk"))
+    for b_, kw, regime in cases:
+        try:
+            Experts(b_, clamp=(4.0625, 4.0), **kw).bind(regime)
+        except ValueError as e:
+            assert "pair group" in str(e), str(e)
+        else:
+            raise AssertionError(f"a pair bound with {kw} in the {regime} regime")
+    assert callable(Experts(bare, rows=grp, chunk=grp, clamp=(4.0625, 4.0)).bind("chunk")[0].fn), "a bank's chunk"
+    sc = Experts(bank, rows=grp, clamp=(4.0625, 4.0)).bind("row")[0].describe()["scalars"]
+    assert sc["clamp"] == ["4.0625", "4.0"] and Experts(bank, rows=grp).bind("row")[0].describe()["scalars"][
+        "clamp"] is None
+    return f"{len(GATE_LIMITS)} limits: twins, the clamp after the activation, refusals"
 
 
 if __name__ == "__main__":
