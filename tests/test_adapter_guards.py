@@ -237,12 +237,13 @@ GOLDEN_FP4 = {
     # LingSante (ENG-599): a new family, its first golden (its description, the ops and passes that run it, the shared
     # loader, LFM2.5's reader and Hy4-flash's kernels; engine/models/lingsante/describe.py MODULES); ENG-605 round 4 P1:
     # a prompt chunk's experts in one grouped call (describe.py, ops/mlp_moe.py's handed chunk for a clamp pair,
-    # tools/k_moe_clamp.chunk), and the measured warm 32k prompt rate; ENG-605 D3: attn.mla's path members and
+    # tools/k_moe_clamp.chunk), and the measured warm 32k prompt rate (re-priced after P1's device proof, window B);
+    # ENG-605 D3: attn.mla's path members and
     # tools/k_mla_full beside the serial kernel (MLA "rows" still the default); round 4 P2: tools/k_gemv_tile beside
     # Hy4-flash's gemv (STORED "gemv" still the default); round 4 D6: the shared expert as the bank's expert E beside
     # its own mlp.dense (SHARED "dense" still the default; tools/k_moe_clamp's shared slot), unreleased, every other
     # family's holds
-    "bailing_hybrid": "c9166558a2da757ac999dd20656390e004c6c43a4d419897e5d365b8e2e70e73",
+    "bailing_hybrid": "03d36fe43e1d8909a71da752ebf35f88a342e8adb0f5344685dea508aa67f614",
 }
 #: adapters the refactor may move once (the coordinator's OK, 2026-10-22): Flint's knobs leave the shared
 #: table and its kernels take the generic launch option
