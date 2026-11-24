@@ -79,7 +79,8 @@ if HAVE_TRITON:
         kk = tl.arange(0, KK)
         wv = tl.load(WTS + m * KK + kk)
         if NORM:
-            wv = wv / (tot + eps)
+            # round to nearest: Triton compiles fp32 `/` (and fdiv's ieee_rounding) to an approximate divide on CUDA
+            wv = tl.math.div_rn(wv, tot + eps)
         tl.store(WTS + m * KK + kk, wv * scale)
 
 
