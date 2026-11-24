@@ -18,6 +18,8 @@ fn_kernels inline. Run: python tests/test_lingsante_device.py
 The latent attention's kernel and the lengths from the environment (ENG-605 D3, round 4 window C): LINGSANTE_TEST_MLA
 (describe.py MLA_KINDS; default describe.MLA), LINGSANTE_TEST_ML (max_len, default 512), LINGSANTE_TEST_PROMPT (the
 prompt's tokens, default 24; past 512 keys with "split" only: "rows" reads a tree by a list of LIST_KEYS).
+LINGSANTE_TEST_STORED (describe.py STORED_KINDS; default describe.STORED; round 4 P2): the product of a weight read as
+stored; with "tile" a prompt of at least TILE_MIN_ROWS tokens reaches tools/k_gemv_tile.
 """
 
 from __future__ import annotations
@@ -44,6 +46,7 @@ DEV_CFG = {**TINY, "hidden_size": 256, "intermediate_size": 384, "moe_intermedia
            "head_dim": 128, "kv_lora_rank": 512, "qk_nope_head_dim": 128, "qk_rope_head_dim": 64, "v_head_dim": 128,
            "rotary_dim": 64, "vocab_size": 128}
 MLA = os.environ.get("LINGSANTE_TEST_MLA", D.MLA)
+STORED = os.environ.get("LINGSANTE_TEST_STORED", D.STORED)
 ML = int(os.environ.get("LINGSANTE_TEST_ML", "512"))
 PROMPT_N = int(os.environ.get("LINGSANTE_TEST_PROMPT", "24"))
 STEPS = 32
@@ -94,7 +97,7 @@ def models():
         host = Loaded(idx=None, W=rel.W, cuts={}, experts={li: _plain_bank(b, cfg.num_experts) for li, b in banks.items()})
         dl = Loaded(idx=None, W={k: v.to(dev) for k, v in rel.W.items()}, cuts={}, experts=banks)
         _M.update(cfg=cfg, host=Runtime(D.describe(cfg, host, "cpu", ML, mla=MLA), "cpu", ML),
-                  dev=Runtime(D.describe(cfg, dl, "cuda", ML, mla=MLA), "cuda", ML))
+                  dev=Runtime(D.describe(cfg, dl, "cuda", ML, mla=MLA, stored=STORED), "cuda", ML))
     return _M["cfg"], _M["host"], _M["dev"]
 
 

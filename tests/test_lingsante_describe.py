@@ -25,6 +25,10 @@ layer kinds (KDA, gated MLA, a dense MLP, MoE layers with and without SwiGLU lim
      steps', a tree past the list's width runs as its paths' decode rows; the plans' digests differ from "rows"; the
      same answers as "rows" within bf16 rounding; an unknown kind refused
                                                        test_the_split_latent_attention
+  9  ENG-605 round 4 P2: `stored="tile"`: a call of at least TILE_MIN_ROWS rows on tools/k_gemv_tile.gemv with
+     STORED_TILE, fewer on Hy4-flash's `gemv`, the same roundings after; the plan digest names the kernel; the default
+     still "gemv"; the host's description unchanged by it; an unknown kind refused (the kernel's bits:
+     tests/test_k_gemv_tile.py, on the device)                 test_the_stored_products_of_a_chunk_in_tiles
 
 The E1 proof (the description in fp32 against the vendor's model) runs outside the repository (it needs the vendor's
 code). CPU, no Triton. Run: python tests/test_lingsante_describe.py
@@ -381,6 +385,59 @@ def test_the_split_latent_attention():
         raise AssertionError("an unknown mla kind was taken")
     return (f"{len(mla)} MLA layers on the path members; self-check ok ({len(r['cases'])} cases); prompt = decode; a "
             f"tree at length {len(long)}; logits against rows: worst rel {err:.1e}")
+
+
+def test_the_stored_products_of_a_chunk_in_tiles():
+    """ENG-605 round 4 P2 (host form): the dispatch of `dev_rows_tile` with both kernels stood in by the torch twin,
+    the binding's record, the host description. The kernels' bits are compared on the device only."""
+    from engine.methods.formats.bf16 import Plain
+    from engine.models.hy4_flash import kernels as HK
+    from tools import k_gemv_tile as KT
+    assert D.STORED == "gemv" and D.STORED_KINDS == ("gemv", "tile")
+    assert 33 < D.TILE_MIN_ROWS <= D.CHUNK_ROWS and len(D.STORED_TILE) == 2
+    calls = []
+    real = HK.gemv, KT.gemv
+
+    def g(x, w):
+        calls.append(("gemv", x.shape[0]))
+        return KT.reference(x, w)
+
+    def t(x, w, tm=KT.TM, tn=KT.TN):
+        calls.append(("tile", x.shape[0], (tm, tn)))
+        return KT.reference(x, w)
+    HK.gemv, KT.gemv = g, t
+    try:
+        w = (torch.randn(24, 40) * 0.1).half()
+        for M in (1, 2, 32, 33, D.TILE_MIN_ROWS - 1, D.TILE_MIN_ROWS, 2048):
+            x = torch.randn(M, 40).to(torch.bfloat16)
+            for f32 in (False, True):
+                want = KT.reference(x, w)
+                want = want if f32 else want.to(x.dtype)
+                for out in (None, torch.empty(M, 24, dtype=want.dtype)):
+                    calls.clear()
+                    y = D.dev_rows_tile(x, w, out=out, f32=f32)
+                    tiled = M >= D.TILE_MIN_ROWS
+                    assert calls == ([("tile", M, D.STORED_TILE)] if tiled else [("gemv", M)]), (M, calls)
+                    assert y.dtype == want.dtype and torch.equal(y, want) and (out is None or y is out), (M, f32)
+    finally:
+        HK.gemv, KT.gemv = real
+    kern = {f.__qualname__: Plain(rows=f, rows_max=D.ANY_ROWS).bind(w, "chunk").scalars["rows_kernel"]
+            for f in (D.dev_rows, D.dev_rows_tile)}
+    assert kern == {"dev_rows": "dev_rows", "dev_rows_tile": "dev_rows_tile"}, kern
+    cfg = config_from_dict(TINY)
+    loaded = D.host_loaded(cfg, release_tensors(cfg, 0, 3.0))
+    a = Runtime(D.describe(cfg, loaded, "cpu", MAX_LEN, list_keys=64, stored="tile"), "cpu", MAX_LEN)
+    b = Runtime(D.describe(cfg, loaded, "cpu", MAX_LEN, list_keys=64), "cpu", MAX_LEN)
+    for regime in ("row", "block", "chunk"):
+        assert a.plan_digest(regime) == b.plan_digest(regime), regime
+    try:
+        D.describe(cfg, loaded, "cpu", MAX_LEN, stored="tiled")
+    except ValueError as e:
+        assert "tiled" in str(e)
+    else:
+        raise AssertionError("an unknown stored kind was taken")
+    return (f"from {D.TILE_MIN_ROWS} rows on the tile {D.STORED_TILE}, fewer on gemv; the digest names the kernel; "
+            "the host unchanged")
 
 
 if __name__ == "__main__":

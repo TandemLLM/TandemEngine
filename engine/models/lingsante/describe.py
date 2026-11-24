@@ -2,7 +2,7 @@
 whole forward as sites. Run on the host, the description is the model's torch reference; there is no other reference
 file, no engine and no serving module.
 
-    describe(cfg, loaded, device="cpu", max_len=32768, dtype=bf16, list_keys=LIST_KEYS, mla=MLA) -> Model
+    describe(cfg, loaded, device="cpu", max_len=32768, dtype=bf16, list_keys=LIST_KEYS, mla=MLA, stored=STORED) -> Model
     Parts(cfg, loaded, ...)            the ops of one loaded model: a layer's `mixer`, `mlp`, the norms (`norm`,
                                        `post_norm`), `embed`, `head`, `residual`
     host_loaded(cfg, tensors, dtype=None) -> Loaded
@@ -45,14 +45,17 @@ Hy4-flash's references for the latent attention (engine/models/hy4_flash/kernels
 
   - EXL3 projections on tools/fn_kernels.dense to BLOCK_ROWS rows (the rates LFM2.5's rule names, DENSE_K), past them
     tools/exl3_linear.exl3_matmul; a projection read as stored (fp16 or bf16) on Hy4-flash's `gemv` at any row count
-    (`dev_rows`: one program an output element, so a row's bits are its one-row call's); the f gate rows come out of
-    their EXL3 block in fp32 (names.LAYOUT's fp32_out), as `Linear(f32=True)` keeps them on the host
+    (`dev_rows`: one program an output element, so a row's bits are its one-row call's); with `stored="tile"` (ENG-605
+    round 4 P2) a call of at least TILE_MIN_ROWS rows (a prompt chunk's) on tools/k_gemv_tile.gemv instead: a tile of
+    outputs a program, each element `gemv`'s own sum (`dev_rows_tile`); the f gate rows come out of their EXL3 block
+    in fp32 (names.LAYOUT's fp32_out), as `Linear(f32=True)` keeps them on the host
   - KDA on tools/k_gdn_kc (the parked rows handed to the row kernel, their count read and zeroed on the device); its
     output norm on tools/fn_kernels.gated_norm
   - the latent attention on Hy4-flash's `norm`, `rot`, `mm` and `mla_rows`; with `mla="split"` (ENG-605 D3, design B1)
     its rows on tools/k_mla_full.split instead: keys in fixed 512-key chunks, a tree's paths through "anc", the class in
     the graph key (the host's form: k_mla_full.split_reference)
-  - the router's fp32 scores on `gemv`, the grouped choice on tools/k_route_groups
+  - the router's fp32 scores on `gemv` (a prompt chunk's with `stored="tile"` on tools/k_gemv_tile), the grouped
+    choice on tools/k_route_groups
   - an EXL3 bank's experts on tools/k_moe_clamp.pairs (its two launches, the clamp between where the layer has one);
     a prompt chunk in one grouped call on the shared tools/fn_prefill_kernels.moe_grouped, a layer with a limit on
     tools/k_moe_clamp.chunk (the same launches, the clamp between); plain experts (a random test model's) on `pairs`;
@@ -97,6 +100,17 @@ LIST_KEYS = 128
 #: B1 moves it to "split" once, in round 4's window C, after its device proof (ling3-serve/round4/D3/device-todo.txt)
 MLA = "rows"
 MLA_KINDS = ("rows", "split")
+#: the product of a weight read as stored (the routers, KDA's b gate, MLA's head gate): "gemv" (Hy4-flash's, one
+#: program an element, at every row count) or "tile" (ENG-605 round 4 P2: a call of at least TILE_MIN_ROWS rows on
+#: tools/k_gemv_tile.gemv, a tile of outputs a program, each element `gemv`'s own sum; decode and blocks stay on
+#: `gemv`). It moves to "tile" only after its device proof equals `gemv` to the bit (ling3-serve/round4/P2/device-todo.txt)
+STORED = "gemv"
+STORED_KINDS = ("gemv", "tile")
+#: the fewest rows a call takes on the tile: past a verify block's 33 (a prompt chunk's), so decode and blocks keep
+#: their kernel and graphs
+TILE_MIN_ROWS = 64
+#: rows and outputs a tile program takes (tools/k_gemv_tile TM, TN; no part of the bits)
+STORED_TILE = (8, 8)
 #: host products, norms and the router take any row count
 ANY_ROWS = 1 << 30
 #: the EXL3 rates tools/fn_kernels.dense takes (LFM2.5's rule, engine/models/lfm2_moe/engine.py DENSE_K: the same
@@ -121,11 +135,13 @@ KERNELS = {
     "norm.gated": ("tools/fn_kernels.gated_norm", "the same"),
     "attn.mla": ("engine/models/hy4_flash/kernels.py norm, rot, mm, mla_rows (MLA \"split\": tools/k_mla_full.split)",
                  "the same at T rows"),
-    "route.topk": ("engine/models/hy4_flash/kernels.py gemv, tools/k_route_groups.py", "the same"),
+    "route.topk": ("engine/models/hy4_flash/kernels.py gemv, tools/k_route_groups.py",
+                   "the same (STORED \"tile\": tools/k_gemv_tile.gemv for the scores)"),
     "mlp.experts": ("tools/k_moe_clamp.py (the bank's two launches, the clamp between)",
                     "tools/fn_prefill_kernels.moe_grouped, one call a chunk; a layer with a limit tools/k_moe_clamp.chunk "
                     "(the same launches, the clamp between)"),
-    "linear (as stored)": ("engine/models/hy4_flash/kernels.py gemv", "the same"),
+    "linear (as stored)": ("engine/models/hy4_flash/kernels.py gemv",
+                           "the same (STORED \"tile\": tools/k_gemv_tile.gemv)"),
     "mlp.combine": ("tools/fn_kernels.moe_combine", "the same"),
     "residual.add": ("engine/models/lfm2_moe/kernels.py add_rms", "the same"),
 }
@@ -170,6 +186,18 @@ def dev_rows(x, w, out=None, f32=False):
     (`f32`: kept)."""
     from engine.models.hy4_flash import kernels as K
     y = K.gemv(x.contiguous(), w)
+    y = y if f32 else y.to(x.dtype)
+    return y if out is None else out.copy_(y)
+
+
+def dev_rows_tile(x, w, out=None, f32=False):
+    """`dev_rows` with a prompt chunk's calls tiled (ENG-605 round 4 P2): at least TILE_MIN_ROWS rows on
+    tools/k_gemv_tile.gemv (a tile of STORED_TILE rows and outputs a program, each element `gemv`'s own sum, the same
+    roundings after), fewer on `gemv` as `dev_rows` (decode and blocks: the same kernel and graphs)."""
+    if x.shape[0] < TILE_MIN_ROWS:
+        return dev_rows(x, w, out=out, f32=f32)
+    from tools import k_gemv_tile as KT
+    y = KT.gemv(x.contiguous(), w, *STORED_TILE)
     y = y if f32 else y.to(x.dtype)
     return y if out is None else out.copy_(y)
 
@@ -322,9 +350,11 @@ class Parts:
     experts), on `device`, in `dtype`, for sequences of up to `max_len` rows."""
 
     def __init__(self, cfg, loaded, device="cpu", max_len: int = 32768, dtype=torch.bfloat16,
-                 list_keys: int = LIST_KEYS, mla: str = MLA):
+                 list_keys: int = LIST_KEYS, mla: str = MLA, stored: str = STORED):
         if mla not in MLA_KINDS:
             raise ValueError(f"mla {mla!r}: one of {MLA_KINDS}")
+        if stored not in STORED_KINDS:
+            raise ValueError(f"stored {stored!r}: one of {STORED_KINDS}")
         self.device = torch.device(device)
         self.cuda = self.device.type == "cuda"
         if self.cuda and dtype != torch.bfloat16:
@@ -338,7 +368,8 @@ class Parts:
             from engine.methods.formats.exl3 import Exl3
             from engine.models.lfm2_moe import kernels as LK
             self.fmts = [Exl3(rows_max=BLOCK_ROWS, kernel="dense", rates=DENSE_K, cuts=self.cuts or None),
-                         Plain(rows=dev_rows, rows_max=ANY_ROWS, cuts=self.cuts or None)]
+                         Plain(rows=dev_rows_tile if stored == "tile" else dev_rows, rows_max=ANY_ROWS,
+                               cuts=self.cuts or None)]
             self.mla_g = types.SimpleNamespace(norm=K.norm, rot=K.rot, mm=K.mm, rows=K.mla_rows)
             self.add_rms = LK.add_rms
         else:
@@ -346,7 +377,7 @@ class Parts:
             self.mla_g = types.SimpleNamespace(norm=host_norm, rot=host_rot, mm=K.mm_reference,
                                                rows=K.mla_rows_reference)
             self.add_rms = add_rms
-        self.mla_kind = mla
+        self.mla_kind, self.stored = mla, stored
         if mla == "split":
             # the path members on the same group (attn.mla reads every row through them; a tree's paths by "anc", so
             # no list)
@@ -459,9 +490,11 @@ class Parts:
 
 
 def describe(cfg, loaded, device="cpu", max_len: int = 32768, dtype=torch.bfloat16,
-             list_keys: int = LIST_KEYS, mla: str = MLA) -> Model:
-    """The whole forward of a loaded model as sites (`mla`: the latent attention's row kernel, MLA_KINDS)."""
-    P = Parts(cfg, loaded, device=device, max_len=max_len, dtype=dtype, list_keys=list_keys, mla=mla)
+             list_keys: int = LIST_KEYS, mla: str = MLA, stored: str = STORED) -> Model:
+    """The whole forward of a loaded model as sites (`mla`: the latent attention's row kernel, MLA_KINDS; `stored`:
+    the product of a weight read as stored, STORED_KINDS)."""
+    P = Parts(cfg, loaded, device=device, max_len=max_len, dtype=dtype, list_keys=list_keys, mla=mla,
+              stored=stored)
     sites = []
     for li in range(cfg.num_hidden_layers):
         sites.append(Site(P.mixer(li), close={"next_norm": P.post_norm(li)}))
