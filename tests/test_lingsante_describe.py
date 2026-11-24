@@ -14,8 +14,9 @@ layer kinds (KDA, gated MLA, a dense MLP, MoE layers with and without SwiGLU lim
   5  the SwiGLU clamp: the gate limits are E0's (tools/clamp_threshold.py), and in bf16 the activation with the gate
      limit is the clamp after the activation on every bf16 gate value; in fp32 it is the definition
                                                                      test_the_clamp
-  6  the capabilities hold against the runtime (engine/methods/serving/build.py `check_caps`); a CUDA device is
-     refused until its kernel groups land                            test_capabilities_and_the_device
+  6  the capabilities hold against the runtime (engine/methods/serving/build.py `check_caps`); on a CUDA device the
+     description computes in bf16 only (its kernels' dtype; the device group itself runs in
+     tests/test_lingsante_device.py)                                 test_capabilities_and_the_device
 
 The E1 proof (the description in fp32 against the vendor's model) runs outside the repository (it needs the vendor's
 code). CPU, no Triton. Run: python tests/test_lingsante_describe.py
@@ -281,12 +282,13 @@ def test_capabilities_and_the_device():
                    load=lambda *a: None, describe=lambda *a: model)
     B.check_caps(fam, rt, arch_side_slots=True)
     try:
-        D.Parts(cfg, loaded, device="cuda")
-    except NotImplementedError as e:
-        assert "ENG-601" in str(e) and "k_gdn_kc" in str(e)
+        D.Parts(cfg, loaded, device="cuda", dtype=torch.float32)
+    except ValueError as e:
+        assert "bf16" in str(e)
     else:
-        raise AssertionError("a CUDA device bound kernels that do not exist")
-    return "capabilities hold; CUDA refused until ENG-601"
+        raise AssertionError("an fp32 description bound on a device whose kernels compute in bf16")
+    assert {"mix.gdn", "route.topk", "mlp.experts", "attn.mla"} <= set(D.KERNELS)
+    return "capabilities hold; a device takes bf16 only"
 
 
 if __name__ == "__main__":

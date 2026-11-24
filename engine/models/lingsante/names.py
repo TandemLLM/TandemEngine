@@ -140,8 +140,21 @@ def release(cfg: LingSanteConfig) -> list[tuple[str, str, tuple | None]]:
     return out
 
 
+class Fp32Out:
+    """The projections whose EXL3 product is fp32 (`base in FP32_OUT`): the head's logits, and KDA's f gate rows,
+    which the decay reads in fp32 (the description's `Linear(f32=True)` over f_proj | b_proj)."""
+
+    def __contains__(self, base: str) -> bool:
+        return base == "lm_head" or base.endswith(".attention.f_proj")
+
+    def __repr__(self) -> str:
+        return "lm_head, layers.*.attention.f_proj"
+
+
+FP32_OUT = Fp32Out()
+
 LAYOUT = loader.Layout(config=config_from_dict, canonical=canonical, kind_of=kind_of, projections=projections,
-                       plain=plain_names, experts=experts, reader=reader, holder=ExpertsEXL3, fp32_out=("lm_head",))
+                       plain=plain_names, experts=experts, reader=reader, holder=ExpertsEXL3, fp32_out=FP32_OUT)
 
 
 def load(path: str, device="cuda", log=print):

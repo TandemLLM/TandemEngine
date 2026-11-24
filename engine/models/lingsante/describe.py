@@ -41,8 +41,19 @@ L only under bf16 rounding (bf16(silu(min(g, g*))) == min(bf16(silu(g)), L)); in
 
 The host's kernel group is this file's (`host_rows`, `host_norm`, `host_rot`, `add_rms`, `gated_rows`, `pairs`) and
 Hy4-flash's references for the latent attention (engine/models/hy4_flash/kernels.py `mm_reference`,
-`mla_rows_reference`). The device's groups (`KERNELS`) bind with their kernels (ENG-601): until then a CUDA device
-is refused.
+`mla_rows_reference`). The device's group (`KERNELS`, ENG-605), in bf16, each kernel called as its family calls it:
+
+  - EXL3 projections on tools/fn_kernels.dense to BLOCK_ROWS rows (the rates LFM2.5's rule names, DENSE_K), past them
+    tools/exl3_linear.exl3_matmul; a projection read as stored (fp16 or bf16) on Hy4-flash's `gemv` at any row count
+    (`dev_rows`: one program an output element, so a row's bits are its one-row call's); the f gate rows come out of
+    their EXL3 block in fp32 (names.LAYOUT's fp32_out), as `Linear(f32=True)` keeps them on the host
+  - KDA on tools/k_gdn_kc (the parked rows handed to the row kernel, their count read and zeroed on the device); its
+    output norm on tools/fn_kernels.gated_norm
+  - the latent attention on Hy4-flash's `norm`, `rot`, `mm` and `mla_rows`
+  - the router's fp32 scores on `gemv`, the grouped choice on tools/k_route_groups
+  - an EXL3 bank's experts on tools/k_moe_clamp.pairs (its two launches, the clamp between where the layer has one),
+    plain experts (a random test model's) on `pairs`; the combine on tools/fn_kernels.moe_combine
+  - the norms and the residual seam on LFM2.5's `add_rms`
 """
 
 from __future__ import annotations
@@ -79,6 +90,9 @@ CHUNK_ROWS = 2048
 LIST_KEYS = 128
 #: host products, norms and the router take any row count
 ANY_ROWS = 1 << 30
+#: the EXL3 rates tools/fn_kernels.dense takes (LFM2.5's rule, engine/models/lfm2_moe/engine.py DENSE_K: the same
+#: kernel, the same rates; not imported, that module is LFM2.5's engine)
+DENSE_K = (2, 3, 4, 5, 6, 7, 8, 15, 25, 35)
 #: E0's gate limits (tools/clamp_threshold.py): for each SwiGLU limit L, the bf16 gate value g* with
 #: bf16(silu(min(g, g*))) == min(bf16(silu(g)), L) for every bf16 g
 GATE_LIMITS = {4.0: 4.0625, 5.0: 5.03125, 7.0: 7.0}
@@ -97,6 +111,7 @@ KERNELS = {
     "attn.mla": ("engine/models/hy4_flash/kernels.py norm, rot, mm, mla_rows", "the same at T rows"),
     "route.topk": ("engine/models/hy4_flash/kernels.py gemv, tools/k_route_groups.py", "the same"),
     "mlp.experts": ("tools/k_moe_clamp.py (the bank's two launches, the clamp between)", "its grouped launches"),
+    "linear (as stored)": ("engine/models/hy4_flash/kernels.py gemv", "the same"),
     "mlp.combine": ("tools/fn_kernels.moe_combine", "the same"),
     "residual.add": ("engine/models/lfm2_moe/kernels.py add_rms", "the same"),
 }
@@ -109,6 +124,7 @@ MODEL_ID = "lingsante-3.1-air-vl"
 MODULES = ("engine/models/lingsante/__init__.py", "engine/models/lingsante/config.py",
            "engine/models/lingsante/describe.py", "engine/models/lingsante/names.py",
            "engine/methods/ops/attn_mla.py", "engine/methods/ops/base.py", "engine/methods/ops/embed.py",
+           "engine/methods/formats/exl3.py", "engine/models/lfm2_moe/kernels.py",
            "engine/methods/ops/head.py", "engine/methods/ops/linear.py", "engine/methods/ops/mix_gdn.py",
            "engine/methods/ops/mlp_combine.py", "engine/methods/ops/mlp_dense.py", "engine/methods/ops/mlp_moe.py",
            "engine/methods/ops/norm_gated.py", "engine/methods/ops/pick.py", "engine/methods/ops/registry.py",
@@ -130,6 +146,16 @@ def host_rows(x, w, out=None, f32=False):
         y = torch.empty(0, w.shape[0], dtype=torch.float32, device=x.device)
     else:
         y = torch.cat([F.linear(x[i:i + 1].float(), wf) for i in range(x.shape[0])])
+    y = y if f32 else y.to(x.dtype)
+    return y if out is None else out.copy_(y)
+
+
+def dev_rows(x, w, out=None, f32=False):
+    """The device's product of a weight read as stored (bf16, fp16 or fp32 [N, K]) and bf16 rows x [M, K]: Hy4-flash's
+    `gemv`, one program an output element summing in fp32, so a row's bits do not depend on M; rounded to x's dtype
+    (`f32`: kept)."""
+    from engine.models.hy4_flash import kernels as K
+    y = K.gemv(x.contiguous(), w)
     y = y if f32 else y.to(x.dtype)
     return y if out is None else out.copy_(y)
 
@@ -284,16 +310,26 @@ class Parts:
     def __init__(self, cfg, loaded, device="cpu", max_len: int = 32768, dtype=torch.bfloat16,
                  list_keys: int = LIST_KEYS):
         self.device = torch.device(device)
-        if self.device.type == "cuda":
-            raise NotImplementedError("LingSante on a device takes the kernel groups KERNELS names, which land with "
-                                      "their kernels (ENG-601: tools/k_gdn_kc.py, tools/k_route_groups.py, "
-                                      "tools/k_moe_clamp.py); the description binds on a host until then")
+        self.cuda = self.device.type == "cuda"
+        if self.cuda and dtype != torch.bfloat16:
+            raise ValueError(f"on a device LingSante computes in bf16 (its kernels' dtype), not {dtype}")
         self.cfg, self.W, self.experts, self.dtype = cfg, loaded.W, loaded.experts, dtype
         self.cuts, self.list_keys = loaded.cuts, int(list_keys)
-        self.fmts = [Plain(rows=host_rows, rows_max=ANY_ROWS, cuts=self.cuts or None)]
-        self.cos, self.sin = rope_table(cfg, max_len, dtype)
+        cos, sin = rope_table(cfg, max_len, dtype)
+        self.cos, self.sin = cos.to(self.device).contiguous(), sin.to(self.device).contiguous()
         from engine.models.hy4_flash import kernels as K
-        self.mla_g = types.SimpleNamespace(norm=host_norm, rot=host_rot, mm=K.mm_reference, rows=K.mla_rows_reference)
+        if self.cuda:
+            from engine.methods.formats.exl3 import Exl3
+            from engine.models.lfm2_moe import kernels as LK
+            self.fmts = [Exl3(rows_max=BLOCK_ROWS, kernel="dense", rates=DENSE_K, cuts=self.cuts or None),
+                         Plain(rows=dev_rows, rows_max=ANY_ROWS, cuts=self.cuts or None)]
+            self.mla_g = types.SimpleNamespace(norm=K.norm, rot=K.rot, mm=K.mm, rows=K.mla_rows)
+            self.add_rms = LK.add_rms
+        else:
+            self.fmts = [Plain(rows=host_rows, rows_max=ANY_ROWS, cuts=self.cuts or None)]
+            self.mla_g = types.SimpleNamespace(norm=host_norm, rot=host_rot, mm=K.mm_reference,
+                                               rows=K.mla_rows_reference)
+            self.add_rms = add_rms
 
     @staticmethod
     def pre(li: int) -> str:
@@ -313,18 +349,22 @@ class Parts:
         return Head(self.W["lm_head.weight"], self.fmts)
 
     def residual(self) -> ResidualAdd:
-        return ResidualAdd(add_rms, self.cfg.rms_norm_eps)
+        return ResidualAdd(self.add_rms, self.cfg.rms_norm_eps)
 
     def kda(self, li: int) -> MixGDN:
         c, a = self.cfg, self.pre(li) + "attention."
         W, H, D = self.W, c.num_attention_heads, c.head_dim
         fp32 = self.dtype == torch.float32
+        kernels = None
+        if self.cuda:
+            from tools import k_gdn_kc as KC
+            kernels = KC.KERNELS
         return MixGDN(li, self.linear(a + "qkvz", ("qkv_proj", "g_proj")), self.linear(a + "fb", ("f_proj", "b_proj"),
                                                                                        f32=True),
                       self.linear(a + "o_proj"), W[a + "conv1d.weight"], W[a + "A_log"], W[a + "dt_bias"],
                       W[a + "o_norm.weight"], H, H, D, D, c.rms_norm_eps, sigmoid_gate=True, dtype=self.dtype,
                       decay="channel", gate="bounded", lower=c.kda_lower_bound, beta_dtype=self.dtype,
-                      commit="parked", norm_rows=gated_rows if fp32 else None)
+                      commit="parked", norm_rows=gated_rows if fp32 else None, kernels=kernels)
 
     def mla(self, li: int) -> AttnMLA:
         c, a = self.cfg, self.pre(li) + "attention."
@@ -344,6 +384,11 @@ class Parts:
         rt = RouteTopK(None, logits=self.linear(m + "gate", f32=True), k=c.num_experts_per_tok, rule="sigmoid",
                        bias=bias, renorm=True, scale=c.routed_scaling_factor, eps=1e-20, score_dtype=torch.float32,
                        groups=(c.n_group, c.topk_group, 2), logits_dtype=torch.float32, label=m + "router")
+        if self.cuda:
+            from tools import k_route_groups as KR
+            rt.select = KR.bound(bias, c.num_experts_per_tok, (c.n_group, c.topk_group, 2), c.routed_scaling_factor,
+                                 True, 1e-20)
+            return rt
         sel = (lambda logits: rt.reference(None, logits))
         sel.__qualname__ = "route_topk.reference"
         rt.select = sel
@@ -357,7 +402,16 @@ class Parts:
         shared = DenseMLP(self.linear(s + "down_proj"), c.shared_intermediate_size,
                           gate_up=self.linear(s + "gate_up", ("gate_proj", "up_proj")),
                           act=shared_act(Ls, GATE_LIMITS[Ls]) if Ls else None, label=s + "mlp")
-        return MoE(self.router(li), Experts(self.experts[li], rows=pairs, chunk=pairs, clamp=clamp),
+        bank, rows = self.experts[li], pairs
+        if self.cuda and hasattr(bank, "bank"):
+            from tools import k_moe_clamp as KM
+            bank, rows = bank.bank(self.device), KM.pairs
+        elif self.cuda:
+            from tools import fn_kernels as FK
+            if isinstance(bank, FK.MoEBank):
+                from tools import k_moe_clamp as KM
+                rows = KM.pairs
+        return MoE(self.router(li), Experts(bank, rows=rows, chunk=rows, clamp=clamp),
                    Combine(dtype=self.dtype), shared=shared, label=m + "moe")
 
     def dense(self, li: int) -> DenseMLP:

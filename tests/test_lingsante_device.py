@@ -1,0 +1,427 @@
+"""ENG-605 (WP12, window 1): LingSante's device kernel group (engine/models/lingsante/describe.py KERNELS) on a CUDA
+device, over a 4-layer random model at the release's head shapes (`DEV_CFG`: tests/test_lingsante_describe.py's
+TINY with 128-wide KDA heads and the release's latent, which the device kernels take; the tiny suite model's 32-wide
+heads they do not). Projections plain bf16 (the device: Hy4-flash's `gemv`), the experts a random 4-bit EXL3 bank
+(tests/test_k_moe_clamp.py's builder) and, for the host, its dequantised matrices.
+
+  self-check   engine/methods/passes/selfcheck.py on the device model with graphs, to the bit
+  P3           the device against the host's bf16 description: a prompt and 32 teacher-forced decode steps, each row's
+               logits within RULES (written before the first run, ling3-serve/wp12/rules.md)
+  E0           every bf16 gate value with the device's expf: the gate limit is the clamp after the activation
+  K1 .. K8     design point 12.2 (parked rows in captures): the fold eager; a decode capture and a verify capture with
+               rows parked; the device counts; the capture's loss with b3c4869c's `saved` (K5); drafted rounds equal
+               plain with graphs; a prompt pass after a parked commit; one verify graph a row-buffer key
+
+Every K check is torch.equal on logits rows, sections and counts. Skipped without a CUDA device that builds
+fn_kernels inline. Run: python tests/test_lingsante_device.py
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import types
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.dirname(HERE))
+
+import torch  # noqa: E402
+
+from engine.methods.passes import graphs as G  # noqa: E402
+from engine.methods.passes.runtime import Runtime  # noqa: E402
+from engine.models.lingsante import describe as D  # noqa: E402
+from engine.models.lingsante.config import config_from_dict  # noqa: E402
+from test_lingsante_describe import TINY, release_tensors  # noqa: E402
+
+DEV_CFG = {**TINY, "hidden_size": 256, "intermediate_size": 384, "moe_intermediate_size": 128,
+           "moe_shared_expert_intermediate_size": 128, "num_attention_heads": 2, "num_key_value_heads": 2,
+           "head_dim": 128, "kv_lora_rank": 512, "qk_nope_head_dim": 128, "qk_rope_head_dim": 64, "v_head_dim": 128,
+           "rotary_dim": 64, "vocab_size": 128}
+ML = 512
+PROMPT_N = 24
+STEPS = 32
+#: written before the first device run (ling3-serve/wp12/rules.md)
+RULES = {"p3_worst": 5e-2, "p3_median": 1e-2, "p3_state": 5e-2}
+#: K6's path lengths (the longest a block holds is BLOCK_ROWS); a decode step where 0
+K6_PATHS = [1, 32, 3, 0, 5, 8, 2, 16, 1, 0, 4, 7, 32, 1, 2, 3, 6, 9, 12, 0, 1, 5, 2]
+
+
+def _need():
+    if not torch.cuda.is_available():
+        raise unittest.SkipTest("no CUDA device (ENG-605 runs this on the box)")
+    from tools import gpu as _gpu
+    if not _gpu.profile(torch.device("cuda")).inline("fn_kernels"):
+        raise unittest.SkipTest("this device does not build fn_kernels inline")
+
+
+def _bank(dev, H, I, E, kb=4, seed=0):
+    from tools import fn_kernels as FK
+    g = torch.Generator().manual_seed(seed)
+
+    def proj(kin, n):
+        t = torch.randint(-32768, 32767, (kin // 16, n // 16, 16 * kb), generator=g, dtype=torch.int16)
+        return (t.contiguous().to(dev), (torch.randn(kin, generator=g) * 0.1).half().to(dev),
+                (torch.randn(n, generator=g) * 0.1).half().to(dev))
+    return FK.MoEBank([(proj(H, I), proj(H, I), proj(I, H)) for _ in range(E)], dev)
+
+
+def _plain_bank(bank, E):
+    """The bank's experts dequantised, as the host's `pairs` reads them (w13 [E, 2I, H] gate rows first, w2 [E, H, I])."""
+    w13 = torch.stack([torch.cat([bank.block(e, 0).dequant(), bank.block(e, 1).dequant()]) for e in range(E)])
+    w2 = torch.stack([bank.block(e, 2).dequant() for e in range(E)])
+    return types.SimpleNamespace(w13=w13.to(torch.bfloat16).cpu(), w2=w2.to(torch.bfloat16).cpu(), E=E)
+
+
+_M: dict = {}
+
+
+def models():
+    """(cfg, host runtime, device runtime), made once."""
+    if not _M:
+        cfg = config_from_dict(DEV_CFG)
+        from engine.methods.serving.loader import Loaded
+        rel = D.host_loaded(cfg, release_tensors(cfg, 7, 1.0))
+        dev = torch.device("cuda")
+        banks = {li: _bank(dev, cfg.hidden_size, cfg.moe_intermediate_size, cfg.num_experts, seed=li)
+                 for li in rel.experts}
+        host = Loaded(idx=None, W=rel.W, cuts={}, experts={li: _plain_bank(b, cfg.num_experts) for li, b in banks.items()})
+        dl = Loaded(idx=None, W={k: v.to(dev) for k, v in rel.W.items()}, cuts={}, experts=banks)
+        _M.update(cfg=cfg, host=Runtime(D.describe(cfg, host, "cpu", ML), "cpu", ML),
+                  dev=Runtime(D.describe(cfg, dl, "cuda", ML), "cuda", ML))
+    return _M["cfg"], _M["host"], _M["dev"]
+
+
+def _tokens(n, seed=11):
+    return torch.randint(0, DEV_CFG["vocab_size"], (n,), generator=torch.Generator().manual_seed(seed)).tolist()
+
+
+T = _tokens(PROMPT_N + 400)
+PROMPT, REST = T[:PROMPT_N], T[PROMPT_N:]
+
+
+def _secs(st) -> dict:
+    return {k: t.clone() for k, t in st.sections().items()}
+
+
+def _kda(cfg) -> list:
+    return [li for li in range(cfg.num_hidden_layers) if not cfg.is_mla(li)]
+
+
+def counts(rt, st) -> tuple:
+    cfg = _M["cfg"]
+    return st.parked, [int(st[f"gdn.park.n.{li}"][0]) for li in _kda(cfg)]
+
+
+_PLAIN: dict = {}
+
+
+def plain(n: int = 260):
+    """The device's plain decode of REST after PROMPT: each step's logits row, the sections after j steps."""
+    if not _PLAIN:
+        _, _, rt = models()
+        st = rt.new_state(ML)
+        rt.prompt(st, PROMPT, head="none")
+        rows, secs = [], [_secs(st)]
+        for t in REST[:n]:
+            rows.append(rt.decode(t, st)["logits"][0].clone())
+            st.length += 1
+            secs.append(_secs(st))
+        _PLAIN.update(rows=rows, secs=secs)
+    return _PLAIN["rows"], _PLAIN["secs"]
+
+
+def fresh(rt):
+    st = rt.new_state(ML)
+    rt.prompt(st, PROMPT, head="none")
+    return st
+
+
+def _diff_secs(a: dict, b: dict) -> list:
+    return [k for k in a if not torch.equal(a[k], b[k])]
+
+
+def _chain(n):
+    return [-1] + list(range(n - 1))
+
+
+def _at(st) -> int:
+    return st.length - PROMPT_N
+
+
+def _verify_commit(rt, st, n, w=None, graphs=None, wrong=0):
+    """A chain of w rows from the state's position (its last `wrong` tokens not the plain ones), its first n kept."""
+    a = _at(st)
+    w = w or n
+    toks = REST[a:a + w]
+    if wrong:
+        toks = toks[:w - wrong] + [(t + 1) % DEV_CFG["vocab_size"] for t in toks[w - wrong:]]
+    rb = rt.verify(toks, _chain(w), st, graphs=graphs)
+    got = rb["logits"][:w].clone()
+    rt.commit(st, list(range(n)), graphs=graphs)
+    return got, a
+
+
+def _check(cond, what):
+    assert cond, what
+
+
+# ------------------------------------------------------------------ the self-check
+def test_the_self_check_with_graphs():
+    _need()
+    from engine.methods.passes.selfcheck import self_check
+    _, _, rt = models()
+    gc = G.GraphCache()
+    res = self_check(rt, PROMPT, graphs=gc, log=lambda *a: None)
+    gc.drop()
+    assert res["ok"], res.get("first_diff")
+    return f"ok: {res['rows']} rows, cases {sorted(res['cases'])}; {gc.captures} captures"
+
+
+# ------------------------------------------------------------------ P3
+def test_p3_against_the_host():
+    _need()
+    cfg, host, dev = models()
+    out = {}
+    for name, rt in (("host", host), ("dev", dev)):
+        st = rt.new_state(ML)
+        lg = [rt.prompt(st, PROMPT, head="last")]
+        lg = [lg[0].reshape(-1).float().cpu()]
+        for t in REST[:STEPS]:
+            lg.append(rt.decode(t, st)["logits"][0].float().cpu())
+            st.length += 1
+        out[name] = (torch.stack(lg), {k: v.float().cpu() for k, v in st.sections().items()})
+    (hl, hs), (dl, ds) = out["host"], out["dev"]
+    rel = ((dl - hl).norm(dim=-1) / hl.norm(dim=-1)).tolist()
+    srel = max(((ds[k] - hs[k]).norm() / hs[k].norm().clamp_min(1e-30)).item() for k in hs if k.startswith("gdn.S."))
+    agree = int((dl.argmax(-1) == hl.argmax(-1)).sum())
+    srt = sorted(rel)
+    med = srt[len(srt) // 2]
+    msg = (f"{len(rel)} rows: worst rel {max(rel):.2e}, median {med:.2e}; KDA state worst rel {srel:.2e}; "
+           f"argmax {agree}/{len(rel)}")
+    print("    P3", msg)
+    assert max(rel) <= RULES["p3_worst"] and med <= RULES["p3_median"] and srel <= RULES["p3_state"], msg
+    return msg
+
+
+# ------------------------------------------------------------------ E0
+def test_e0_on_the_device():
+    _need()
+    allv = torch.arange(-32768, 32768, dtype=torch.int32).to(torch.int16).view(torch.bfloat16).cuda()
+    vals = allv[torch.isfinite(allv.float())]
+    bad = {}
+    for L, gs in D.GATE_LIMITS.items():
+        g = vals.float()
+
+        def silu(x):
+            return (x / (1.0 + torch.exp(-x))).to(torch.bfloat16).float()
+        lhs = silu(g.clamp(max=gs))
+        rhs = silu(g).clamp(max=L)
+        ok = (lhs == rhs) | (lhs.isnan() & rhs.isnan())
+        bad[L] = int((~ok).sum())
+    assert not any(bad.values()), bad
+    return f"{vals.numel()} bf16 gate values x {len(bad)} limits on the device's expf: 0 mismatches"
+
+
+# ------------------------------------------------------------------ K1, K4
+def test_k1_k4_the_fold_eager():
+    _need()
+    cfg, _, rt = models()
+    rows, secs = plain()
+    for n in (1, 32):
+        w = min(n + 2, 32)
+        for form in ("decode", "verify", "flush"):
+            st = fresh(rt)
+            got, a = _verify_commit(rt, st, n, w)
+            _check(all(torch.equal(got[j], rows[a + j]) for j in range(w)), f"n={n}: the chain's rows")
+            _check(counts(rt, st) == (n, [n] * len(_kda(cfg))), f"n={n}: counts after the commit {counts(rt, st)}")
+            if form == "decode":
+                r = rt.decode(REST[n], st)["logits"][0]
+                st.length += 1
+                _check(torch.equal(r, rows[n]), f"n={n}: the decode row after the parked commit")
+                _check(not _diff_secs(_secs(st), secs[n + 1]), f"n={n}: sections after the decode")
+            elif form == "verify":
+                rb = rt.verify(REST[n:n + 3], _chain(3), st)
+                _check(all(torch.equal(rb["logits"][j], rows[n + j]) for j in range(3)), f"n={n}: verify rows")
+            else:
+                rt.flush(st)
+                _check(not _diff_secs(_secs(st), secs[n]), f"n={n}: sections after flush "
+                                                           f"{_diff_secs(_secs(st), secs[n])[:3]}")
+            _check(counts(rt, st) == (0, [0] * len(_kda(cfg))), f"n={n} {form}: counts after {counts(rt, st)}")
+    return "n 1 and 32: decode, verify and flush after a parked commit are plain decode's bits; counts n, then 0"
+
+
+# ------------------------------------------------------------------ K2, K5
+def _k2(saved=None):
+    cfg, _, rt = models()
+    rows, secs = plain()
+    gc = G.GraphCache()
+    real = G.saved
+    if saved is not None:
+        G.saved = saved
+    bad = []
+    try:
+        st = fresh(rt)
+        _verify_commit(rt, st, 5, 7)
+        c0 = gc.captures
+        r = rt.decode(REST[5], st, graphs=gc)["logits"][0].clone()
+        st.length += 1
+        if gc.captures != c0 + 1:
+            bad.append(f"captures {c0} -> {gc.captures}")
+        if not torch.equal(r, rows[5]):
+            bad.append("row 1")
+        if counts(rt, st) != (0, [0] * len(_kda(cfg))):
+            bad.append(f"counts {counts(rt, st)}")
+        rt.flush(st)
+        if _diff_secs(_secs(st), secs[6]):
+            bad.append("sections 1")
+        _verify_commit(rt, st, 3, 4)
+        c1 = gc.captures
+        r = rt.decode(REST[9], st, graphs=gc)["logits"][0].clone()
+        st.length += 1
+        if gc.captures != c1:
+            bad.append(f"a second capture ({c1} -> {gc.captures})")
+        if not torch.equal(r, rows[9]):
+            bad.append("row 2 (replay)")
+        rt.flush(st)
+        if _diff_secs(_secs(st), secs[10]):
+            bad.append("sections 2")
+    finally:
+        G.saved = real
+        gc.drop()
+    return bad
+
+
+def test_k2_a_decode_capture_with_rows_parked():
+    _need()
+    bad = _k2()
+    assert not bad, bad
+    return "captured once with 5 rows parked, replayed with 3: rows and settled sections plain"
+
+
+def test_k5_sections_only_is_caught():
+    _need()
+    from test_graphs_held import saved_sections_only
+    bad = _k2(saved_sections_only)
+    assert bad, "b3c4869c's saved() passed K2"
+    return f"b3c4869c's saved(): {bad}"
+
+
+# ------------------------------------------------------------------ K3
+def test_k3_a_verify_capture_with_rows_parked():
+    _need()
+    cfg, _, rt = models()
+    rows, secs = plain()
+    gc = G.GraphCache()
+    try:
+        st = fresh(rt)
+        _verify_commit(rt, st, 4, 6)
+        c0 = gc.captures
+        rb = rt.verify(REST[4:4 + 11], _chain(11), st, graphs=gc)
+        _check(gc.captures == c0 + 1, f"captures {c0} -> {gc.captures}")
+        _check(all(torch.equal(rb["logits"][j], rows[4 + j]) for j in range(11)), "the captured verify's rows")
+        _check(counts(rt, st) == (0, [0] * len(_kda(cfg))), f"counts {counts(rt, st)}")
+        rt.commit(st, list(range(7)), graphs=gc)
+        rt.flush(st)
+        _check(not _diff_secs(_secs(st), secs[11]), "sections after commit and settle")
+    finally:
+        gc.drop()
+    return "a verify of width 11 captured with 4 rows parked: rows plain; committed 7, settled: plain sections"
+
+
+# ------------------------------------------------------------------ K6, K8
+def test_k6_k8_drafted_equals_plain_with_graphs():
+    _need()
+    cfg, _, rt = models()
+    rows, secs = plain()
+    gc = G.GraphCache()
+    try:
+        st = fresh(rt)
+        n_rounds = 0
+        for i, n in enumerate(K6_PATHS):
+            a = _at(st)
+            if n == 0:
+                r = rt.decode(REST[a], st, graphs=gc)["logits"][0]
+                st.length += 1
+                _check(torch.equal(r, rows[a]), f"round {i}: decode row at {a}")
+            else:
+                w = min(32, n + (i % 3))
+                got, _ = _verify_commit(rt, st, n, w, graphs=gc, wrong=w - n)
+                _check(all(torch.equal(got[j], rows[a + j]) for j in range(n)), f"round {i}: path {n} of {w}")
+            n_rounds += 1
+        # trees: a side leaf before the branch (path 0, 1, 2), and a moved path (0, 2, 3)
+        a = _at(st)
+        x = (REST[a + 1] + 1) % DEV_CFG["vocab_size"]
+        rb = rt.verify([REST[a], REST[a + 1], REST[a + 2], x], [-1, 0, 1, 0], st, graphs=gc)
+        _check(all(torch.equal(rb["logits"][j], rows[a + j]) for j in range(3)), "tree 1 rows")
+        rt.commit(st, [0, 1, 2], graphs=gc)
+        a = _at(st)
+        x = (REST[a + 1] + 1) % DEV_CFG["vocab_size"]
+        rb = rt.verify([REST[a], x, REST[a + 1], REST[a + 2]], [-1, 0, 0, 2], st, graphs=gc)
+        got = [rb["logits"][j].clone() for j in (0, 2, 3)]
+        _check(all(torch.equal(got[j], rows[a + j]) for j in range(3)), "tree 2 rows")
+        rt.commit(st, [0, 2, 3], graphs=gc)
+        n_rounds += 2
+        rt.flush(st)
+        end = _at(st)
+        _check(not _diff_secs(_secs(st), secs[end]), f"settled sections at {end}: {_diff_secs(_secs(st), secs[end])[:3]}")
+        # K8: one verify graph a row-buffer key
+        by: dict = {}
+        for k in gc.graphs:
+            if not k[5]:
+                by.setdefault((k[1], k[4], k[6]), []).append(k)
+        two = {kk: v for kk, v in by.items() if len(v) > 1}
+        k8 = "one verify graph a row-buffer key" if not two else f"two graphs on a row-buffer key: {two}"
+        print("    K8", k8)
+        assert not two, k8
+    finally:
+        gc.drop()
+    return f"{n_rounds} rounds, end {end}: every kept row and the settled sections plain; {gc.captures} captures; {k8}"
+
+
+# ------------------------------------------------------------------ K7
+def test_k7_a_prompt_pass_after_a_parked_commit():
+    _need()
+    cfg, _, rt = models()
+    rows, secs = plain()
+    st = fresh(rt)
+    _verify_commit(rt, st, 6, 8)
+    k = 8
+    lg = rt.prompt(st, REST[6:6 + k], head="all")
+    _check(counts(rt, st) == (0, [0] * len(_kda(cfg))), f"counts {counts(rt, st)}")
+    lg = lg.reshape(k, -1)
+    _check(all(torch.equal(lg[j], rows[6 + j]) for j in range(k)), "the prompt pass's rows")
+    _check(not _diff_secs(_secs(st), secs[6 + k]), f"sections {_diff_secs(_secs(st), secs[6 + k])[:3]}")
+    return f"commit 6 parked, then a prompt pass of {k}: rows and sections are {k} decode steps'"
+
+
+def test_drop_parked_then_a_capture():
+    """Rows parked, then forgotten: a captured decode on that state is the eager decode's on its twin (nothing walked
+    in: gdn.S as before the commit), and the counts stay 0."""
+    _need()
+    cfg, _, rt = models()
+    a, b = fresh(rt), fresh(rt)
+    for st in (a, b):
+        _verify_commit(rt, st, 5, 5)
+        rt.drop_parked(st)
+        _check(counts(rt, st) == (0, [0] * len(_kda(cfg))), f"counts after drop {counts(rt, st)}")
+    S0 = {k: v.clone() for k, v in b.sections().items() if k.startswith("gdn.S.")}
+    gc = G.GraphCache()
+    try:
+        ra = rt.decode(REST[5], a)["logits"][0].clone()
+        kept = G.saved([b])
+        rb = rt.decode(REST[5], b, graphs=gc)["logits"][0].clone()
+        _check(gc.captures == 1, "one capture")
+        _check(torch.equal(ra, rb) and not _diff_secs(_secs(a), _secs(b)), "captured decode after drop vs eager")
+        G.restore(kept)
+        _check(all(torch.equal(v, b[k]) for k, v in S0.items()), "gdn.S before the decode is the pre-commit state")
+        _check(counts(rt, b) == (0, [0] * len(_kda(cfg))), f"counts {counts(rt, b)}")
+    finally:
+        gc.drop()
+    return "drop_parked, then a captured decode: the eager twin's bits, gdn.S the pre-commit state, counts 0"
+
+
+if __name__ == "__main__":
+    from scriptmode import run
+    run(globals())
