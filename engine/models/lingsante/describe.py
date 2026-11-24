@@ -130,13 +130,14 @@ def host_norm(x, w, eps, out=None):
 
 def host_rot(x, cos, sin, d0):
     """The rotary on x [B, G, D] in place on interleaved pairs from channel d0 (cos, sin [B, pairs]), a row at a time
-    in fp32, rounded to x's dtype."""
+    in fp32, rounded to x's dtype. Both halves are computed before either is written (in fp32 `.float()` is a view)."""
     n = cos.shape[1]
     for m in range(x.shape[0]):
         a, b = x[m, :, d0:d0 + 2 * n:2].float(), x[m, :, d0 + 1:d0 + 2 * n:2].float()
         c, s = cos[m].float(), sin[m].float()
-        x[m, :, d0:d0 + 2 * n:2] = (a * c - b * s).to(x.dtype)
-        x[m, :, d0 + 1:d0 + 2 * n:2] = (b * c + a * s).to(x.dtype)
+        even, odd = (a * c - b * s).to(x.dtype), (b * c + a * s).to(x.dtype)
+        x[m, :, d0:d0 + 2 * n:2] = even
+        x[m, :, d0 + 1:d0 + 2 * n:2] = odd
 
 
 def add_rms(h, d, w, eps, **kw):

@@ -229,6 +229,16 @@ def test_the_fp32_form():
     w = torch.randn(32) * 0.1 + 1
     ref = (o * torch.rsqrt(o.pow(2).mean(-1, keepdim=True) + 1e-6) * w * torch.sigmoid(z))
     assert torch.allclose(D.gated_rows(o, z, w, 1e-6, True), ref, rtol=1e-6, atol=0), "no bf16 rounding in fp32"
+    # the rotary in place on interleaved pairs, in fp32 and bf16, against the pairs turned out of place
+    cs, sn = D.rope_table(cfg, 8, torch.float32)
+    for dt in (torch.float32, torch.bfloat16):
+        q = (torch.randn(8, 3, 24) * 2).to(dt)
+        x = q.clone()
+        D.host_rot(x, cs.to(dt), sn.to(dt), 8)
+        pr = q[..., 8:].float().view(8, 3, 8, 2)
+        c, s = cs.to(dt).float()[:, None], sn.to(dt).float()[:, None]
+        want = torch.stack((pr[..., 0] * c - pr[..., 1] * s, pr[..., 1] * c + pr[..., 0] * s), -1).flatten(-2).to(dt)
+        assert torch.equal(x[..., :8], q[..., :8]) and torch.equal(x[..., 8:], want), f"{dt}: the rotary in place"
     return f"fp32 prompt of {len(PROMPT)} rows, every section fp32"
 
 
