@@ -25,6 +25,10 @@ tower and projector on the real weights, VR3 positions, VR4 rotary, all on CPU) 
   8  the tower by the name map (V2): the vendor's names onto engine/vision.py VisionTower's, every name it reads and
      nothing else, an unmapped name refused; the folder's tower (`load_tower`) is the mapped tower bit for bit
                                                                      test_tower_by_the_name_map
+  9  the served tower is fp32 (V2b, ruling R4-S3-2): `load_tower`'s default is fp32 (every tensor, the rows), a
+     bf16 tower still loads by argument; `encode` runs with TF32 off for matmul and cuDNN (read inside the tower,
+     from TF32 on and from a precision of "high") and gives every setting back; its rows are VisionTower's
+                                                                     test_tower_fp32_by_default
 
 CPU. Run: python tests/test_lingsante_vision.py
 """
@@ -311,7 +315,7 @@ def test_tower_by_the_name_map():
         with open(os.path.join(d, LV.CONFIG_FILE), "w") as f:
             json.dump(conf, f)
         t32 = LV.load_tower(d, device="cpu", dtype=torch.float32)
-        t16 = LV.load_tower(d, device="cpu")
+        t16 = LV.load_tower(d, device="cpu", dtype=torch.bfloat16)
     g = torch.Generator().manual_seed(1)
     grid = (1, 4, 6)
     px = torch.randn(24, cfg.patch_dim, generator=g)
@@ -320,6 +324,69 @@ def test_tower_by_the_name_map():
     c = t16.encode(px, grid)
     assert c.dtype == torch.bfloat16 and c.shape == (6, 48)
     return "the vendor's names onto VisionTower's, one refused, a missing one refused; the folder's tower equal"
+
+
+def _flags():
+    b = torch.backends
+    return (b.cuda.matmul.allow_tf32, b.cudnn.allow_tf32, torch.get_float32_matmul_precision(),
+            b.cuda.matmul.fp32_precision, b.cudnn.conv.fp32_precision, b.cudnn.rnn.fp32_precision)
+
+
+def test_tower_fp32_by_default():
+    import inspect
+    import json
+    import tempfile
+    from safetensors.torch import save_file
+    assert inspect.signature(LV.load_tower).parameters["dtype"].default is torch.float32
+    vc = {**VL["vision_config"], "depth": 2, "hidden_size": 64, "num_heads": 2, "intermediate_size": 96,
+          "patch_size": 4, "num_position_embeddings": 16}
+    conf = {**VL, "text_config": {"hidden_size": 48}, "vision_config": vc}
+    cfg = LV.vision_config(conf)
+    vt = {k: v.to(torch.bfloat16) for k, v in _vendor_tensors(cfg, 48).items()}     # stored bf16, as released
+    seen = []
+
+    class Seen(LV.Tower):                       # reads the flags inside the tower's own forward
+        def _mlp(self, x, p):
+            seen.append(_flags()[:3])
+            return super()._mlp(x, p)
+
+    with tempfile.TemporaryDirectory() as d:
+        save_file(vt, os.path.join(d, LV.TOWER_FILE))
+        with open(os.path.join(d, LV.CONFIG_FILE), "w") as f:
+            json.dump(conf, f)
+        t32 = LV.load_tower(d, device="cpu")
+        t16 = LV.load_tower(d, device="cpu", dtype=torch.bfloat16)
+    assert isinstance(t32, LV.Tower) and isinstance(t32, V.VisionTower)
+    assert t32.dtype == torch.float32 and all(v.dtype == torch.float32 for v in t32.t.values())
+    assert t16.dtype == torch.bfloat16 and all(v.dtype == torch.bfloat16 for v in t16.t.values())
+    g = torch.Generator().manual_seed(2)
+    grid = (1, 4, 6)
+    px = torch.randn(24, cfg.patch_dim, generator=g)
+    a = t32.encode(px, grid)
+    assert a.dtype == torch.float32 and a.shape == (6, 48)
+    assert t16.encode(px, grid).dtype == torch.bfloat16
+    # the same arithmetic as the shared tower's: the subclass only sets the flags
+    ref = V.VisionTower(cfg, LV.tower_tensors(vt), device="cpu", dtype=torch.float32).encode(px, grid)
+    assert torch.equal(a, ref), "Tower is VisionTower's rows"
+    # TF32 off inside, every setting back after: from TF32 on (legacy flags) and from a precision of "high"
+    tower = Seen(cfg, LV.tower_tensors(vt), device="cpu", dtype=torch.float32)
+    b = torch.backends
+    start = _flags()
+    try:
+        for setup in (lambda: None,
+                      lambda: setattr(b.cuda.matmul, "allow_tf32", True),
+                      lambda: torch.set_float32_matmul_precision("high")):
+            setup()
+            b.cudnn.allow_tf32 = True
+            before = _flags()
+            seen.clear()
+            assert torch.equal(tower.encode(px, grid), ref)
+            assert len(seen) == cfg.depth and set(seen) == {(False, False, "highest")}, seen
+            assert _flags() == before, (before, _flags())
+    finally:
+        torch.set_float32_matmul_precision(start[2])
+        b.cudnn.allow_tf32 = start[1]
+    return "fp32 by default (tensors, rows), bf16 by argument; TF32 off inside from 3 states, all given back"
 
 
 # ------------------------------------------------------------------ run

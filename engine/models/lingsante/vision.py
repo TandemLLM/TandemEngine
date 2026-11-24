@@ -9,7 +9,8 @@
   rope_axes        which axis each rotary pair reads (`apply_video_rope`), with `mrope_axes`' signature
   vision_config    the tower's engine/vision.py `VisionConfig` from the vision folder's vl-config.json
   tower_tensors    the folder's tensors under the names engine/vision.py's `VisionTower` reads (`NAMES`)
-  load_tower       the folder's tower: engine/vision.py's `VisionTower`, its code unchanged, over those tensors
+  load_tower       the folder's tower: engine/vision.py's `VisionTower`, its code unchanged, over those tensors,
+                   in fp32 by default with TF32 off while it runs (`Tower`; round 4 ruling R4-S3-2)
 
 The vendor is inclusionAI/LingSante-3.1-air-VL at 1f398c93: image_processing_bailingmm2.py and
 modeling_bailing_moe_v3_vl.py, read as data. Its image processor is Qwen2-VL's: one smart resize to a multiple of
@@ -32,8 +33,9 @@ the projector the vendor's ForConditionalGeneration holds beside it, `linear_pro
 GELU, Linear(2,560 -> 2,560), is the tail of `VisionTower.encode` (the merged rows' fc1, exact GELU, fc2) with
 `linear_proj.0` as `merger.linear_fc1` and `linear_proj.2` as `merger.linear_fc2`. So the tower is a name map and
 no code. One known difference: the vendor embeds patches by unfold and a linear, the tower by conv3d (the same
-products, summed in another order; round 4 VR2 bounds it). The weights stay bf16, as released (the bucket's
-lingsante-exl3/vision/, never the pack). The rows leave it at the text model's hidden size (2,560).
+products, summed in another order; round 4 VR2 bounds it). The weights are stored bf16, as released (the bucket's
+lingsante-exl3/vision/, never the pack); the served tower computes in fp32 (round 4 ruling R4-S3-2, `load_tower`).
+The rows leave it at the text model's hidden size (2,560).
 """
 
 from __future__ import annotations
@@ -206,11 +208,50 @@ def tower_tensors(tensors: dict) -> dict:
     return out
 
 
-def load_tower(folder: str, device="cuda", dtype=torch.bfloat16) -> VisionTower:
+class _Fp32Ops:
+    """TF32 off for cuBLAS matmuls and cuDNN convolutions while the tower runs, and the caller's settings back after.
+    Both are process-wide flags, not contexts (engine/gdn.py `_tf32_ctx` makes the matmul flag one, the other way).
+    A setting already off is not touched. The matmul side goes by `torch.set_float32_matmul_precision("highest")`
+    and the cuDNN side by `cudnn.allow_tf32`: on torch 2.13 that keeps `cuda.matmul.allow_tf32`,
+    `cudnn.allow_tf32` and `get_float32_matmul_precision()` readable inside and every setting as it was after, from
+    the default state, after `allow_tf32 = True` and after a precision of "high" (setting `cuda.matmul.allow_tf32`
+    after "high" makes the precision unreadable; the new `fp32_precision` API makes `cudnn.allow_tf32` unreadable).
+    The flags are read and set on the calling thread's process; the tower runs on the forward's thread (the prompt
+    chunk's `embed.image_rows`, the server's warm-up), as every other op does."""
+
+    def __enter__(self):
+        self.prec, self.cudnn = torch.get_float32_matmul_precision(), torch.backends.cudnn.allow_tf32
+        if self.prec != "highest":
+            torch.set_float32_matmul_precision("highest")
+        if self.cudnn:
+            torch.backends.cudnn.allow_tf32 = False
+        return self
+
+    def __exit__(self, *exc):
+        if self.cudnn:
+            torch.backends.cudnn.allow_tf32 = True
+        if self.prec != "highest":
+            torch.set_float32_matmul_precision(self.prec)
+        return False
+
+
+class Tower(VisionTower):
+    """engine/vision.py's `VisionTower`, its code unchanged, whose `encode` runs with TF32 off (`_Fp32Ops`). The
+    served tower computes in fp32 (round 4 ruling R4-S3-2); TF32 keeps 10 mantissa bits, and a TF32 conv3d is the
+    kind of rounding that moved the vendor's own bf16 tower's worst row by 0.076 to 0.590 (round 4 VR2's A/B). The
+    flags are the tower's alone: set on entry, given back on exit, so no other family's ops see them."""
+
+    def encode(self, pixel_values: torch.Tensor, grid: tuple[int, int, int]) -> torch.Tensor:
+        with _Fp32Ops():
+            return super().encode(pixel_values, grid)
+
+
+def load_tower(folder: str, device="cuda", dtype=torch.float32) -> Tower:
     """The vision folder's tower and projector as engine/vision.py's `VisionTower` (its code unchanged; it refuses a
-    missing tensor), in `dtype` (the served bf16; fp32 for a reference check)."""
+    missing tensor), in `dtype`: fp32 by default, the served tower (round 4 ruling R4-S3-2: the bf16 weights cast
+    once, 1,736,995,776 B), whose `encode` runs with TF32 off (`Tower`); bf16 by argument."""
     from safetensors.torch import load_file
     with open(os.path.join(folder, CONFIG_FILE)) as f:
         cfg = vision_config(json.load(f))
-    return VisionTower(cfg, tower_tensors(load_file(os.path.join(folder, TOWER_FILE), device="cpu")), device=device,
-                       dtype=dtype)
+    return Tower(cfg, tower_tensors(load_file(os.path.join(folder, TOWER_FILE), device="cpu")), device=device,
+                 dtype=dtype)
