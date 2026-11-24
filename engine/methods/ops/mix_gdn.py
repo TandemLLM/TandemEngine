@@ -19,8 +19,9 @@ same steps, the window and the state advanced to its last row; on a device a chu
 handed in (`chunk(ctx, qkvz, ab) -> (y [T, C], o [T, H, Dv])`), with its landing.
 
 State: sections "gdn.S.<layer>" [1, value heads, key dim, value dim] fp32 and "gdn.conv.<layer>" [1, conv channels,
-taps - 1], the window oldest first; scratch "gdn.tiles.<layer>" [rows, value heads, key dim, value dim] fp32. A
-block's conv outputs and gates are kept on the lane's row buffers for its commit.
+taps - 1], the window oldest first; scratch "gdn.tiles.<layer>" [slots, value heads, key dim, value dim] fp32, one
+tile a row whose state a later row other than the next one loads (SLOTS: a chain's block holds one tile). A block's
+conv outputs and gates are kept on the lane's row buffers for its commit.
 
 The options, each today's form at its default (and in the plan digest only when set):
 
@@ -44,7 +45,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from engine.methods.ops.base import ROWS, Op, Props, Section, StateDecl, Step, check_regime, composite
+from engine.methods.ops.base import SLOTS, Op, Props, Section, StateDecl, Step, check_regime, composite
 from engine.methods.ops.norm_gated import NormGated
 from engine.methods.ops.registry import register
 
@@ -222,7 +223,7 @@ class MixGDN(Op):
                     (beta, (PARK_ROWS, self.Hv), torch.float32), (n, (1,), torch.int32))
         return StateDecl(sections=(Section(self.S, (1, self.Hv, self.Dk, self.Dv), torch.float32),
                                    Section(self.conv, (1, self.C, self.taps - 1), self.dtype)),
-                         scratch=((self.tiles, (ROWS, self.Hv, self.Dk, self.Dv), torch.float32),), held=held)
+                         scratch=((self.tiles, (SLOTS, self.Hv, self.Dk, self.Dv), torch.float32),), held=held)
 
     def columns(self) -> tuple:
         return ("csrc", "gctl")

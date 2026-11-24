@@ -15,6 +15,11 @@
      block of that width runs), a commit of a path that is not a root path of the last block
   6  a model with no op that parks its commit: `parked` is False after a commit, `flush` and `drop_parked` issue
      nothing and leave the state as it is
+  7  ENG-591 (WP5): the delta rule's scratch tiles by the walk's saved slots. A 32-row chain allocates one tile a
+     layer, its rows the decode steps'; a tree of the same width that saves 15 grows them to 15 (nothing computed
+     outside a step), its path rows the decode steps'; a chain after it keeps 15 and its rows; the bytes held are
+     `scratch_bytes` of the model's scratch at both counts; the self-check at every width from 2 to 32 passes and
+     leaves one tile a layer in every width's buffers
 
 Run: python tests/test_passes_runtime.py
 """
@@ -206,6 +211,63 @@ def test_no_parked_rows_without_an_op_that_parks():
     now = _sections(a)
     assert all(torch.equal(kept[k], now[k]) for k in kept)
     return "parked False; flush and drop issue nothing"
+
+
+def _tiles(rb) -> dict:
+    return {k: v.shape[0] for k, v in rb["scratch"].items() if k.startswith("gdn.tiles.")}
+
+
+def _held(rb) -> int:
+    return sum(v.numel() * v.element_size() for v in rb["scratch"].values())
+
+
+def test_scratch_tiles_by_the_walks_saved_slots():
+    from engine.methods.passes import stage as S
+    from engine.methods.passes.selfcheck import self_check
+    from tools import fn_seq_kernels as SK
+    rt = Runtime(toy.model(), "cpu", 128)
+    assert rt.slotted and rt.model.block_rows == 32
+    toks = [4 + (7 * i) % 56 for i in range(16)]
+    base = _fed(rt, PROMPT)
+    steps = []
+    for t in toks:
+        steps.append(rt.decode(t, base)["logits"][0].clone())
+        base.length += 1
+    st = _fed(rt, PROMPT)
+    L, snap = st.length, st.clone()
+
+    def back():
+        st.restore(snap)
+        st.length = L
+    chain = toks + [4 + (5 * i) % 56 for i in range(16)]
+    got = rt.verify(chain, list(range(-1, 31)), st)["logits"]
+    rb = rt._rb[32]
+    assert set(_tiles(rb).values()) == {1} and len(_tiles(rb)) == 2 and rb["slots"] == 1, _tiles(rb)
+    assert all(torch.equal(got[i], steps[i]) for i in range(16)), "a chain's rows are the decode steps'"
+    assert _held(rb) == S.scratch_bytes(rt.model.scratch(rt.max_len), 32), "one tile a layer, as counted"
+    # each chain row's side leaf comes before its next chain row: rows 0, 2, .., 28 save their state (15 slots)
+    tree, parents = [], []
+    for k, t in enumerate(toks):
+        tree += [t, 4 + (t + 1) % 56]
+        parents += [2 * k - 2 if k else -1, 2 * k]
+    assert len(tree) == 32 and SK.tree_ctl(parents)[1] == 15
+    back()
+    with T.Recorder() as rec:
+        got = rt.verify(tree, parents, st, trace=rec)["logits"]
+    assert rec.outside() == [], rec.outside()[:3]
+    assert rt._rb[32] is rb and set(_tiles(rb).values()) == {15} and rb["slots"] == 15, _tiles(rb)
+    assert all(torch.equal(got[2 * k], steps[k]) for k in range(16)), "the path rows are the decode steps'"
+    assert _held(rb) == S.scratch_bytes(rt.model.scratch(rt.max_len), 32, 15)
+    back()
+    got = rt.verify(chain, list(range(-1, 31)), st)["logits"]
+    assert set(_tiles(rb).values()) == {15}, "never shrunk"
+    assert all(torch.equal(got[i], steps[i]) for i in range(16))
+    sc = Runtime(toy.model(layers=1), "cpu", 256)
+    res = self_check(sc, PROMPT, log=None)
+    assert res["ok"] and res["rows"] == 32, res
+    widths = {k: _tiles(v) for k, v in sc._rb.items()}
+    assert set(range(2, 33)) <= set(widths) and all(set(t.values()) == {1} for t in widths.values()), widths
+    return f"32-row chain: 1 tile a layer; a 15-slot tree grows to 15; self-check at {len(widths)} widths, 1 tile each"
 
 
 if __name__ == "__main__":

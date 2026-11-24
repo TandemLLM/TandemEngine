@@ -12,6 +12,13 @@ built from the union of the ops' columns into one pinned buffer copied to the de
                                                          and the device ("h", "d": one view a column), the outputs
                                                          (logits, greedy tokens and their pinned copy, the final
                                                          rows), the ops' scratch rows, their workspaces
+    saved_slots(w) -> int                                the tiles a walk saves for a later row other than the next
+                                                         one (tools/fn_seq_kernels `tree_ctl`'s count; a chain none)
+    scratch_shape(shape, M, slots), scratch_bytes(scratch, M, slots)
+                                                         a scratch entry in an M-row call's buffers: ROWS the call's
+                                                         rows, SLOTS the saved slots, at least one tile; the bytes
+                                                         `row_buffers` allocates for them (a lane's constant)
+    fit_slots(rb, scratch, slots)                        the buffers' SLOTS entries grown to a walk that saves more
     stage(rb, cols, w)                                   the walk's columns into the host image, then one copy
     chunk_buffers(cols, M, device) -> dict               a chunk's control image on the host and the device only
 
@@ -171,9 +178,34 @@ def chunk_buffers(cols: list[Column], M: int, device) -> dict:
     return _control(cols, M, torch.device(device))
 
 
-def row_buffers(cols: list[Column], M: int, device, vocab: int, hidden: int, dtype, scratch=()) -> dict:
-    """An M-row call's buffers. `scratch`: the ops' (name, shape with ROWS, dtype) rows."""
-    from engine.methods.ops.base import ROWS
+def saved_slots(w: Walk) -> int:
+    """The tiles the walk saves for a later row other than the next one: the count of the shared delta-rule kernels'
+    tree control (tools/fn_seq_kernels `tree_ctl`), whose save indices the tiles hold; a chain saves none."""
+    if w.chain:
+        return 0
+    from tools import fn_seq_kernels as SK
+    return int(SK.tree_ctl(w.parents)[1])
+
+
+def scratch_shape(shape, M: int, slots: int = 0) -> tuple:
+    """A scratch entry's shape in an M-row call's buffers: ROWS the call's rows, SLOTS `slots` tiles, at least one (a
+    chain's block saves none and its kernels still take a tile)."""
+    from engine.methods.ops.base import ROWS, SLOTS
+    n = max(1, int(slots))
+    return tuple(M if d == ROWS else n if d == SLOTS else d for d in shape)
+
+
+def scratch_bytes(scratch, M: int, slots: int = 0) -> int:
+    """The bytes an M-row call's buffers hold for the ops' scratch (name, shape, dtype) when its walks save at most
+    `slots` tiles (0: chains): what `row_buffers` and `fit_slots` allocate."""
+    return sum(int(np.prod(scratch_shape(shape, M, slots))) * torch.empty(0, dtype=dt).element_size()
+               for _, shape, dt in scratch)
+
+
+def row_buffers(cols: list[Column], M: int, device, vocab: int, hidden: int, dtype, scratch=(),
+                slots: int = 0) -> dict:
+    """An M-row call's buffers. `scratch`: the ops' (name, shape with ROWS or SLOTS, dtype) rows; `slots`: the tiles
+    the first walk saves (`rb["slots"]` the tiles held, at least one)."""
     dev = torch.device(device)
     pin = dev.type == "cuda"
     return {**_control(cols, M, dev),
@@ -181,9 +213,24 @@ def row_buffers(cols: list[Column], M: int, device, vocab: int, hidden: int, dty
             "next": torch.zeros(M, dtype=torch.long, device=dev),
             "next_h": torch.zeros(M, dtype=torch.long, pin_memory=pin),
             "hidden": torch.zeros(M, hidden, dtype=dtype, device=dev),
-            "scratch": {name: torch.zeros(*(M if d == ROWS else d for d in shape), dtype=dt, device=dev)
+            "scratch": {name: torch.zeros(*scratch_shape(shape, M, slots), dtype=dt, device=dev)
                         for name, shape, dt in scratch},
+            "slots": max(1, int(slots)),
             "attn": {}}
+
+
+def fit_slots(rb: dict, scratch, slots: int) -> bool:
+    """The buffers' SLOTS entries grown to `slots` tiles when they hold fewer, never shrunk. They are new tensors, so a
+    graph captured on the old ones is keyed by the old count (graphs.key). True when they grew."""
+    if slots <= rb["slots"]:
+        return False
+    from engine.methods.ops.base import SLOTS
+    dev = rb["logits"].device
+    for name, shape, dt in scratch:
+        if SLOTS in shape:
+            rb["scratch"][name] = torch.zeros(*scratch_shape(shape, rb["M"], slots), dtype=dt, device=dev)
+    rb["slots"] = int(slots)
+    return True
 
 
 def stage(rb: dict, cols: list[Column], w: Walk) -> None:

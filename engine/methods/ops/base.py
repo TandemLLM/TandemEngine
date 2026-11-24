@@ -50,6 +50,9 @@ from typing import Any, Callable, ClassVar
 REGIMES = ("row", "block", "chunk")
 #: the token axis placeholder in a view's shape: the state's capacity there
 ROWS = "rows"
+#: the slot axis placeholder in a scratch entry's shape: the tiles the block's tree walk saves for a later row other
+#: than the next one (tools/fn_seq_kernels `tree_ctl`'s count), at least one; a chain saves none
+SLOTS = "slots"
 
 
 @dataclass(frozen=True)
@@ -164,9 +167,9 @@ class View:
 @dataclass(frozen=True)
 class StateDecl:
     """What an op keeps of a sequence: sections, views (in this order), and scratch rows a block needs
-    (name -> (shape with ROWS for the block's rows, dtype)); `held`: (name, shape, dtype) buffers it keeps for the
-    sequence between calls that are not its stored state (a parked commit's rows and their count): made with the
-    state, outside its sections, views and snapshots."""
+    (name -> (shape with ROWS for the block's rows or SLOTS for its saved slots, dtype)); `held`: (name, shape,
+    dtype) buffers it keeps for the sequence between calls that are not its stored state (a parked commit's rows and
+    their count): made with the state, outside its sections, views and snapshots."""
     sections: tuple = ()
     views: tuple = ()
     scratch: tuple = ()

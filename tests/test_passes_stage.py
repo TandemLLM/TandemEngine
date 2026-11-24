@@ -7,6 +7,9 @@
   2  the walk refuses a parent that is not before its row and a second root
   3  a column two ops define differently, or one nothing defines, is refused; one defined alike by many ops is one
   4  the row buffers: one host image and one device image, a view a column, the outputs and the ops' scratch rows
+  5  ENG-591 (WP5): a scratch entry on the slot axis holds the walk's saved slots (a chain's walk and a chunk's save
+     none: one tile; a tree its `tree_ctl` count); `fit_slots` grows only those entries, only upward; `scratch_bytes`
+     is what the buffers hold
 
 Run: python tests/test_passes_stage.py
 """
@@ -131,6 +134,30 @@ def test_the_row_buffers():
         assert "into buffers of 3" in str(e)
     else:
         raise AssertionError("a block staged into buffers of another width")
+
+
+def test_scratch_by_saved_slots():
+    from engine.methods.ops.base import ROWS, SLOTS
+    from tools import fn_seq_kernels as SK
+    for toks, parents in BLOCKS:
+        w = S.walk(toks, parents, 10)
+        assert S.saved_slots(w) == SK.tree_ctl(parents)[1], parents
+    assert [S.saved_slots(S.walk(*b, 10)) for b in BLOCKS] == [0, 1, 3, 0]
+    assert S.saved_slots(S.chain(list(range(4, 36)), 10)) == 0
+    sc = [("bx.1", (ROWS, 8), torch.bfloat16), ("t.1", (SLOTS, 2, 3), torch.float32)]
+    held = lambda rb: sum(v.numel() * v.element_size() for v in rb["scratch"].values())  # noqa: E731
+    cols = S.columns([_Op(("tok",))])
+    rb = S.row_buffers(cols, 32, "cpu", 50, 8, torch.bfloat16, scratch=sc)
+    assert rb["scratch"]["t.1"].shape == (1, 2, 3) and rb["scratch"]["bx.1"].shape == (32, 8) and rb["slots"] == 1
+    assert held(rb) == S.scratch_bytes(sc, 32) == 32 * 8 * 2 + 6 * 4
+    bx = rb["scratch"]["bx.1"]
+    assert not S.fit_slots(rb, sc, 1) and not S.fit_slots(rb, sc, 0)
+    assert S.fit_slots(rb, sc, 3) and rb["slots"] == 3 and rb["scratch"]["t.1"].shape == (3, 2, 3)
+    assert rb["scratch"]["bx.1"] is bx, "an entry on the rows axis is not made again"
+    assert held(rb) == S.scratch_bytes(sc, 32, 3) and not S.fit_slots(rb, sc, 2) and rb["slots"] == 3
+    rb = S.row_buffers(cols, 9, "cpu", 50, 8, torch.bfloat16, scratch=sc, slots=3)
+    assert rb["scratch"]["t.1"].shape == (3, 2, 3) and rb["slots"] == 3 and held(rb) == S.scratch_bytes(sc, 9, 3)
+    assert S.scratch_shape((SLOTS, ROWS, 5), 7, 0) == (1, 7, 5)
 
 
 if __name__ == "__main__":

@@ -3,7 +3,8 @@
     rt = Runtime(model, device, max_len)
     st = rt.new_state(cap)                    the generic state the ops declare (engine/methods/passes/state.py)
     part = rt.stage(st, tokens, parents, key) a block's host work: its control columns into its row buffers (`key`
-                                              names the buffers: a width, a lane's (slot, width), a joint pass's)
+                                              names the buffers: a width, a lane's (slot, width), a joint pass's;
+                                              their scratch tiles grown to the walk's saved slots, stage.py)
     rt.rows(parts, write=False)               the staged rows of one or more lanes through the row pass: the steps
                                               that run once over every lane's rows do (their weights read once), the
                                               stateful cores a lane at a time; each lane's logits, greedy tokens and
@@ -63,7 +64,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import torch
 
-from engine.methods.ops.base import Step
+from engine.methods.ops.base import SLOTS, Step
 from engine.methods.passes import plan as P
 from engine.methods.passes import stage as S
 from engine.methods.passes.state import GenericState
@@ -118,6 +119,9 @@ class Runtime:
         #: a commit is captured only when every op's commit step can be (`commit_graph`, default true)
         self.commit_graph = all(getattr(op, "commit_graph", True) for op in self.committers)
         self._ccols = _commit_columns(self.committers)
+        #: the ops' scratch, and whether an entry has a slot axis (then a block's walk counts its saved slots)
+        self._scratch = model.scratch(self.max_len)
+        self.slotted = any(SLOTS in shape for _, shape, _ in self._scratch)
         self._rb: dict = {}
         self._cb: dict = {}
         self._join = Step("prompt", "prompt.hidden", lambda ctx, xs: torch.cat(xs), launches=("cat",))
@@ -135,13 +139,17 @@ class Runtime:
         cap = cap or self.max_len
         return GenericState(self.model.state_decls(cap), cap, self.device, paged=paged, owner=owner)
 
-    def row_buffers(self, M: int, key=None) -> dict:
+    def row_buffers(self, M: int, key=None, slots: int = 0) -> dict:
+        """The buffers of an M-row call by `key`, made at its first use; `slots`: the tiles the call's walk saves (the
+        scratch's SLOTS entries hold that many, grown when a later walk saves more, at least one)."""
         key = M if key is None else key
         rb = self._rb.get(key)
         if rb is None:
             m = self.model
-            rb = self._rb[key] = S.row_buffers(self.cols, M, self.device, m.vocab, m.hidden, m.dtype,
-                                               m.scratch(self.max_len))
+            rb = self._rb[key] = S.row_buffers(self.cols, M, self.device, m.vocab, m.hidden, m.dtype, self._scratch,
+                                               slots)
+        elif slots > rb["slots"]:
+            S.fit_slots(rb, self._scratch, slots)
         return rb
 
     def plan_digest(self, regime: str) -> str:
@@ -154,7 +162,7 @@ class Runtime:
             raise ValueError(f"a block of {M} rows: the row pass takes {self.model.block_rows} at most (the width "
                              "its block plan is compiled for)")
         w = S.walk(tokens, parents, st.length, getattr(st, "delta", 0))
-        rb = self.row_buffers(M, key)
+        rb = self.row_buffers(M, key, S.saved_slots(w) if self.slotted else 0)
         if trace is not None:
             trace.control(rb["hbuf"], rb["dbuf"])
         S.stage(rb, self.cols, w)
@@ -361,7 +369,7 @@ class Runtime:
             else:
                 # a joint pass's block has its own buffers: its commit runs eagerly, as the families' do
                 if rbkey == len(tokens):
-                    graphs.run(("commit", len(tokens), n, moved, id(st)), run, [st])
+                    graphs.run(("commit", len(tokens), n, moved, id(st), cctx.rb["slots"]), run, [st])
                 else:
                     run()
             if self.parkers:

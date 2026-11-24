@@ -7,6 +7,10 @@ stand-in for the CUDA calls of a capture and a replay (a captured pass is run ag
      pass writes the state once (a decode step's window advances one row, not three)
   3  the runtime's decode steps and blocks from the cache equal the eager ones, logits and state, over several steps;
      a commit of the delta-rule model is never captured (its walk reads the path on the host) and equals the eager one
+  4  ENG-591 (WP5): a block whose walk saves more tiles than its width's buffers hold grows them, and its pass is
+     captured again under a key with the new count (a graph holds the tensors it was captured with); its rows equal
+     the eager pass's. The stand-in replays by running the pass again, so only the key is proven here, not a
+     device replay
 
 Run: python tests/test_passes_graphs.py
 """
@@ -113,6 +117,35 @@ def test_the_runtimes_graphs_are_its_eager_passes(monkeypatch):
     assert gc.captures == 2 and a.length == b.length
     assert all(torch.equal(x, y) for x, y in zip(a.sections().values(), b.sections().values()))
     return f"7 decode steps and 2 blocks from {gc.captures} graphs, equal to the eager passes"
+
+
+def test_grown_tiles_are_a_new_graph(monkeypatch):
+    from engine.methods.passes import plan as P
+    from engine.methods.passes.runtime import Runtime
+    cuda = _cuda(monkeypatch)
+    holder = types.SimpleNamespace(rec={})
+    run = P.Plan.run
+
+    def taped(self, ctx):
+        run(self, ctx)
+        cuda.note(holder, lambda: run(self, ctx), False)
+    monkeypatch.setattr(P.Plan, "run", taped)
+    rt = Runtime(toy.model(), "cpu", 64)
+    a, b = rt.new_state(64), rt.new_state(64)
+    for t in [5, 9, 31, 17]:
+        rt.decode(t, a)
+        rt.decode(t, b)
+        a.length += 1
+        b.length += 1
+    gc = G.GraphCache()
+    blocks = (([7, 11, 23, 44, 8], [-1, 0, 1, 2, 3], 1), ([7, 11, 23, 44, 8], [-1, 0, 0, 2, 2], 2),
+              ([7, 11, 23, 44, 8], [-1, 0, 1, 2, 3], 2))
+    for toks, par, slots in blocks:
+        got = rt.verify(toks, par, a, graphs=gc)["logits"][:5].clone()
+        assert rt._rb[5]["slots"] == slots, (par, rt._rb[5]["slots"])
+        assert torch.equal(got, rt.verify(toks, par, b)["logits"][:5]), par
+    assert gc.captures == 2 and len({k[-1] for k in gc.graphs}) == 2, list(gc.graphs)
+    return "a chain on 1 tile, a tree that saves 2 on a new graph, a chain after it on the grown buffers' graph"
 
 
 if __name__ == "__main__":

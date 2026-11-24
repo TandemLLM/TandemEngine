@@ -8,7 +8,8 @@ each family's decode, verify, joint and commit graph classes.
     gc.drop()                    every graph reset at once (the set's capture stream is its own)
 
     key(plan, parts, write)      (plan digest, regime, rows, each lane's context classes, the lane layout, write, the
-                                 lanes' states: a graph holds the tensors it was captured with)
+                                 lanes' states, the tiles their row buffers hold: a graph holds the tensors it was
+                                 captured with, and buffers grown for a walk that saves more tiles are new ones)
 
 A capture runs the pass twice on a side stream first (the kernels' first calls, the constants), then captures it
 under the capture lock on the set's stream (engine/models/graph_set.py, engine/capture_lock.py), as every family's
@@ -46,7 +47,7 @@ def restore(kept: list) -> None:
 def key(plan, parts, write: bool) -> tuple:
     return (plan.digest(), plan.regime, sum(p.M for p in parts),
             tuple(tuple(sorted(p.cls.items())) for p in parts), tuple(p.M for p in parts), bool(write),
-            tuple(id(p.state) for p in parts))
+            tuple(id(p.state) for p in parts), tuple(p.rb.get("slots", 1) for p in parts))
 
 
 class GraphCache:
