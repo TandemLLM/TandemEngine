@@ -2,7 +2,7 @@
 whole forward as sites. Run on the host, the description is the model's torch reference; there is no other reference
 file, no engine and no serving module.
 
-    describe(cfg, loaded, device="cpu", max_len=32768, dtype=bf16, list_keys=LIST_KEYS) -> Model
+    describe(cfg, loaded, device="cpu", max_len=32768, dtype=bf16, list_keys=LIST_KEYS, mla=MLA) -> Model
     Parts(cfg, loaded, ...)            the ops of one loaded model: a layer's `mixer`, `mlp`, the norms (`norm`,
                                        `post_norm`), `embed`, `head`, `residual`
     host_loaded(cfg, tensors, dtype=None) -> Loaded
@@ -49,7 +49,9 @@ Hy4-flash's references for the latent attention (engine/models/hy4_flash/kernels
     their EXL3 block in fp32 (names.LAYOUT's fp32_out), as `Linear(f32=True)` keeps them on the host
   - KDA on tools/k_gdn_kc (the parked rows handed to the row kernel, their count read and zeroed on the device); its
     output norm on tools/fn_kernels.gated_norm
-  - the latent attention on Hy4-flash's `norm`, `rot`, `mm` and `mla_rows`
+  - the latent attention on Hy4-flash's `norm`, `rot`, `mm` and `mla_rows`; with `mla="split"` (ENG-605 D3, design B1)
+    its rows on tools/k_mla_full.split instead: keys in fixed 512-key chunks, a tree's paths through "anc", the class in
+    the graph key (the host's form: k_mla_full.split_reference)
   - the router's fp32 scores on `gemv`, the grouped choice on tools/k_route_groups
   - an EXL3 bank's experts on tools/k_moe_clamp.pairs (its two launches, the clamp between where the layer has one);
     a prompt chunk in one grouped call on the shared tools/fn_prefill_kernels.moe_grouped, a layer with a limit on
@@ -90,6 +92,11 @@ BLOCK_ROWS = 32
 CHUNK_ROWS = 2048
 #: the latent attention's list width: a non-chain block's longest read (the load-time self-check's tree on its prompt)
 LIST_KEYS = 128
+#: the latent attention's row kernel: "rows" (Hy4-flash's serial `mla_rows`, a tree's rows by a list of LIST_KEYS) or
+#: "split" (tools/k_mla_full, ENG-605 D3: up to 512 keys `mla_rows`' bits, past them within WP12's P3 rule; no list).
+#: B1 moves it to "split" once, in round 4's window C, after its device proof (ling3-serve/round4/D3/device-todo.txt)
+MLA = "rows"
+MLA_KINDS = ("rows", "split")
 #: host products, norms and the router take any row count
 ANY_ROWS = 1 << 30
 #: the EXL3 rates tools/fn_kernels.dense takes (LFM2.5's rule, engine/models/lfm2_moe/engine.py DENSE_K: the same
@@ -112,7 +119,8 @@ KERNELS = {
     "linear": ("tools/fn_kernels.dense to 32 rows", "tools/exl3_linear.exl3_matmul"),
     "mix.gdn": ("tools/k_gdn_kc.py (the per-channel decay's row kernels)", "the same rows as a chain"),
     "norm.gated": ("tools/fn_kernels.gated_norm", "the same"),
-    "attn.mla": ("engine/models/hy4_flash/kernels.py norm, rot, mm, mla_rows", "the same at T rows"),
+    "attn.mla": ("engine/models/hy4_flash/kernels.py norm, rot, mm, mla_rows (MLA \"split\": tools/k_mla_full.split)",
+                 "the same at T rows"),
     "route.topk": ("engine/models/hy4_flash/kernels.py gemv, tools/k_route_groups.py", "the same"),
     "mlp.experts": ("tools/k_moe_clamp.py (the bank's two launches, the clamp between)",
                     "tools/fn_prefill_kernels.moe_grouped, one call a chunk; a layer with a limit tools/k_moe_clamp.chunk "
@@ -314,7 +322,9 @@ class Parts:
     experts), on `device`, in `dtype`, for sequences of up to `max_len` rows."""
 
     def __init__(self, cfg, loaded, device="cpu", max_len: int = 32768, dtype=torch.bfloat16,
-                 list_keys: int = LIST_KEYS):
+                 list_keys: int = LIST_KEYS, mla: str = MLA):
+        if mla not in MLA_KINDS:
+            raise ValueError(f"mla {mla!r}: one of {MLA_KINDS}")
         self.device = torch.device(device)
         self.cuda = self.device.type == "cuda"
         if self.cuda and dtype != torch.bfloat16:
@@ -336,6 +346,14 @@ class Parts:
             self.mla_g = types.SimpleNamespace(norm=host_norm, rot=host_rot, mm=K.mm_reference,
                                                rows=K.mla_rows_reference)
             self.add_rms = add_rms
+        self.mla_kind = mla
+        if mla == "split":
+            # the path members on the same group (attn.mla reads every row through them; a tree's paths by "anc", so
+            # no list)
+            from tools import k_mla_full as KF
+            for k, v in vars(KF.group(device=self.cuda)).items():
+                setattr(self.mla_g, k, v)
+            self.list_keys = 0
 
     @staticmethod
     def pre(li: int) -> str:
@@ -441,9 +459,9 @@ class Parts:
 
 
 def describe(cfg, loaded, device="cpu", max_len: int = 32768, dtype=torch.bfloat16,
-             list_keys: int = LIST_KEYS) -> Model:
-    """The whole forward of a loaded model as sites."""
-    P = Parts(cfg, loaded, device=device, max_len=max_len, dtype=dtype, list_keys=list_keys)
+             list_keys: int = LIST_KEYS, mla: str = MLA) -> Model:
+    """The whole forward of a loaded model as sites (`mla`: the latent attention's row kernel, MLA_KINDS)."""
+    P = Parts(cfg, loaded, device=device, max_len=max_len, dtype=dtype, list_keys=list_keys, mla=mla)
     sites = []
     for li in range(cfg.num_hidden_layers):
         sites.append(Site(P.mixer(li), close={"next_norm": P.post_norm(li)}))

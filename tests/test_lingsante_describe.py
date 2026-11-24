@@ -20,6 +20,11 @@ layer kinds (KDA, gated MLA, a dense MLP, MoE layers with and without SwiGLU lim
   7  on a device, a prompt chunk's experts in one grouped call: the shared fn_prefill_kernels.moe_grouped without a
      limit, tools/k_moe_clamp.chunk with the layer's pair (host form, the binding only)
                                                        test_the_device_binds_a_chunk_of_experts_in_one_grouped_call
+  8  ENG-605 D3: `mla="split"` (tools/k_mla_full, the host's form its reference): every MLA layer classed with the
+     path members and no list, the default still "rows"; the self-check passes, the prompt pass's rows are the decode
+     steps', a tree past the list's width runs as its paths' decode rows; the plans' digests differ from "rows"; the
+     same answers as "rows" within bf16 rounding; an unknown kind refused
+                                                       test_the_split_latent_attention
 
 The E1 proof (the description in fp32 against the vendor's model) runs outside the repository (it needs the vendor's
 code). CPU, no Triton. Run: python tests/test_lingsante_describe.py
@@ -335,6 +340,47 @@ def test_the_device_binds_a_chunk_of_experts_in_one_grouped_call():
     assert all(plain.moe(li).experts.chunk is D.pairs and plain.moe(li).experts.rows is D.pairs for li in lim)
     return (f"{len(lim)} MoE layers: a chunk in one grouped call (moe_grouped, or k_moe_clamp.chunk with the pair); "
             "plain experts and the host as before")
+
+
+def test_the_split_latent_attention():
+    """ENG-605 D3 on the host: the description with `mla="split"` (B1 moves the default once, in window C)."""
+    from tools import k_mla_full as KF
+    assert D.MLA == "rows" and D.MLA_KINDS == ("rows", "split")
+    cfg = config_from_dict(TINY)
+    loaded = D.host_loaded(cfg, release_tensors(cfg, 0, 3.0))
+    rows = D.describe(cfg, loaded, "cpu", MAX_LEN, list_keys=64)
+    split = D.describe(cfg, loaded, "cpu", MAX_LEN, list_keys=64, mla="split")
+    mla = [s.op for s in split.sites if type(s.op).__name__ == "AttnMLA"]
+    assert mla and all(op.split and op.list_keys == 0 and op.cls_key == "mla" for op in mla)
+    assert all(isinstance(op.G.split, KF._Host) and op.G.split.chunk == KF.CHUNK for op in mla)
+    assert not any(getattr(s.op, "split", False) for s in rows.sites)
+    rt, rr = Runtime(split, "cpu", MAX_LEN), Runtime(rows, "cpu", MAX_LEN)
+    for regime in ("row", "block", "chunk"):
+        assert rt.plan_digest(regime) != rr.plan_digest(regime), regime
+    r = self_check(rt, PROMPT, log=lambda *a: None)
+    assert r["ok"], r
+    st, want = _decode(rt, PROMPT)
+    pst = rt.new_state(MAX_LEN)
+    assert torch.equal(rt.prompt(pst, PROMPT, head="all").float(), want), "the prompt pass's rows are the decode steps'"
+    # a tree at a length past the list's 64 keys: its rows are its paths' decode rows
+    long = [(5 * i + 1) % 60 for i in range(70)]
+    tree = ([11, 50, 23, 5], [-1, 0, 0, 2])
+    vst, _ = _decode(rt, long)
+    got = rt.verify(*tree, vst)["logits"]
+    for i, path in enumerate(([0], [0, 1], [0, 2], [0, 2, 3])):
+        _, one = _decode(rt, long + [tree[0][j] for j in path])
+        assert torch.equal(got[i], one[-1]), f"tree row {i} at length {len(long)}"
+    _, base = _decode(rr, PROMPT)
+    err = max(((want[i] - base[i]).norm() / base[i].norm()).item() for i in range(len(PROMPT)))
+    assert err < 5e-2, err
+    try:
+        D.describe(cfg, loaded, "cpu", MAX_LEN, mla="tiled")
+    except ValueError as e:
+        assert "tiled" in str(e)
+    else:
+        raise AssertionError("an unknown mla kind was taken")
+    return (f"{len(mla)} MLA layers on the path members; self-check ok ({len(r['cases'])} cases); prompt = decode; a "
+            f"tree at length {len(long)}; logits against rows: worst rel {err:.1e}")
 
 
 if __name__ == "__main__":

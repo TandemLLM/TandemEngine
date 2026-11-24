@@ -38,6 +38,19 @@ Its group:
                                                  (first, keys, reads its list), sel int32 [M, *] the list; the sink
                                                  fp32 [heads] one more logit; the weighted latents, the sink dropped
 
+A group may also have the path members (ENG-605 D3; tools/k_mla_full.py `group`), and then a full layer reads with
+them in every regime instead of `group.rows`:
+
+    group.split(qa, qr, lat, ctl, anc, ns, sink, scale, bufs=) -> [M, heads, R]   each row over its committed keys and
+                                                 its path: the staged "ctl" (keys, block start) and "anc" (the path's
+                                                 cache rows by depth; None for a prompt chunk, whose rows read their
+                                                 range in place), keys in fixed chunks, partials combined in order
+    group.class_of(keys, cap) -> ns              the call's context class (programs a row spreads over, never a row's
+                                                 bits): the op's `ctx_class`, in the runtime's classes and the graph key
+    group.anc                                    the ancestors' width
+
+With them a tree's rows read their path through "anc" at any length, so there is no list (`list_keys` must be 0).
+
 and its options (each at today's meaning when not set): `kv_b` and `rope_table` (cos, sin [positions, rope / 2], read
 at the staged "pos") are required; `sink` None is the finite FINITE_SINK, which no row's weight sees (a sink of -inf
 makes exp(-inf + inf) for a row with no key); `scale` (default qk ** -0.5); `gate_form` "channel" (the gate as wide
@@ -168,6 +181,19 @@ class AttnMLA(Op):
         self.gate_form, self.list_keys = gate_form, int(list_keys)
         # only a full layer commits on the runtime (it finds committers by the attribute)
         self.commit_step = self._full_commit
+        #: the group's path members (`split`, `class_of`, `anc`): every row through `group.split`, a context class
+        self.split = hasattr(self.G, "split")
+        if self.split:
+            if not (hasattr(self.G, "class_of") and hasattr(self.G, "anc")):
+                raise ValueError("a group with `split` gives its class (`class_of`) and its ancestors' width (`anc`)")
+            if self.list_keys:
+                raise ValueError("a group with `split` reads a tree's paths through `anc`: list_keys must be 0")
+            # the runtime finds classed ops by the attribute
+            self.cls_key = "mla"
+            self.ctx_class = self._ctx_class
+
+    def _ctx_class(self, rows: int, cap: int) -> int:
+        return int(self.G.class_of(rows, cap))
 
     def _options(self) -> dict:
         """A full layer's options set (not at their default), as the plan digest records them."""
@@ -184,6 +210,8 @@ class AttnMLA(Op):
             out["post_norm"] = False
         if self.list_keys:
             out["list_keys"] = self.list_keys
+        if getattr(self, "split", False):
+            out["paths"] = "anc"
         return out
 
     def weights(self) -> dict:
@@ -212,12 +240,19 @@ class AttnMLA(Op):
         """A full layer's: "pos" (its rotary), "slot" (where its latents go), "lat_ctl" and, with a list, "lat_sel"."""
         if not self.full:
             return ()
+        if self.split:
+            return ("pos", "slot", "ctl", "anc")
         return ("pos", "slot", "lat_ctl") + (("lat_sel",) if self.list_keys else ())
 
     def column(self, name: str):
         if not self.full:
             return None
         from engine.methods.passes import stage
+        if self.split:
+            # "ctl" the standard one; "anc" as wide as the group's kernel takes (attn.gqa's rule)
+            if name != "anc":
+                return None
+            return stage.Column("anc", stage.INT32, int(self.G.anc), stage.anc_fill, partial=True, rows_only=True)
         if name == "lat_ctl":
             return stage.Column("lat_ctl", stage.INT32, 3, _LatCtl(self.list_keys))
         if name == "lat_sel":
@@ -255,6 +290,21 @@ class AttnMLA(Op):
         gate_s, qa_s, qb_s, kva_s, o_s = (one(op) for op in (self.gate, self.q_a, self.q_b, self.kv_a, self.o_proj))
         G, R, eps, H, nope = self.G, self.R, self.eps, self.heads, self.nope
         listed = regime != "chunk" and self.list_keys > 0
+        split, chunk = self.split, regime == "chunk"
+
+        def _split_rows(p, d, M, qa, qr, lat):
+            """The path members' read: a block's rows by "ctl" and "anc" in the runtime's class with the row buffers'
+            partials; a prompt chunk's rows their ranges in place, in the class of its last row's keys, its partials
+            made for the call."""
+            st = p.state
+            if chunk:
+                ns = G.class_of(max(int(st.length), int(getattr(p, "start", 0) or 0)) + M, st.cap)
+                return G.split(qa, qr, lat, d["ctl"], None, ns, self.sink, self.scale, bufs=None)
+            ns = p.cls.get(self.cls_key) if getattr(p, "cls", None) else None
+            if ns is None:
+                ns = G.class_of(st.length + M, st.cap)
+            return G.split(qa, qr, lat, d["ctl"], d["anc"], ns, self.sink, self.scale,
+                           bufs=p.rb.setdefault("mla", {}))
 
         def lane(ctx, p, x):
             st, d = p.state, p.d
@@ -270,9 +320,12 @@ class AttnMLA(Op):
             lat = st[self.lat]
             lat.index_copy_(0, d["slot"], ckv.to(lat.dtype))
             qa = G.mm(q[..., :nope].reshape(M * H, 1, nope), self.wk).view(M, H, R).to(self.dtype)
-            # no list: a chunk's rows read ranges, and with list_keys 0 staging refuses a row that is not a chain's
-            sel =d["lat_sel"] if listed else torch.zeros(M, 1, dtype=torch.int32, device=x.device)
-            mix = G.rows(qa, q[..., nope:], lat, d["lat_ctl"], sel, self.sink, self.scale)
+            if split:
+                mix = _split_rows(p, d, M, qa, q[..., nope:], lat)
+            else:
+                # no list: a chunk's rows read ranges, and with list_keys 0 staging refuses a row that is not a chain's
+                sel =d["lat_sel"] if listed else torch.zeros(M, 1, dtype=torch.int32, device=x.device)
+                mix = G.rows(qa, q[..., nope:], lat, d["lat_ctl"], sel, self.sink, self.scale)
             o = G.mm(mix.reshape(M * H, 1, R), self.wv).view(M, H, self.v).to(self.dtype)
             y = o_s(ctx, self._gated(o, gate))
             return y if self.post_norm is None else G.norm(y, self.post_norm, eps)
@@ -286,7 +339,8 @@ class AttnMLA(Op):
         for s in subs:
             props = props.weakest(s.props)
         core = Step(self.name, f"{self.name}.core/{regime}", core_fn, props, stateful=True, lanes="each",
-                    launches=("norm", "rot", "index_copy", "mm", "rows", "mm", "sigmoid_mul"),
+                    launches=("norm", "rot", "index_copy", "mm") + (("split", "combine") if split else ("rows",))
+                    + ("mm", "sigmoid_mul"),
                     scalars={"kind": self.kind, "heads": H, "qk": self.qk, "nope": nope, "rope": self.rope,
                              "v": self.v, "rank": R, "eps": eps, **self._options()}, subs=subs)
         return composite(self.name, f"{self.name}/{regime}", core, (core,), stateful=True, scalars={"layer": self.layer})
