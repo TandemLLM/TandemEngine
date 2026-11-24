@@ -173,7 +173,7 @@ def test_the_plans_shape():
     return f"{len(model.sites)} sites, Engram before layers {sorted(eng.hashes)}"
 
 
-FAMILIES = ("hy4", "lfm", "flashnext", "flash_next", "qwen", "nemotron", "flint", "ornith")
+FAMILIES = ("hy4", "lfm", "flashnext", "flash_next", "qwen", "nemotron", "flint", "ornith", "lingsante", "bailing")
 
 
 def _code_strings(path):
