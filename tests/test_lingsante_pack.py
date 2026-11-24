@@ -188,7 +188,7 @@ def test_a_tiny_pack_loads_as_stored(tmp_path):
             assert isinstance(pick(fmts, w), Plain), base
         else:
             assert isinstance(pick(fmts, w), Exl3) and torch.equal(w.t, blocks[base].t), base
-            assert torch.equal(w.svh, blocks[base].svh) and w.out_fp32 == (base == "lm_head"), base
+            assert torch.equal(w.svh, blocks[base].svh) and w.out_fp32 == (base in N.FP32_OUT), base
             assert L.cuts.get(id(w)) == (n if w.N != n else None), base
     for name, _ in N.plain_names(cfg):
         want = T[_key(name)]
