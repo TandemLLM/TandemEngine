@@ -1,0 +1,58 @@
+"""What the server may find on a serving object (D54), as a written list the tests check.
+
+The server finds optional verbs by `getattr`/`hasattr` (server/app.py, server/round_runner.py, engine/cache.py,
+engine/methods/mtp_drafter.py), so a verb an object does not offer is absent, never a default body: a protocol
+class with default bodies would switch those probes on.
+
+    REQUIRED   the loop's verbs and the cold verbs the caches, the memory split and the drafter read
+    OFFERED    optional verbs the generic object offers (the server probes for each)
+    ABSENT     probed names the generic object does not offer; a dotted name is an attribute of an attribute
+    check(obj) -> list[str]   what is missing, and what is there but must not be (on the instance or its type)
+"""
+
+from __future__ import annotations
+
+REQUIRED = (
+    # the loop (server/app.py `_generate_stream`, server/round_runner.py)
+    "forward", "forward_tree", "tree_batchable", "commit_tree", "forward_block", "rollback_to", "picks",
+    "hidden_post_norm", "kv", "caps", "fn", "cfg", "max_len", "mm", "tap", "pos_delta", "captured",
+    "plain_captured", "commit_ms", "stats",
+    # pending work and positions (engine/cache.py)
+    "settle", "discard_pending", "trim_pending", "resume_at", "reset", "restart", "window_ok", "precapture",
+    # the caches, the memory split, the drafter
+    "state", "cache_state", "cost", "manifest", "memory_parts", "resident_files", "draft_heads", "heads",
+    "last_streams",
+)
+
+OFFERED = (
+    "price_class",                                            # engine/methods/mtp_drafter.py
+    "graph_set", "graph_count", "graph_pools", "drop_graphs",  # server/app.py's graph cap and /health
+    "side_slot", "side_slot_bytes",                           # server/app.py `_build_side_slots`
+)
+
+ABSENT = (
+    # the joint prefill (server/app.py's burst asks engine/model.py, which says no)
+    "prefill_joint_ok", "prefill_joint", "prefill_joint_prepare",
+    # the joint verify (lanes take turns: no meeting, one lane a group, each lane's own commit)
+    "forward_tree_multi", "commit_tree_multi", "joint_capture_ok", "joint_policy", "joint_stats",
+    "joint_graphs_report", "host_blocks", "lane_plain",
+    # the round runner's prefetch, the window prefill, the idle captures, the drafter's capture debt
+    "prefetch_rows", "prefill_window", "window_bytes", "replay_taps", "idle_captures", "capture_cost", "last_owed",
+    # their defaults (server/slots.py, server/stage.py, server/api/metrics.py)
+    "graphs_off", "disk_keep", "w",
+    # another engine's own (engine/spec.py, engine/cache.py `Borrow`, engine/vision.py)
+    "accept_tree", "trace", "tree", "_pending_walk", "_scratch_S", "state.primed", "rope_inv_freq",
+)
+
+
+def _has(obj, dotted: str) -> bool:
+    head, _, rest = dotted.partition(".")
+    if rest:
+        return hasattr(obj, head) and _has(getattr(obj, head), rest)
+    return hasattr(obj, head) or hasattr(type(obj), head)
+
+
+def check(obj) -> list[str]:
+    """Each required or offered name `obj` lacks ("missing: name"), each absent name it has ("present: name")."""
+    out = [f"missing: {n}" for n in REQUIRED + OFFERED if not _has(obj, n)]
+    return out + [f"present: {n}" for n in ABSENT if _has(obj, n)]

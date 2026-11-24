@@ -411,8 +411,29 @@ class _FnLanes:
             torch.cuda.current_stream = real
 
 
+class _GenericLanes:
+    """The generic serving object (engine/methods/serving/) over the made-up family, as tests/test_serving_generic.py
+    builds it: lanes that take turns."""
+
+    name = "generic"
+
+    def __init__(self):
+        import test_serving_generic as G
+        self.G = G
+        self.fn = G._rt()
+
+    def slot0(self, max_len=64):
+        return self.G.Serving(self.fn, max_len, self.G.FAMILY, self.G.CFG)
+
+    def at(self, s, n):
+        s.st.length = n
+
+    def joint(self, items):
+        raise AssertionError("the generic object's lanes take turns: no joint pass")
+
+
 #: the families whose lanes this file builds
-LANES = {"flashnext": _FnLanes}
+LANES = {"flashnext": _FnLanes, "generic": _GenericLanes}
 
 
 def test_contract_a_side_slot_shares_the_engine_and_owns_its_state():

@@ -69,9 +69,17 @@ def test_the_spec_says_what_the_engine_builds():
     Capabilities.side_slots (what the server reads at load)."""
     import importlib
     import inspect
+    from engine.methods.serving.build import Family
     from engine.models.adapter import Capabilities
     seen = {}
     for name, a in REGISTRY.items():
+        # a described family's serve module holds its Family record (engine/methods/serving/build.py): its caps
+        own = importlib.import_module(a.serve.split(":")[0]) if a.serve else None
+        caps = [f.caps for f in vars(own).values() if isinstance(f, Family)] if own is not None else []
+        if caps:
+            assert all(c.side_slots == a.spec.side_slots for c in caps), (name, a.spec.side_slots, caps)
+            seen[name] = a.spec.side_slots
+            continue
         pkg = a.serve.split(":")[0].rsplit(".", 1)[0] if a.serve else "engine.models.qwen3_5"
         mod = importlib.import_module(pkg + ".serving")
         caps = [c.caps for _, c in inspect.getmembers(mod, inspect.isclass)
