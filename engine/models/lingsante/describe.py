@@ -19,7 +19,11 @@ file, no engine and no serving module.
 The forward, two sites a layer (the plain pre-norm shape): the embedding (`model.word_embeddings`, as stored), layer
 0's `input_layernorm` as the residual's begin; the attention site closed with the layer's `post_attention_layernorm`;
 the MLP site closed with the next layer's `input_layernorm` (after the last layer, `model.norm`); the head
-(`lm_head`), the pick.
+(`lm_head`), the pick. Before site 0, `embed.image_rows` (ENG-595 round 4 V5, design D57): a prompt chunk of a
+sequence with images (its state's `mm`, engine/methods/mm_layout.py `LayoutMM` with lingsante/vision.py's layout)
+takes the tower's rows over the placeholders' and layer 0's norm again over them (the residual's pre-site seam with
+`input_layernorm`), and stages the rotary of its rows whose position is not the staged one, which the latent
+attention reads (`rope_from="staged"`, V6); a text chunk, a decode step and a block pass as they were.
 
   - KDA (every layer but the MLA ones): `mix.gdn` with a decay a key channel (`dt_bias` one a channel, `A_log` one
     a head), the gate bounded below by `kda_lower_bound`, the f and b gate rows read in fp32 (`Linear(f32=True)` over
@@ -80,6 +84,7 @@ from engine.methods.formats.bf16 import Plain
 from engine.methods.ops.attn_mla import AttnMLA
 from engine.methods.ops.embed import Embed
 from engine.methods.ops.head import Head
+from engine.methods.ops.image_rows import ImageRows
 from engine.methods.ops.linear import Linear
 from engine.methods.ops.mix_gdn import MixGDN
 from engine.methods.ops.mlp_combine import Combine
@@ -176,7 +181,8 @@ MODULES = ("engine/models/lingsante/__init__.py", "engine/models/lingsante/confi
            "engine/models/lingsante/describe.py", "engine/models/lingsante/names.py",
            "engine/methods/ops/attn_mla.py", "engine/methods/ops/base.py", "engine/methods/ops/embed.py",
            "engine/methods/formats/exl3.py", "engine/models/lfm2_moe/kernels.py",
-           "engine/methods/ops/head.py", "engine/methods/ops/linear.py", "engine/methods/ops/mix_gdn.py",
+           "engine/methods/ops/head.py", "engine/methods/ops/image_rows.py", "engine/methods/ops/linear.py",
+           "engine/methods/ops/mix_gdn.py",
            "engine/methods/ops/mlp_combine.py", "engine/methods/ops/mlp_dense.py", "engine/methods/ops/mlp_moe.py",
            "engine/methods/ops/norm_gated.py", "engine/methods/ops/pick.py", "engine/methods/ops/registry.py",
            "engine/methods/ops/residual_add.py", "engine/methods/ops/route_topk.py",
@@ -185,7 +191,7 @@ MODULES = ("engine/models/lingsante/__init__.py", "engine/models/lingsante/confi
            "engine/methods/passes/stage.py", "engine/methods/passes/state.py", "engine/methods/serving/loader.py",
            "engine/models/state.py",
            "engine/models/hy4_flash/kernels.py", "engine/models/lfm2_moe/load.py", "engine/models/lfm2_moe/pack.py",
-           "engine/settings.py")
+           "engine/settings.py", "engine/vision.py")
 
 
 # ------------------------------------------------------------------ the host's kernel group
@@ -501,6 +507,10 @@ class Parts:
     def embed(self) -> Embed:
         return Embed(self.W["word_embeddings.weight"])
 
+    def image_rows(self) -> ImageRows:
+        """Site 0's pre-site op: a prompt chunk's image rows, and the rotary rows the latent attention reads staged."""
+        return ImageRows(rope=(self.cos, self.sin, rope_inv(self.cfg)))
+
     def head(self) -> Head:
         return Head(self.W["lm_head.weight"], self.fmts)
 
@@ -529,7 +539,7 @@ class Parts:
                        self.linear(a + "dense"), None, c.num_attention_heads, c.qk_head_dim, c.qk_nope_head_dim,
                        c.qk_rope_head_dim, c.v_head_dim, c.kv_lora_rank, c.rms_norm_eps, self.mla_g, dtype=self.dtype,
                        kv_b=self.W[a + "kv_b_proj.weight"], rope_table=(self.cos, self.sin), gate_form="head",
-                       list_keys=self.list_keys)
+                       list_keys=self.list_keys, rope_from="staged")
 
     def mixer(self, li: int):
         return self.mla(li) if self.cfg.is_mla(li) else self.kda(li)
@@ -629,7 +639,8 @@ def describe(cfg, loaded, device="cpu", max_len: int = 32768, dtype=torch.bfloat
               stored=stored, shared=shared)
     sites = []
     for li in range(cfg.num_hidden_layers):
-        sites.append(Site(P.mixer(li), close={"next_norm": P.post_norm(li)}))
+        pre = {"pre": (P.image_rows(),), "pre_seam": {"norm": P.norm(0)}} if li == 0 else {}
+        sites.append(Site(P.mixer(li), close={"next_norm": P.post_norm(li)}, **pre))
         sites.append(Site(P.mlp(li), close={"next_norm": P.norm(li + 1)}))
     return Model(embed=P.embed(), residual=P.residual(), sites=sites, head=P.head(), pick=Pick(),
                  vocab=cfg.vocab_size, hidden=cfg.hidden_size, dtype=dtype, begin={"norm": P.norm(0)},

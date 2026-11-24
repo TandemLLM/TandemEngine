@@ -242,8 +242,11 @@ GOLDEN_FP4 = {
     # tools/k_mla_full beside the serial kernel (MLA "rows" still the default); round 4 P2: tools/k_gemv_tile beside
     # Hy4-flash's gemv (STORED "gemv" still the default); round 4 D6: the shared expert as the bank's expert E beside
     # its own mlp.dense (SHARED "dense" still the default; tools/k_moe_clamp's shared slot); ENG-595 round 4 V6:
-    # attn.mla's rope_from option (the table still the default), unreleased, every other family's holds
-    "bailing_hybrid": "b2c4d69a1f0870cde5571d03dfd4a65d5c08710c2f22d22159de90dd26551f63",
+    # attn.mla's rope_from option (the table still the default); round 4 V5: embed.image_rows before site 0 with the
+    # plain stream's pre-site seam (ops/image_rows.py, ops/residual_add.py, passes/plan.py's pre_seam, engine/vision.py's
+    # mrope_cos_sin), its latent attention reading staged rotary rows (a text sequence's bits unchanged), unreleased,
+    # every other family's holds
+    "bailing_hybrid": "a4b6d5c1fe2e47413c97c52e4f570bce9c7ea70581f2dd8426335d8bcc6bfabd",
 }
 #: adapters the refactor may move once (the coordinator's OK, 2026-10-22): Flint's knobs leave the shared
 #: table and its kernels take the generic launch option

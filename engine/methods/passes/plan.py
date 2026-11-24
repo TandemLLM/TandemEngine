@@ -3,10 +3,12 @@ bound steps, and its digest stands for the passes in a fingerprint.
 
 A description is data (D2):
 
-    Site(op, open={...}, close={...}, pre=(...), observers=(...), sub=None)
+    Site(op, open={...}, close={...}, pre=(...), observers=(...), sub=None, pre_seam={...})
         one sublayer op and the seam that joins it to the stream: the residual's arguments at this site's open (its
         norm, its mixer) and close (the next site's norm, a rank, an `absorb`), the pre-site ops that change the
-        stream before it (a table lookup, image rows), the observers that read its input and output and write nothing;
+        stream before it (a table lookup, image rows) and the residual's arguments for their seam steps (`pre_seam`:
+        the plain stream's norm that makes the site's input again), the observers that read its input and output and
+        write nothing;
         `sub`: in a prompt chunk the op takes a part's rows `sub` at a time (a stateless op: a stateful op's
         sub-batches are chunks of its state, so it takes its own as a bound scalar)
     Model(embed, residual, begin={...}, sites=[...], end={...}, head, pick, vocab, hidden, dtype, block_rows=32,
@@ -58,6 +60,7 @@ class Site:
     pre: tuple = ()
     observers: tuple = ()
     sub: int | None = None
+    pre_seam: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -248,7 +251,8 @@ def compile(model: Model, regime: str, device=None, rows: int | None = None) -> 
         op = one(s.op)
         if chunk and s.sub:
             op = _sub(op, int(s.sub))
-        sites.append(Bound([res.pre_step(regime, device, one(p)) for p in s.pre], res.open_step(regime, device, **s.open),
+        sites.append(Bound([res.pre_step(regime, device, one(p), **s.pre_seam) for p in s.pre],
+                           res.open_step(regime, device, **s.open),
                            op, res.close_step(regime, device, **s.close), [one(o) for o in s.observers]))
     head = model.head.chunk_outputs(device, R) if chunk else model.head.outputs(regime, device, R)
     pick = None if chunk else model.pick.outputs(regime, device, R)

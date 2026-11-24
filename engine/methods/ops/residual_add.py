@@ -17,9 +17,15 @@ The seam as the generic passes run it (engine/methods/passes/plan.py): the strea
     begin_step(regime, device, **begin)           (ctx, e) -> stream          the embedding rows into the stream
     open_step(regime, device, **site.open)        (ctx, stream) -> (x, carry, stream)   a site's input
     close_step(regime, device, **site.close)      (ctx, stream, y, carry) -> stream     its output put back
-    pre_step(regime, device, step)                (ctx, stream) -> stream     a pre-site op's step on the stream
+    pre_step(regime, device, step, norm=None)     (ctx, stream) -> stream     a pre-site op's step on the stream
     end_step(regime, device, **end)               (ctx, stream) -> n          the head's input
 Here the stream is (h, n): a site's input is the n the last close (or the begin) made, with no launch of its own.
+
+A pre-site op on this stream (ENG-595 round 4 V5: `embed.image_rows` before site 0) changes h after its n was made, so
+its seam step is handed the norm that made that n (the site's `pre_seam={"norm": w}`): when the op's step changes rows
+(returns a new tensor) the step makes the stream again from the new h, `add_rms(h, None, w)`, the launch the begin or
+the last close ran; when it returns h itself, the stream is passed on as it was, with no launch (the bits of a stream without
+the op). Without the norm a pre-site op is refused, as before.
 """
 
 from __future__ import annotations
@@ -78,8 +84,20 @@ class ResidualAdd(Residual):
         return Step(self.name, c.name, lambda ctx, s, y, carry: c(ctx, s[0], y), c.props, launches=c.launches,
                     scalars=c.scalars, subs=(c,))
 
-    def pre_step(self, regime: str, device=None, step=None) -> Step:
-        raise ValueError("the plain stream takes no pre-site op (its next norm is made in the close's launch)")
+    def pre_step(self, regime: str, device=None, step=None, norm=None) -> Step:
+        if norm is None:
+            raise ValueError("the plain stream takes a pre-site op only with the norm of the site's input (its next "
+                             "norm is made in the close's launch): the site's pre_seam={'norm': w}")
+        check_regime(regime)
+
+        def run(ctx, s):
+            h = step(ctx, s[0])
+            if h is s[0]:
+                return s
+            return self.add_rms(h, None, norm, self.eps, **self.kw)
+        return Step(self.name, f"{self.name}.pre/{regime}", run, step.props.weakest(Props(True, "R", True)),
+                    launches=step.launches + (getattr(self.add_rms, "__qualname__", "add_rms"),),
+                    scalars=self._scalars(norm), subs=(step,))
 
     def end_step(self, regime: str, device=None) -> Step:
         check_regime(regime)
