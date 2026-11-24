@@ -149,13 +149,21 @@ class _Launches:
 def _record(fn, *a, **k):
     from tools import fn_prefill_kernels as PK
     from tools import gpu as _gpu
+    import torch.utils.deterministic as _det
     fake, mod0, prof0 = _Launches(), PK._module, _gpu.profile
+    det0, fill0 = torch.are_deterministic_algorithms_enabled(), _det.fill_uninitialized_memory
     PK._module = lambda: fake
     _gpu.profile = lambda dev: type("P", (), {"inline": lambda self, name: name == "fn_prefill_kernels"})()
+    # torch.empty's bytes filled with a known value: the down launch's `dst` is written only at the pairs' padded
+    # rows (prow), its other entries are torch.empty's and differ from run to run (window B, 2026-11-24)
+    torch.use_deterministic_algorithms(True)
+    _det.fill_uninitialized_memory = True
     try:
         return fn(*a, **k), fake.calls
     finally:
         PK._module, _gpu.profile = mod0, prof0
+        torch.use_deterministic_algorithms(det0)
+        _det.fill_uninitialized_memory = fill0
 
 
 def _same_calls(a, b, what):
