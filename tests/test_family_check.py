@@ -48,7 +48,8 @@ def test_p6_is_the_cache_states_layout():
     names = a["order"]
     win = [n for n in names if n.startswith("s.win.")]
     assert names[:len(win)] == win and names[len(win)] == "s.engram.hist", names
-    assert names[len(win) + 1].startswith("v.lat.") and names[len(win) + 2].startswith("v.ik."), names
+    # ENG-485: the sparse layers' latents and indexer keys are two whole paged views (hy4_flash/serving.py)
+    assert names[len(win) + 1:] == ["v.lat", "v.ik"], names
     assert all(a["layout"][n]["dtype"] for n in names)
     return f"{len(names)} names: {names[:3]} ..."
 
