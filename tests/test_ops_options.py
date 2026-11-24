@@ -285,7 +285,20 @@ def test_the_parked_commit_is_the_decode_steps():
     _equal_sections(a, b, "a flush")
     rt.flush(a)                                                # nothing parked: nothing done
     _equal_sections(a, b, "a second flush")
-    return "commit -> decode, commit -> verify -> commit -> flush: the decode steps' bits"
+    # the parked commit alone, on today's head decay and softplus gate
+    rt0 = Runtime(_model("parked", opts={}), "cpu", 64)
+    c, d = _fed(rt0), _fed(rt0)
+    rt0.verify([7, 11, 23, 44, 31], [-1, 0, 1, 0, 3], c)
+    rt0.commit(c, [0, 3, 4])
+    _decoded(rt0, d, [7, 44, 31])
+    assert rt0.parked(c) and c["gdn.park.g.0"].shape == (33, HV)
+    _same(_decoded(rt0, c, [19]), _decoded(rt0, d, [19]), "head decay: the decode step after a parked commit")
+    rt0.verify([3, 4], [-1, 0], c)
+    rt0.commit(c, [0, 1])
+    _decoded(rt0, d, [3, 4])
+    rt0.flush(c)
+    _equal_sections(c, d, "head decay: a flush")
+    return "commit -> decode, commit -> verify -> commit -> flush: the decode steps' bits (both decays)"
 
 
 def test_parked_lanes_snapshots_prompts_and_the_self_check():
@@ -414,14 +427,13 @@ def test_the_grouped_router_and_fp32_logits():
         got = dict(zip(ids[r].tolist(), wts[r].tolist()))
         assert set(got) == set(want[r]), (r, sorted(got), sorted(want[r]))
         assert all(abs(got[e] - want[r][e]) <= 1e-6 * abs(want[r][e]) for e in got), r
-    # the step over M rows is M one-row calls (rows and block regimes)
-    for regime in ("row", "block"):
-        step = rt.bind(regime, "cpu")[0]
-        blk = step(None, x) if regime == "block" else None
-        one = [step(None, x[i:i + 1]) for i in range(x.shape[0])]
-        if blk is not None:
-            _same(blk[0], torch.cat([o[0] for o in one]), "ids: a block against its rows")
-            _same(blk[1], torch.cat([o[1] for o in one]), "weights: a block against its rows")
+    # the block step over M rows is the row step's M one-row calls
+    blk = rt.bind("block", "cpu")[0](None, x)
+    row = rt.bind("row", "cpu")[0]
+    one = [row(None, x[i:i + 1]) for i in range(x.shape[0])]
+    _same(blk[0], torch.cat([o[0] for o in one]), "ids: a block against its one-row calls")
+    _same(blk[1], torch.cat([o[1] for o in one]), "weights: a block against its one-row calls")
+    _same(blk[0], ids, "ids: the step is the rule")
     # out of the kept groups is out of the choice, even when every kept score is negative (-inf, not 0)
     E = 64
     lg = torch.full((1, E), -4.0)
