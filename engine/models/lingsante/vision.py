@@ -1,0 +1,137 @@
+"""LingSante-3.1-air-VL's image half: what is the family's own beside the shared tower and image context
+(engine/vision.py, engine/methods/mm_layout.py).
+
+  Preprocessor     the server's image processor for this tower (server/images.py's interface: `merge`, `backend`,
+                   `proc`, `__call__(pil, source) -> Image`): the vendor's resize rule as data (`PROCESSING`) on
+                   transformers' own Qwen2-VL PIL processor, no remote code
+  rope_positions   every prompt row's (t, h, w) rotary coordinates and the delta after the prompt, by the vendor's
+                   rule (`get_rope_index`), with engine/vision.py's `rope_positions` signature
+  rope_axes        which axis each rotary pair reads (`apply_video_rope`), with `mrope_axes`' signature
+
+The vendor is inclusionAI/LingSante-3.1-air-VL at 1f398c93: image_processing_bailingmm2.py and
+modeling_bailing_moe_v3_vl.py, read as data. Its image processor is Qwen2-VL's: one smart resize to a multiple of
+patch x merge (32) inside [min_pixels, max_pixels], bicubic, rescale 1/255, the CLIP mean and std, the frame tiled to
+the temporal patch, patches in merge-block order. Qwen2VLImageProcessorPil computes those same steps; on 6 images
+its patches equal the vendor's bit for bit in fp32 (round 4 VR1).
+
+THE POSITIONS are not Qwen's. An image whose first row stands at rotary position s, of H x W merged patches, gives
+every row t = s, h = s + row - (H - 1) // 2 and w = s + col - (W - 1) // 2 (both can be negative); the text after
+it resumes at s + 1. The delta is read from t alone (the vendor's `llm_positions[0].max() + 1 - n`).
+
+THE AXES are not Qwen's. Of the rotary's pairs (qk_rope_head_dim / 2 = 32 for `mrope_section` [8, 12, 12]), the
+first h + w alternate h and w (even pairs h, odd pairs w) and the last t read t; the vendor's second half of the
+duplicated-half table repeats the pattern, which is what `mrope_cos_sin`'s `cat([ff, ff])` computes.
+"""
+
+from __future__ import annotations
+
+import torch
+
+from engine.vision import Image, Span, digest_of
+
+#: The vendor's preprocessor_config.json (BailingMM2ImageProcessor) at 1f398c93, the values that set the patches.
+#: Not in the pack (its repo holds no processor config); the vision folder carries the same file beside the tower.
+PROCESSING = {
+    "patch_size": 16,
+    "temporal_patch_size": 2,
+    "merge_size": 2,
+    "min_pixels": 4096,
+    "max_pixels": 4194304,                     # 4,096 merged rows: one image's limit
+    "image_mean": [0.48145466, 0.4578275, 0.40821073],
+    "image_std": [0.26862954, 0.26130258, 0.27577711],
+}
+#: keys of the vendor's file that set nothing the patches depend on, or that this processor fixes to the vendor's
+#: defaults (bicubic, rescale 1/255, RGB): read and ignored
+_INERT = {"auto_map", "image_processor_type", "processor_class", "image_token", "video_token",
+          "use_interleaved_frame_timestamp"}
+_TYPE = "BailingMM2ImageProcessor"
+
+
+def processing_from(conf: dict) -> dict:
+    """`PROCESSING` from a vendor preprocessor_config.json's dict (the vision folder's), refusing another processor
+    or a key that would set the patches some other way."""
+    if conf.get("image_processor_type", _TYPE) != _TYPE:
+        raise ValueError(f"image processor {conf['image_processor_type']!r}: this family reads {_TYPE}'s rule")
+    unknown = sorted(set(conf) - set(PROCESSING) - _INERT)
+    if unknown:
+        raise ValueError(f"preprocessor_config key(s) this processor does not implement: {', '.join(unknown)}")
+    return {k: conf.get(k, v) for k, v in PROCESSING.items()}
+
+
+class Preprocessor:
+    """The server's image processor for this family's tower (server/app.py `_load_vision` calls the tower's
+    `preprocessor(max_pixels)`). `max_pixels` (the server's --image-max-pixels; 0 = the vendor's) can lower the
+    vendor's cap, never raise it. Patches are kept in `dtype` (the tower's: its first op casts to it), as
+    server/images.py's Preprocessor keeps them; the digest is of the kept patches and the grid."""
+
+    backend = "pil"
+
+    def __init__(self, max_pixels: int = 0, dtype=None, processing: dict | None = None):
+        from transformers.image_utils import PILImageResampling
+        from transformers.models.qwen2_vl.image_processing_pil_qwen2_vl import Qwen2VLImageProcessorPil
+        p = dict(PROCESSING if processing is None else processing)
+        cap = int(p["max_pixels"])
+        if max_pixels:
+            cap = min(cap, int(max_pixels))
+        lo = min(int(p["min_pixels"]), cap)
+        self.processing = {**p, "max_pixels": cap, "min_pixels": lo}
+        self.merge = int(p["merge_size"])
+        self.dtype = dtype
+        self.proc = Qwen2VLImageProcessorPil(
+            do_resize=True, resample=PILImageResampling.BICUBIC, do_rescale=True, rescale_factor=1 / 255,
+            do_normalize=True, image_mean=list(p["image_mean"]), image_std=list(p["image_std"]),
+            do_convert_rgb=True, patch_size=int(p["patch_size"]), temporal_patch_size=int(p["temporal_patch_size"]),
+            merge_size=self.merge, min_pixels=lo, max_pixels=cap)
+
+    def __call__(self, pil, source: str = "") -> Image:
+        out = self.proc(images=[pil], return_tensors="pt")
+        pv = out["pixel_values"]
+        grid = tuple(int(x) for x in out["image_grid_thw"][0].tolist())
+        pv = pv.float() if self.dtype is None else pv.to(self.dtype)
+        pv = pv.contiguous()
+        return Image(pixel_values=pv, grid=grid, digest=digest_of(pv, grid), source=source)
+
+
+def rope_positions(n: int, spans: list[Span], grids: list[tuple[int, int, int]],
+                   merge: int) -> tuple[torch.Tensor, int]:
+    """`([3, n] long, delta)`: every prompt row's (t, h, w) rotary coordinates and the offset of the rows after the
+    prompt (position = index + delta), by the vendor's `get_rope_index`: text rows count on from the last row's t; an
+    image of t x H x W merged rows at s takes t = s + 2 * frame, h = t + row - (H - 1) // 2, w = t + col - (W - 1) // 2,
+    rows in (frame, row, col) order; after it the text resumes at its largest t plus one (s + 1 for an image)."""
+    parts: list[torch.Tensor] = []
+    cur = 0            # next rotary position
+    row = 0            # next prompt row
+    for s in spans:
+        if s.start < row:
+            raise ValueError(f"image span at row {s.start} overlaps the rows before it (up to {row})")
+        if s.start > row:
+            L = s.start - row
+            parts.append(torch.arange(L).view(1, -1).expand(3, -1) + cur)
+            cur += L
+        t, h, w = grids[s.image]
+        lt, lh, lw = t, h // merge, w // merge
+        if lt * lh * lw != s.n:
+            raise ValueError(f"span of {s.n} rows for a {lt}x{lh}x{lw} merged grid")
+        pt = torch.arange(lt).repeat_interleave(lh * lw) * 2 + cur
+        ph = torch.arange(lh).repeat_interleave(lw).repeat(lt) - (lh - 1) // 2 + pt
+        pw = torch.arange(lw).repeat(lh * lt) - (lw - 1) // 2 + pt
+        parts.append(torch.stack([pt, ph, pw], dim=0))
+        cur = int(pt.max()) + 1
+        row = s.start + s.n
+    if n > row:
+        parts.append(torch.arange(n - row).view(1, -1).expand(3, -1) + cur)
+    pos = torch.cat(parts, dim=1) if parts else torch.zeros(3, 0, dtype=torch.long)
+    if pos.shape[1] != n:
+        raise ValueError(f"spans past the prompt's {n} rows")
+    delta = int(pos[0].max()) + 1 - n if n else 0
+    return pos.long(), delta
+
+
+def rope_axes(rotary_dim: int, section: list[int]) -> list[int]:
+    """Which axis (0 = t, 1 = h, 2 = w) each rotary pair reads, the vendor's `apply_video_rope` on `section`
+    [t, h, w]: the first h + w pairs alternate h and w (even h, odd w), the last t read t."""
+    nf = rotary_dim // 2
+    t, h, w = (int(x) for x in section)
+    if t + h + w != nf:
+        raise ValueError(f"mrope_section {list(section)} sums to {t + h + w}, not the rotary's {nf} pairs")
+    return [1 if j % 2 == 0 else 2 for j in range(h + w)] + [0] * t
