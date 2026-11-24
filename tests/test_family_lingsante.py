@@ -89,19 +89,21 @@ class _TierLing(Serving):
 
 def _bad_at(width: int):
     """The description with its latent attention's rows kernel wrong in the last row of a `width`-row block (the
-    made-up line's `_bad_at` wrongs its GQA rows; this family's block attention is the latent one)."""
+    made-up line's `_bad_at` wrongs its GQA rows; this family's block attention is the latent one): the group's `rows`,
+    or with the path members (MLA "split", ENG-605 D3) its `split`, the one the op reads."""
     def describe(Lo, max_len):
         m = L.describe(Lo, max_len)
         for s in m.sites:
             if isinstance(s.op, AttnMLA):
                 g = s.op.G
+                name = "split" if s.op.split else "rows"
 
-                def rows(qa, *a, _r=g.rows, **k):
+                def rows(qa, *a, _r=getattr(g, name), **k):
                     out = _r(qa, *a, **k)
                     if qa.shape[0] == width:
                         out[-1] += 1.0
                     return out
-                s.op.G = NS(**{**vars(g), "rows": rows})
+                s.op.G = NS(**{**vars(g), name: rows})
         return m
     return describe
 
@@ -176,7 +178,14 @@ def test_t5_the_cold_verbs():
         assert mp["weights"] >= packed and mp["kv_pool"] == views and mp["gdn_state"] == sec, mp
         assert mp["drafter_kv"] == 0, mp
         att = [op for op in s.fn.model.ops() if hasattr(op, "ctx_class")]
-        assert att == [] and s.price_class(100) == 0 and s.price_class(5000) == 0
+        if D.MLA == "split":
+            # ENG-605 D3: the latent attention's class (tools/k_mla_full), one key, the draft prices' class
+            from tools import k_mla_full as KF
+            assert att and {op.cls_key for op in att} == {"mla"}, att
+            assert s.price_class(100) == KF.class_of(100, s.max_len) and \
+                s.price_class(5000) == KF.class_of(5000, s.max_len)
+        else:
+            assert att == [] and s.price_class(100) == 0 and s.price_class(5000) == 0
 
         def op(key, k):
             return NS(cls_key=key, ctx_class=lambda rows, cap: k * rows)
@@ -195,7 +204,8 @@ def test_t5_the_cold_verbs():
             if "." not in name:
                 assert not hasattr(s, name) and not hasattr(Serving, name), name
         assert not hasattr(s.state, "primed")
-        return f"cost {sec} B + {row} B a token; weights {mp['weights']} B; no context class: price class 0"
+        return (f"cost {sec} B + {row} B a token; weights {mp['weights']} B; "
+                + ("the latent attention's class" if att else "no context class: price class 0"))
 
 
 def test_t6_the_tier_scenarios_on_the_object():
