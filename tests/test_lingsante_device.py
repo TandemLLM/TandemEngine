@@ -186,10 +186,9 @@ def test_p3_against_the_host():
     out = {}
     for name, rt in (("host", host), ("dev", dev)):
         st = rt.new_state(ML)
-        lg = [rt.prompt(st, PROMPT, head="last")]
-        lg = [lg[0].reshape(-1).float().cpu()]
+        lg = [rt.prompt(st, PROMPT, head="last").reshape(-1).float().cpu().clone()]
         for t in REST[:STEPS]:
-            lg.append(rt.decode(t, st)["logits"][0].float().cpu())
+            lg.append(rt.decode(t, st)["logits"][0].float().cpu().clone())     # the row buffer is reused
             st.length += 1
         out[name] = (torch.stack(lg), {k: v.float().cpu() for k, v in st.sections().items()})
     (hl, hs), (dl, ds) = out["host"], out["dev"]
@@ -339,18 +338,8 @@ def test_k6_k8_drafted_equals_plain_with_graphs():
     try:
         st = fresh(rt)
         n_rounds = 0
-        for i, n in enumerate(K6_PATHS):
-            a = _at(st)
-            if n == 0:
-                r = rt.decode(REST[a], st, graphs=gc)["logits"][0]
-                st.length += 1
-                _check(torch.equal(r, rows[a]), f"round {i}: decode row at {a}")
-            else:
-                w = min(32, n + (i % 3))
-                got, _ = _verify_commit(rt, st, n, w, graphs=gc, wrong=w - n)
-                _check(all(torch.equal(got[j], rows[a + j]) for j in range(n)), f"round {i}: path {n} of {w}")
-            n_rounds += 1
-        # trees: a side leaf before the branch (path 0, 1, 2), and a moved path (0, 2, 3)
+        # trees first: a non-chain block reads its latents by a list of at most list_keys (LIST_KEYS, attn.mla's full
+        # kind); a side leaf before the branch (path 0, 1, 2), and a moved path (0, 2, 3)
         a = _at(st)
         x = (REST[a + 1] + 1) % DEV_CFG["vocab_size"]
         rb = rt.verify([REST[a], REST[a + 1], REST[a + 2], x], [-1, 0, 1, 0], st, graphs=gc)
@@ -363,6 +352,17 @@ def test_k6_k8_drafted_equals_plain_with_graphs():
         _check(all(torch.equal(got[j], rows[a + j]) for j in range(3)), "tree 2 rows")
         rt.commit(st, [0, 2, 3], graphs=gc)
         n_rounds += 2
+        for i, n in enumerate(K6_PATHS):
+            a = _at(st)
+            if n == 0:
+                r = rt.decode(REST[a], st, graphs=gc)["logits"][0]
+                st.length += 1
+                _check(torch.equal(r, rows[a]), f"round {i}: decode row at {a}")
+            else:
+                w = min(32, n + (i % 3))
+                got, _ = _verify_commit(rt, st, n, w, graphs=gc, wrong=w - n)
+                _check(all(torch.equal(got[j], rows[a + j]) for j in range(n)), f"round {i}: path {n} of {w}")
+            n_rounds += 1
         rt.flush(st)
         end = _at(st)
         _check(not _diff_secs(_secs(st), secs[end]), f"settled sections at {end}: {_diff_secs(_secs(st), secs[end])[:3]}")
