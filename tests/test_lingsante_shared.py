@@ -61,7 +61,7 @@ FP32_REL = 1e-5
 def _models(dtype=torch.bfloat16, gain=3.0):
     cfg = config_from_dict(TINY)
     loaded = D.host_loaded(cfg, release_tensors(cfg, 0, gain), dtype=None if dtype == torch.bfloat16 else dtype)
-    dense = D.describe(cfg, loaded, "cpu", MAX_LEN, dtype=dtype, list_keys=64)
+    dense = D.describe(cfg, loaded, "cpu", MAX_LEN, dtype=dtype, list_keys=64, shared="dense")
     bank = D.describe(cfg, loaded, "cpu", MAX_LEN, dtype=dtype, list_keys=64, shared="bank")
     return cfg, loaded, dense, bank
 
@@ -80,12 +80,14 @@ def _rel(a, b):
 
 # ------------------------------------------------------------------ 1
 def test_the_knob_and_the_description():
-    assert D.SHARED == "dense" and D.SHARED_KINDS == ("dense", "bank")
+    assert D.SHARED == "dense"                    # B1 (window C) moves it to "bank": the one line the flip changes
+    assert D.SHARED_KINDS == ("dense", "bank")
     cfg, loaded, dense, bank = _models()
-    again = D.describe(cfg, loaded, "cpu", MAX_LEN, list_keys=64, shared="dense")
-    rd, ra, rb = (Runtime(m, "cpu", MAX_LEN) for m in (dense, again, bank))
+    default = D.describe(cfg, loaded, "cpu", MAX_LEN, list_keys=64)
+    rd, ra, rb = (Runtime(m, "cpu", MAX_LEN) for m in (dense, default, bank))
     for regime in ("row", "block", "chunk"):
-        assert rd.plan_digest(regime) == ra.plan_digest(regime), f"{regime}: the default is 'dense'"
+        assert ra.plan_digest(regime) == {"dense": rd, "bank": rb}[D.SHARED].plan_digest(regime), \
+            f"{regime}: the default is SHARED's form"
         assert rd.plan_digest(regime) != rb.plan_digest(regime), f"{regime}: 'bank' is its own plan"
     assert all(type(m.shared).__name__ == "DenseMLP" for m in _moe(dense))
     lim = {li: cfg.shared_limits[li] for li in range(cfg.num_hidden_layers) if not cfg.is_dense(li)}
@@ -105,7 +107,7 @@ def test_the_knob_and_the_description():
         assert "fused" in str(e)
     else:
         raise AssertionError("an unknown shared kind was taken")
-    return f"{len(lim)} MoE layers on the bank (shared limits {list(lim.values())}); 'dense' plans unchanged"
+    return f"{len(lim)} MoE layers on the bank (shared limits {list(lim.values())}); the default {D.SHARED!r}'s plans"
 
 
 # ------------------------------------------------------------------ 2
@@ -134,7 +136,7 @@ def test_the_shared_slot():
     assert calls == [1, 4, 5, 33] and run.__qualname__.endswith("+shared")
     p = D.Parts(cfg, loaded, "cpu", MAX_LEN, shared="bank")
     assert p.slot[0].shape == (D.SLOT_ROWS, 1) and int(p.slot[0][0, 0]) == cfg.num_experts
-    assert not hasattr(D.Parts(cfg, loaded, "cpu", MAX_LEN), "slot"), "'dense' makes no columns"
+    assert not hasattr(D.Parts(cfg, loaded, "cpu", MAX_LEN, shared="dense"), "slot"), "'dense' makes no columns"
     return f"k + 1 slots; the columns a view up to SLOT_ROWS {D.SLOT_ROWS}, made past it"
 
 

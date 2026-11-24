@@ -308,16 +308,19 @@ def test_the_device_binds_a_chunk_of_experts_in_one_grouped_call():
     tools/k_moe_clamp.pairs; its prompt chunk in one grouped call: a layer without a limit on the shared
     fn_prefill_kernels.moe_grouped (chunk=None, the op's bank branch), a layer with one on tools/k_moe_clamp.chunk with
     its pair; plain experts on `pairs` everywhere, the host's description as before. The device's own pieces (the
-    router's kernel) are stood in: only the experts' binding is read here."""
+    router's kernel) are stood in: only the experts' binding is read here. SHARED "dense" named (round 4 D6's
+    "bank" binding: tests/test_lingsante_shared.py 5)."""
     import types
     from tools import fn_kernels as FK
     from tools import k_moe_clamp as KM
-    cfg, loaded, model, _ = build()
+    cfg = config_from_dict(TINY)
+    loaded = D.host_loaded(cfg, release_tensors(cfg, 0, 3.0))
+    model = D.describe(cfg, loaded, "cpu", MAX_LEN, list_keys=64, shared="dense")
     host = [s.op.experts for s in model.sites if type(s.op).__name__ == "MoE"]
     assert all(e.rows is D.pairs and e.chunk is D.pairs for e in host), "the host: `pairs` for rows and chunks"
     lim = {li: cfg.expert_limits[li] for li in range(cfg.num_hidden_layers) if not cfg.is_dense(li)}
     assert sorted(set(bool(v) for v in lim.values())) == [False, True], f"layers with and without a limit: {lim}"
-    hp = D.Parts(cfg, loaded, "cpu", MAX_LEN)
+    hp = D.Parts(cfg, loaded, "cpu", MAX_LEN, shared="dense")
     bare = object.__new__(FK.MoEBank)
     holder = types.SimpleNamespace(bank=lambda device: bare)       # the pack's holder (lfm2_moe/load.py ExpertsEXL3)
 
