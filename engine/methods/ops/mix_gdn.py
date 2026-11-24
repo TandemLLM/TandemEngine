@@ -2,7 +2,7 @@
 
     MixGDN(layer, qkvz, ab, out, conv_weight, a_log, dt_bias, norm, key_heads, value_heads, key_dim, value_dim, eps,
            sigmoid_gate=False, chunk=None, dtype=bf16, decay="head", gate="softplus", lower=None,
-           beta_dtype=fp32, commit="walk")
+           beta_dtype=fp32, commit="walk", norm_rows=None)
 
 The rows' q | k | v | z projection and their a | b gates once over every lane's rows (two `linear`s), then a lane at
 a time: the short conv over each row's last inputs on its own path (`csrc`, the staged window of distances 3, 2, 1)
@@ -35,6 +35,9 @@ The options, each today's form at its default (and in the plan digest only when 
                       held buffers, at most PARK_ROWS rows) and moves the window; every call on the state walks them
                       into the matrix first, in the decode step's arithmetic, row by row ("walk": the commit walks
                       them itself). `Runtime.flush` walks them in before anything else reads the state.
+
+    norm_rows         the output norm's row form, handed in (`norm.gated`'s `rows(o, z, w, eps, sigmoid)`: a family
+                      computing in fp32 keeps its rows unrounded); None: the shared kernels, or the bf16 reference
 
 fp32 gate rows are an `ab` linear with fp32 out (`Linear(f32=True)`), read as they come. On a device the shared row
 kernels take today's form only: every option above, and fp32 gate rows, bind on a host.
@@ -160,7 +163,7 @@ class MixGDN(Op):
     def __init__(self, layer: int, qkvz, ab, out, conv_weight, a_log, dt_bias, norm, key_heads: int, value_heads: int,
                  key_dim: int, value_dim: int, eps: float, sigmoid_gate: bool = False, chunk=None, dtype=torch.bfloat16,
                  decay: str = "head", gate: str = "softplus", lower: float | None = None, beta_dtype=torch.float32,
-                 commit: str = "walk"):
+                 commit: str = "walk", norm_rows=None):
         if value_heads % key_heads:
             raise ValueError(f"{value_heads} value heads over {key_heads} key heads")
         if decay not in DECAYS or gate not in GATES or commit not in COMMITS:
@@ -180,7 +183,7 @@ class MixGDN(Op):
                 raise ValueError(f"A_log {self.a_log.numel()} (one a value head) and dt_bias {self.dt_bias.numel()} "
                                  f"(one a {'key channel' if decay == 'channel' else 'value head'}) for {self.Hv} value "
                                  f"heads of {self.Dk}")
-        self.norm = NormGated(norm, eps, sigmoid=sigmoid_gate)
+        self.norm = NormGated(norm, eps, sigmoid=sigmoid_gate, rows=norm_rows)
         self.chunk_k, self.dtype, self.eps = chunk, dtype, eps
         self.decay, self.gate, self.lower = decay, gate, (None if lower is None else float(lower))
         self.beta_dtype, self.commit_kind = beta_dtype, commit
