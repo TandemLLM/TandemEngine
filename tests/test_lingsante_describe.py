@@ -1,0 +1,284 @@
+"""ENG-595: LingSante's description (engine/models/lingsante/describe.py) on a CPU, over a tiny random model of its
+layer kinds (KDA, gated MLA, a dense MLP, MoE layers with and without SwiGLU limits) from release-named tensors.
+
+  1  the forward as sites: two a layer, each kind's op with its options, the state the ops declare, the plans of
+     every regime and their digests reproducible                    test_the_forward_as_sites
+  2  the release's tensors in the pack's form: q | k | v and the three convolutions joined in that order, each
+     MoE layer's experts one bank (gate rows first), a cast exact; a layer short of a stream or an expert stops
+                                                                     test_release_tensors_in_the_packs_form
+  3  in bf16 (the served dtype): the self-check passes at every width (chains, the tree, two lanes, the image); the
+     prompt pass's rows are the decode steps'; a verified chain committed (KDA's parked rows) then decoded is plain
+     decode, bit for bit                                             test_the_self_check_and_twins
+  4  in fp32 nothing rounds: the gated output norm takes the fp32 rows, beta is not rounded, every state section and
+     row buffer is fp32; the run is deterministic                    test_the_fp32_form
+  5  the SwiGLU clamp: the gate limits are E0's (tools/clamp_threshold.py), and in bf16 the activation with the gate
+     limit is the clamp after the activation on every bf16 gate value; in fp32 it is the definition
+                                                                     test_the_clamp
+  6  the capabilities hold against the runtime (engine/methods/serving/build.py `check_caps`); a CUDA device is
+     refused until its kernel groups land                            test_capabilities_and_the_device
+
+The E1 proof (the description in fp32 against the vendor's model) runs outside the repository (it needs the vendor's
+code). CPU, no Triton. Run: python tests/test_lingsante_describe.py
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import sys
+import tempfile
+
+import torch
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(ROOT, "tests"))
+from engine.methods.passes import plan as P  # noqa: E402
+from engine.methods.passes.runtime import Runtime  # noqa: E402
+from engine.methods.passes.selfcheck import self_check  # noqa: E402
+from engine.models.lingsante import describe as D  # noqa: E402
+from engine.models.lingsante import names as N  # noqa: E402
+from engine.models.lingsante.config import config_from_dict  # noqa: E402
+
+#: 4 layers: KDA on 0-2, MLA on 3 (layer_group_size 4); layer 0 dense; layer 1 a shared limit only, layer 2 both,
+#: layer 3 both with the wider shared limit (the release's three classes: 34, 35 and 40-41)
+TINY = {
+    "architectures": ["BailingMoeV3ForCausalLM"], "model_type": "bailing_hybrid", "num_hidden_layers": 4,
+    "layer_group_size": 4, "first_k_dense_replace": 1, "hidden_size": 64, "intermediate_size": 96,
+    "moe_intermediate_size": 32, "moe_shared_expert_intermediate_size": 32, "num_attention_heads": 2,
+    "num_key_value_heads": 2, "head_dim": 32, "kv_lora_rank": 32, "qk_nope_head_dim": 16, "qk_rope_head_dim": 16,
+    "v_head_dim": 24, "rotary_dim": 16, "partial_rotary_factor": 0.5, "num_experts": 8, "num_experts_per_tok": 2,
+    "n_group": 4, "topk_group": 2, "routed_scaling_factor": 2.5, "short_conv_kernel_size": 4,
+    "kda_lower_bound": -5.0, "expert_swiglu_limit_list": [0, 0, 4, 4], "share_expert_swiglu_limit_list": [0, 5, 5, 7],
+    "vocab_size": 64, "rms_norm_eps": 1e-6, "rope_theta": 6e6, "max_position_embeddings": 4096, "eos_token_id": 63,
+}
+PROMPT = [5, 9, 31, 17, 22, 3, 40, 41, 12, 7, 60, 2]
+MAX_LEN = 160
+F32 = ("A_log", "dt_bias", "expert_bias")
+
+
+def shapes(cfg) -> dict:
+    """Every release key's shape (a fused holder's part: its rows)."""
+    proj = {b: (n, k) for b, n, k in N.projections(cfg)}
+    plain = dict(N.plain_names(cfg))
+    out = {}
+    for key, holder, rows in N.release(cfg):
+        full = proj.get(holder) or plain[holder]
+        out[key] = (rows[1] - rows[0],) + tuple(full[1:]) if rows else tuple(full)
+    return out
+
+
+def release_tensors(cfg, seed: int = 0, gain: float = 1.0) -> dict:
+    """A random release (its keys, shapes and stored dtypes: bf16, the three fp32 kinds fp32); `gain` scales the
+    experts' gate and up rows (a larger gain makes the SwiGLU limits fire)."""
+    g = torch.Generator().manual_seed(4000 + seed)
+    out = {}
+    for key, shape in shapes(cfg).items():
+        r = torch.randn(*shape, generator=g)
+        if key.endswith("A_log"):
+            t = torch.log(torch.rand(*shape, generator=g) * 15 + 1)
+        elif key.endswith("dt_bias"):
+            t = r * 0.5
+        elif key.endswith("expert_bias"):
+            t = r * 0.01
+        elif "norm" in key:
+            t = 1 + 0.1 * r
+        elif key.endswith("conv1d.weight"):
+            t = 0.5 * r
+        elif key.endswith("word_embeddings.weight"):
+            t = r
+        else:
+            t = r / math.sqrt(shape[-1]) * (gain if ".experts." in key and not key.endswith("down_proj.weight") else 1)
+        out[key] = t if key.endswith(F32) else t.to(torch.bfloat16)
+    return out
+
+
+def build(dtype=torch.bfloat16, seed: int = 0, gain: float = 3.0):
+    cfg = config_from_dict(TINY)
+    loaded = D.host_loaded(cfg, release_tensors(cfg, seed, gain), dtype=None if dtype == torch.bfloat16 else dtype)
+    model = D.describe(cfg, loaded, "cpu", MAX_LEN, dtype=dtype, list_keys=64)
+    return cfg, loaded, model, Runtime(model, "cpu", MAX_LEN)
+
+
+def _find(d: dict, prefix: str) -> dict:
+    """The first step (depth first) of a plan's description whose name starts with `prefix`."""
+    for s in d["steps"] if "steps" in d else d.get("subs", ()):
+        if s["name"].startswith(prefix):
+            return s
+        got = _find(s, prefix) if s.get("subs") else None
+        if got is not None:
+            return got
+    return None
+
+
+def _decode(rt, tokens):
+    st = rt.new_state(MAX_LEN)
+    rows = []
+    for t in tokens:
+        rows.append(rt.decode(int(t), st)["logits"][0].clone())
+        st.length += 1
+    return st, torch.stack(rows)
+
+
+def test_the_forward_as_sites():
+    cfg, _, model, rt = build()
+    assert len(model.sites) == 2 * cfg.num_hidden_layers and model.block_rows == 32 and model.chunk_rows == D.CHUNK_ROWS
+    kinds = [type(s.op).__name__ for s in model.sites]
+    assert kinds == ["MixGDN", "DenseMLP", "MixGDN", "MoE", "MixGDN", "MoE", "AttnMLA", "MoE"], kinds
+    names = [n for d in model.state_decls(MAX_LEN) for n in d.names()]
+    assert names == ["gdn.S.0", "gdn.conv.0", "gdn.S.1", "gdn.conv.1", "gdn.S.2", "gdn.conv.2", "lat.3"], names
+    decl = model.sites[0].op.state(MAX_LEN)
+    assert decl.sections[0].shape == (1, 2, 32, 32) and decl.sections[1].shape == (1, 3 * 64, 3)
+    assert model.sites[6].op.state(MAX_LEN).views[0].shape == ("rows", 32 + 16)
+    digests = {}
+    for regime in ("row", "block", "chunk"):
+        pl = P.compile(model, regime)
+        d = pl.describe()
+        core = _find(d, "mix.gdn.core/")
+        assert {k: core["scalars"][k] for k in ("decay", "gate", "lower", "beta_dtype", "commit")} == {
+            "decay": "channel", "gate": "bounded", "lower": "-5.0", "beta_dtype": "torch.bfloat16", "commit": "parked"}
+        mla = _find(d, "attn.mla.core/")["scalars"]
+        assert mla["kind"] == "full" and mla["gate_form"] == "head" and mla["q"] == "direct" and not mla["post_norm"]
+        route = _find(d, "route.topk.select/")["scalars"]
+        assert route["groups"] == [4, 2, 2] and route["logits_dtype"] == "torch.float32" and route["eps"] == "1e-20"
+        digests[regime] = pl.digest()
+    _, _, again, _ = build()
+    assert {r: P.compile(again, r).digest() for r in digests} == digests, "the plans' digests reproduce"
+    assert rt.parkers and not rt.commit_graph, "KDA's parked commit, run eagerly"
+    clamps = [s.op.experts.clamp for s in model.sites if type(s.op).__name__ == "MoE"]
+    assert clamps == [None, (4.0625, 4.0), (4.0625, 4.0)], clamps
+    return f"{len(model.sites)} sites; digests {', '.join(f'{r} {d[:8]}' for r, d in digests.items())}"
+
+
+def test_release_tensors_in_the_packs_form():
+    cfg = config_from_dict(TINY)
+    T = release_tensors(cfg)
+    L = D.host_loaded(cfg, T)
+    a = "layers.0.attention."
+    assert torch.equal(L.W[a + "qkv_proj.weight"], torch.cat([T[f"model.{a}{s}_proj.weight"] for s in "qkv"]))
+    assert torch.equal(L.W[a + "conv1d.weight"], torch.cat([T[f"model.{a}{s}_conv1d.weight"] for s in "qkv"]))
+    b = L.experts[2]
+    I = cfg.moe_intermediate_size
+    for e in (0, 5):
+        m = f"model.layers.2.mlp.experts.{e}."
+        assert torch.equal(b.w13[e, :I], T[m + "gate_proj.weight"]) and torch.equal(b.w13[e, I:], T[m + "up_proj.weight"])
+        assert torch.equal(b.w2[e], T[m + "down_proj.weight"])
+    assert sorted(L.experts) == [1, 2, 3] and L.W["lm_head.weight"] is T["lm_head.weight"]
+    assert L.W["layers.3.attention.kv_b_proj.weight"] is T["model.layers.3.attention.kv_b_proj.weight"]
+    f = D.host_loaded(cfg, T, dtype=torch.float32)
+    assert f.W[a + "qkv_proj.weight"].dtype == torch.float32 and torch.equal(
+        f.W[a + "qkv_proj.weight"].to(torch.bfloat16), L.W[a + "qkv_proj.weight"]), "bf16 -> fp32 is exact"
+    one = {k: v for k, v in T.items() if ".layers.1." in k}
+    assert sorted(D.host_loaded(cfg, one).experts) == [1], "a subset of whole layers"
+    for drop, needle in (("model.layers.0.attention.k_proj.weight", "2 of q, k and v"),
+                         ("model.layers.2.mlp.experts.3.up_proj.weight", "layer 2: 8 of 8 experts")):
+        try:
+            D.host_loaded(cfg, {k: v for k, v in T.items() if k != drop})
+        except ValueError as e:
+            assert needle in str(e), (needle, str(e))
+        else:
+            raise AssertionError(f"{drop} missing and nothing stopped")
+    return f"{len(L.W)} tensors, {len(L.experts)} banks of {cfg.num_experts}"
+
+
+def test_the_self_check_and_twins():
+    cfg, _, model, rt = build()
+    r = self_check(rt, PROMPT, log=lambda *a: None)
+    assert r["ok"], r
+    st, rows = _decode(rt, PROMPT)
+    pst = rt.new_state(MAX_LEN)
+    lg = rt.prompt(pst, PROMPT, head="all")
+    assert torch.equal(lg.float(), rows), "the prompt pass's rows are the decode steps'"
+    for k in pst.names():
+        assert torch.equal(pst[k], st[k]), k
+    # a verified chain, its first rows committed (KDA parks them), then decoded: plain decode's rows
+    toks = [11, 23, 5, 48, 30, 2]
+    _, want = _decode(rt, PROMPT + toks + [19, 44])
+    vst = rt.new_state(MAX_LEN)
+    rt.prompt(vst, PROMPT)
+    out = rt.verify(toks, list(range(-1, len(toks) - 1)), vst)["logits"][:len(toks)]
+    assert torch.equal(out, want[len(PROMPT):len(PROMPT) + len(toks)]), "a chain block's rows are the decode steps'"
+    rt.commit(vst, [0, 1, 2, 3])
+    assert rt.parked(vst), "the commit parked KDA's rows"
+    got = []
+    for t in toks[4:] + [19, 44]:
+        got.append(rt.decode(t, vst)["logits"][0].clone())
+        vst.length += 1
+    assert torch.equal(torch.stack(got), want[len(PROMPT) + 4:]), "commit then decode is plain decode"
+    rt.flush(vst)
+    assert not rt.parked(vst)
+    return f"self-check ok ({len(r['cases'])} cases, {r['rows']} rows); prompt = decode; commit then decode = decode"
+
+
+def test_the_fp32_form():
+    cfg, loaded, model, rt = build(torch.float32)
+    gdn = model.sites[0].op
+    assert gdn.norm.rows is D.gated_rows and gdn.beta_dtype == torch.float32 and "beta_dtype" not in gdn._options()
+    _, _, b16, _ = build()
+    assert b16.sites[0].op.norm.rows is None, "bf16 takes the shared bf16 reference"
+    st = rt.new_state(MAX_LEN)
+    lg = rt.prompt(st, PROMPT, head="all")
+    assert all(st[k].dtype == torch.float32 for k in st.names()) and lg.dtype == torch.float32
+    rb = rt.row_buffers(1)
+    assert rb["hidden"].dtype == torch.float32
+    st2 = rt.new_state(MAX_LEN)
+    assert torch.equal(rt.prompt(st2, PROMPT, head="all"), lg), "deterministic"
+    o = torch.randn(3, 32, dtype=torch.float32) * 3
+    z = torch.randn(3, 32, dtype=torch.float32)
+    w = torch.randn(32) * 0.1 + 1
+    ref = (o * torch.rsqrt(o.pow(2).mean(-1, keepdim=True) + 1e-6) * w * torch.sigmoid(z))
+    assert torch.allclose(D.gated_rows(o, z, w, 1e-6, True), ref, rtol=1e-6, atol=0), "no bf16 rounding in fp32"
+    return f"fp32 prompt of {len(PROMPT)} rows, every section fp32"
+
+
+def test_the_clamp():
+    from tools import clamp_threshold as CT
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "e0.json")
+        CT.main(["--limits", ",".join(str(x) for x in D.GATE_LIMITS), "--json", path])
+        res = json.load(open(path))
+    assert {r["L"]: r["g_star"] for r in res["limits"]} == D.GATE_LIMITS, res["limits"]
+    assert all(r["verdict"] == "threshold" for r in res["limits"])
+    g = torch.arange(1 << 16, dtype=torch.int32).to(torch.int16).view(torch.bfloat16).float()
+    g = g[g.isfinite()]                                      # silu(-inf) is NaN on both sides
+    u = torch.ones_like(g)
+    for L, gs in D.GATE_LIMITS.items():
+        a = D.act(g, u, torch.bfloat16, gs, L)
+        b = ((g / (1.0 + torch.exp(-g))).to(torch.bfloat16).float().clamp(max=L) * u).to(torch.bfloat16).float()
+        assert torch.equal(a, b), f"L={L}: the gate limit is the clamp after the activation in bf16"
+        x = torch.linspace(-12, 12, 4001)
+        f = D.act(x, x, torch.float32, gs, L)
+        assert torch.equal(f, torch.nn.functional.silu(x).clamp(max=L) * x.clamp(-L, L)), f"L={L}: fp32's definition"
+        assert (f.amax() > 0) and (torch.nn.functional.silu(x) > L).any()
+    cfg, loaded, model, rt = build(gain=6.0)
+    moe = model.sites[5].op                                   # layer 2: routed 4, shared 5
+    x = torch.randn(9, cfg.hidden_size).to(torch.bfloat16) * 4
+    step = moe.bind("block", None)[0]
+    rows = torch.cat([step(None, x[i:i + 1]) for i in range(x.shape[0])])
+    assert torch.equal(step(None, x), rows), "a block's rows are its one-row calls'"
+    return f"{len(D.GATE_LIMITS)} limits, {g.numel()} bf16 gate values"
+
+
+def test_capabilities_and_the_device():
+    from engine.methods.serving import build as B
+    cfg, loaded, model, rt = build()
+    c = D.CAPS
+    assert (c.caches, c.side_slots, c.shadow, c.joint_verify, c.side_lane, c.joint_plain, c.chat_first, c.head_mark,
+            c.prompt_rows, c.reread_end) == (True, True, False, False, False, False, False, False, False, False)
+    assert c.conductor == {"notes": False} and c.anchor_grid == model.chunk_rows and D.PREFILL_TOK_S is None
+    fam = B.Family(label="lingsante", model_id="lingsante-3.1-air-vl", caps=c, manifest=lambda: None,
+                   load=lambda *a: None, describe=lambda *a: model)
+    B.check_caps(fam, rt, arch_side_slots=True)
+    try:
+        D.Parts(cfg, loaded, device="cuda")
+    except NotImplementedError as e:
+        assert "ENG-601" in str(e) and "k_gdn_kc" in str(e)
+    else:
+        raise AssertionError("a CUDA device bound kernels that do not exist")
+    return "capabilities hold; CUDA refused until ENG-601"
+
+
+if __name__ == "__main__":
+    from scriptmode import run
+    run(globals())

@@ -1,0 +1,368 @@
+"""LingSante-3.1-air-VL's text model as a description (ENG-595; design D2, 3.6): its layers as library ops, the
+whole forward as sites. Run on the host, the description is the model's torch reference; there is no other reference
+file, no engine and no serving module.
+
+    describe(cfg, loaded, device="cpu", max_len=32768, dtype=bf16, list_keys=LIST_KEYS) -> Model
+    Parts(cfg, loaded, ...)            the ops of one loaded model: a layer's `mixer`, `mlp`, the norms (`norm`,
+                                       `post_norm`), `embed`, `head`, `residual`
+    host_loaded(cfg, tensors, dtype=None) -> Loaded
+                                       the release's tensors (the BF16 VL checkpoint's names) in the pack's form, as
+                                       plain tensors: KDA's q, k and v projections and convolutions joined in that
+                                       order, each MoE layer's experts as one plain bank (`w13` [E, 2I, H] gate rows
+                                       first, `w2` [E, H, I]); `dtype`: every floating tensor cast to it (fp32: exact)
+    CAPS, PREFILL_TOK_S                what the generic serving object reads (path.md Part 2)
+    KERNELS                            the device's kernel groups, by op
+
+The forward, two sites a layer (the plain pre-norm shape): the embedding (`model.word_embeddings`, as stored), layer
+0's `input_layernorm` as the residual's begin; the attention site closed with the layer's `post_attention_layernorm`;
+the MLP site closed with the next layer's `input_layernorm` (after the last layer, `model.norm`); the head
+(`lm_head`), the pick.
+
+  - KDA (every layer but the MLA ones): `mix.gdn` with a decay a key channel (`dt_bias` one a channel, `A_log` one
+    a head), the gate bounded below by `kda_lower_bound`, the f and b gate rows read in fp32 (`Linear(f32=True)` over
+    `f_proj | b_proj`), beta rounded to the rows' dtype after its sigmoid, the parked commit, the output norm gated by
+    the sigmoid of `g_proj`; `qkv_proj | g_proj` is its q | k | v | z, `conv1d` the three short convolutions in q, k,
+    v order.
+  - MLA (every `layer_group_size`-th layer and any tail): `attn.mla`'s full kind, the query read directly
+    (`q_proj`), the latent normed (`kv_a_layernorm`) and its rotary part turned (interleaved pairs, `rope_theta`), kv_b
+    absorbed, one gate value a head (`g_proj`), no norm after `dense`, the softmax scale (nope + rope) ** -0.5.
+  - MLP: the first `first_k_dense_replace` layers a dense SwiGLU; then `mlp.moe`: the router's fp32 scores (sigmoid,
+    unrounded logits), its bias for the choice in `n_group` groups of which `topk_group` stay (a group scoring its two
+    best), the top `num_experts_per_tok`, the chosen scores renormalised (1e-20) times `routed_scaling_factor`; the
+    experts, the combine, one shared expert, joined by an add. A layer with a SwiGLU limit clamps after the activation,
+    min(silu(g), L) * clamp(u, -L, L), for its routed experts (`Experts(clamp=(g*, L))`) and its shared one (`act=`).
+
+Every product, norm and sum computes in fp32 and rounds to the rows' dtype where the device's kernels round: in bf16
+(the served dtype) a row's bits are the kernels' arithmetic, a row at a time; in fp32 nothing rounds, which is the
+reference E1 holds to the vendor's fp32 model. The clamp's gate limit g* (E0, tools/clamp_threshold.py) stands for
+L only under bf16 rounding (bf16(silu(min(g, g*))) == min(bf16(silu(g)), L)); in fp32 the clamp is its definition.
+
+The host's kernel group is this file's (`host_rows`, `host_norm`, `host_rot`, `add_rms`, `gated_rows`, `pairs`) and
+Hy4-flash's references for the latent attention (engine/models/hy4_flash/kernels.py `mm_reference`,
+`mla_rows_reference`). The device's groups (`KERNELS`) bind with their kernels (ENG-601): until then a CUDA device
+is refused.
+"""
+
+from __future__ import annotations
+
+import types
+
+import torch
+import torch.nn.functional as F
+
+from engine.methods.formats.bf16 import Plain
+from engine.methods.ops.attn_mla import AttnMLA
+from engine.methods.ops.embed import Embed
+from engine.methods.ops.head import Head
+from engine.methods.ops.linear import Linear
+from engine.methods.ops.mix_gdn import MixGDN
+from engine.methods.ops.mlp_combine import Combine
+from engine.methods.ops.mlp_dense import DenseMLP
+from engine.methods.ops.mlp_moe import Experts, MoE
+from engine.methods.ops.pick import Pick
+from engine.methods.ops.residual_add import ResidualAdd
+from engine.methods.ops.route_topk import RouteTopK
+from engine.methods.passes.plan import Model, Site
+from engine.methods.serving.loader import Loaded
+from engine.models.adapter import Capabilities
+from engine.models.lingsante import names as N
+
+#: the most rows a block takes (the row kernels' own limit, ANC = 33; the cut's default)
+BLOCK_ROWS = 32
+#: a prompt chunk's rows, the caches' anchor grid; provisional until the box's prompt rate (WP13) says otherwise
+CHUNK_ROWS = 2048
+#: the latent attention's list width: a non-chain block's longest read (the load-time self-check's tree on its prompt)
+LIST_KEYS = 128
+#: host products, norms and the router take any row count
+ANY_ROWS = 1 << 30
+#: E0's gate limits (tools/clamp_threshold.py): for each SwiGLU limit L, the bf16 gate value g* with
+#: bf16(silu(min(g, g*))) == min(bf16(silu(g)), L) for every bf16 g
+GATE_LIMITS = {4.0: 4.0625, 5.0: 5.03125, 7.0: 7.0}
+
+CAPS = Capabilities(caches=True, side_slots=True, anchor_grid=CHUNK_ROWS, shadow=False, joint_verify=False,
+                    side_lane=False, joint_plain=False, conductor={"notes": False}, chat_first=False, head_mark=False,
+                    prompt_rows=False, reread_end=False)
+#: the measured prompt rate (WP13); None: the server's prior
+PREFILL_TOK_S = None
+
+#: the device's kernel groups (path.md Part 2): op -> (rows and blocks, a prompt chunk)
+KERNELS = {
+    "linear": ("tools/fn_kernels.dense to 32 rows", "tools/exl3_linear.exl3_matmul"),
+    "mix.gdn": ("tools/k_gdn_kc.py (the per-channel decay's row kernels)", "the same rows as a chain"),
+    "norm.gated": ("tools/fn_kernels.gated_norm", "the same"),
+    "attn.mla": ("engine/models/hy4_flash/kernels.py norm, rot, mm, mla_rows", "the same at T rows"),
+    "route.topk": ("engine/models/hy4_flash/kernels.py gemv, tools/k_route_groups.py", "the same"),
+    "mlp.experts": ("tools/k_moe_clamp.py (the bank's two launches, the clamp between)", "its grouped launches"),
+    "mlp.combine": ("tools/fn_kernels.moe_combine", "the same"),
+    "residual.add": ("engine/models/lfm2_moe/kernels.py add_rms", "the same"),
+}
+
+
+# ------------------------------------------------------------------ the host's kernel group
+def host_rows(x, w, out=None, f32=False):
+    """x [M, K] @ w [N, K]^T a row at a time (a CPU's library product may round a row by the rows beside it): both
+    widened to fp32 (a stored bf16 or fp16 weight exactly), summed in fp32, rounded to x's dtype (`f32`: kept)."""
+    wf = w.float()
+    if x.shape[0] == 0:
+        y = torch.empty(0, w.shape[0], dtype=torch.float32, device=x.device)
+    else:
+        y = torch.cat([F.linear(x[i:i + 1].float(), wf) for i in range(x.shape[0])])
+    y = y if f32 else y.to(x.dtype)
+    return y if out is None else out.copy_(y)
+
+
+def _norm_row(x, w, eps):
+    dt = x.dtype
+    xf = x.float()
+    n = (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)).to(dt)
+    return n if w is None else (w.float() * n.float()).to(dt)
+
+
+def host_norm(x, w, eps, out=None):
+    """The RMS norm of rows x [B, K], a row at a time: normalised in fp32 and rounded to x's dtype, times w, rounded
+    (upstream's RMSNorm: weight * normed.to(dtype)); `out` may be x itself."""
+    y = torch.cat([_norm_row(x[i:i + 1], w, eps) for i in range(x.shape[0])])
+    if out is None:
+        return y
+    out.copy_(y)
+    return out
+
+
+def host_rot(x, cos, sin, d0):
+    """The rotary on x [B, G, D] in place on interleaved pairs from channel d0 (cos, sin [B, pairs]), a row at a time
+    in fp32, rounded to x's dtype."""
+    n = cos.shape[1]
+    for m in range(x.shape[0]):
+        a, b = x[m, :, d0:d0 + 2 * n:2].float(), x[m, :, d0 + 1:d0 + 2 * n:2].float()
+        c, s = cos[m].float(), sin[m].float()
+        x[m, :, d0:d0 + 2 * n:2] = (a * c - b * s).to(x.dtype)
+        x[m, :, d0 + 1:d0 + 2 * n:2] = (b * c + a * s).to(x.dtype)
+
+
+def add_rms(h, d, w, eps, **kw):
+    """(h + d, its norm times w), a row at a time, in h's dtype (d None: no add)."""
+    if d is not None:
+        h = (h.float() + d.float()).to(h.dtype)
+    return h, host_norm(h, w, eps)
+
+
+def _gated_row(o, z, w, eps, sigmoid):
+    dt = o.dtype
+    v = o.float()
+    n = (v * torch.rsqrt(v.pow(2).mean(-1, keepdim=True) + eps)).to(dt)
+    y = (w.float() * n.float()).to(dt)
+    g = torch.sigmoid(z.float()) if sigmoid else F.silu(z.float())
+    return (y.float() * g).to(dt)
+
+
+def gated_rows(o, z, w, eps, sigmoid):
+    """`norm.gated`'s rows in o's dtype, a row at a time (its bf16 reference rounds to bf16 whatever the rows)."""
+    return torch.cat([_gated_row(o[i:i + 1], z[i:i + 1], w, eps, sigmoid) for i in range(o.shape[0])])
+
+
+def act(g, u, dtype, gate_max=None, up_lim=None):
+    """A SwiGLU's activation of fp32 gate and up values that hold `dtype`'s values: in bf16 the bank kernels'
+    roundings, bf16(bf16(silu(g)) u) with silu(g) = g / (1 + exp(-g)), the up clamped to [-up_lim, up_lim] and the
+    gate to at most gate_max before the SiLU; in fp32 nothing rounds and the clamp is its definition,
+    min(silu(g), up_lim) * clamp(u, -up_lim, up_lim). -> fp32."""
+    if up_lim is not None:
+        u = u.clamp(min=-up_lim, max=up_lim)
+    if dtype == torch.float32:
+        a = F.silu(g)
+        return (a if up_lim is None else a.clamp(max=up_lim)) * u
+    if up_lim is not None:
+        g = g.clamp(max=gate_max)
+    s = (g / (1.0 + torch.exp(-g))).to(dtype).float()
+    return (s * u).to(dtype).float()
+
+
+def pairs(n, ids, bank, gate_max=None, up_lim=None):
+    """Every (row, slot) pair through its plain expert, a pair at a time: the gate and up products rounded to the
+    rows' dtype, the activation (`act`, clamped when a limit is given), the down product -> yd [M S, H] fp32."""
+    M, S = ids.shape
+    I = bank.w13.shape[1] // 2
+    dt = n.dtype
+    out = []
+    for p, e in enumerate(ids.reshape(-1).tolist()):
+        xr = n[p // S].float()
+        w13 = bank.w13[e].float()
+        g = (w13[:I] @ xr).to(dt).float()
+        u = (w13[I:] @ xr).to(dt).float()
+        out.append(bank.w2[e].float() @ act(g, u, dt, gate_max, up_lim))
+    if not out:
+        return torch.empty(0, n.shape[1], dtype=torch.float32, device=n.device)
+    return torch.stack(out)
+
+
+def shared_act(up_lim=None, gate_max=None):
+    """`mlp.dense`'s act(gu, I) for a shared expert: `act` over its gate | up rows, in their dtype."""
+    def run(gu, I):
+        return act(gu[:, :I].float(), gu[:, I:].float(), gu.dtype, gate_max, up_lim).to(gu.dtype)
+    run.__qualname__ = f"lingsante.shared_act.{up_lim}"
+    return run
+
+
+def rope_inv(cfg):
+    """The latent rotary's frequencies, fp32 [rope / 2]: pair j turns by 1 / theta ** (2 j / rope) a position."""
+    dim = cfg.qk_rope_head_dim
+    return 1.0 / (cfg.rope_theta ** (torch.arange(0, dim, 2, dtype=torch.int64).float() / dim))
+
+
+def rope_table(cfg, max_len: int, dtype=torch.bfloat16):
+    """cos, sin [positions, rope / 2] of the latent's rotary, each in fp32 then rounded to `dtype`."""
+    inv = rope_inv(cfg)
+    f = torch.arange(max_len, dtype=torch.float32)[:, None] * inv[None, :]
+    return f.cos().to(dtype), f.sin().to(dtype)
+
+
+# ------------------------------------------------------------------ the release's tensors in the pack's form
+def host_loaded(cfg, tensors, dtype=None) -> Loaded:
+    """`tensors`: release key -> tensor (any subset of whole layers; `model.word_embeddings`, `model.norm` and
+    `lm_head` where present). -> Loaded with W by the pack's canonical names (a projection's as base + ".weight"),
+    no cuts, and each present MoE layer's experts as a plain bank."""
+    def cast(t):
+        return t.to(dtype) if dtype is not None and t.is_floating_point() else t
+    bases = {b for b, _, _ in N.projections(cfg, experts=False)}
+    W, fused, banks = {}, {}, {}
+    for key, holder, rows in N.release(cfg):
+        if key not in tensors:
+            continue
+        t = tensors[key]
+        m = N.EXPERT_RE.match(N.canonical(key))
+        if m:
+            li, e, w = int(m.group(1)), int(m.group(2)), m.group(3)
+            banks.setdefault(li, {}).setdefault(e, {})[w] = cast(t)
+            continue
+        name = holder + ".weight" if holder in bases else holder
+        if rows is None:
+            W[name] = cast(t)
+        else:
+            fused.setdefault(name, {})[rows[0]] = cast(t)
+    for name, parts in fused.items():
+        if len(parts) != len(N.STREAMS):
+            raise ValueError(f"{name}: {len(parts)} of q, k and v present")
+        W[name] = torch.cat([parts[a] for a in sorted(parts)])
+    experts = {}
+    for li, by in banks.items():
+        if sorted(by) != list(range(cfg.num_experts)) or any(len(v) != 3 for v in by.values()):
+            raise ValueError(f"layer {li}: {len(by)} of {cfg.num_experts} experts, each gate, up and down")
+        w13 = torch.stack([torch.cat([by[e]["gate_proj"], by[e]["up_proj"]]) for e in range(cfg.num_experts)])
+        w2 = torch.stack([by[e]["down_proj"] for e in range(cfg.num_experts)])
+        experts[li] = types.SimpleNamespace(w13=w13, w2=w2, E=cfg.num_experts)
+    return Loaded(idx=None, W=W, cuts={}, experts=experts)
+
+
+# ------------------------------------------------------------------ the ops
+class Parts:
+    """The ops of one loaded model (`loaded`: W by canonical names, the cuts of padded projections, each MoE layer's
+    experts), on `device`, in `dtype`, for sequences of up to `max_len` rows."""
+
+    def __init__(self, cfg, loaded, device="cpu", max_len: int = 32768, dtype=torch.bfloat16,
+                 list_keys: int = LIST_KEYS):
+        self.device = torch.device(device)
+        if self.device.type == "cuda":
+            raise NotImplementedError("LingSante on a device takes the kernel groups KERNELS names, which land with "
+                                      "their kernels (ENG-601: tools/k_gdn_kc.py, tools/k_route_groups.py, "
+                                      "tools/k_moe_clamp.py); the description binds on a host until then")
+        self.cfg, self.W, self.experts, self.dtype = cfg, loaded.W, loaded.experts, dtype
+        self.cuts, self.list_keys = loaded.cuts, int(list_keys)
+        self.fmts = [Plain(rows=host_rows, rows_max=ANY_ROWS, cuts=self.cuts or None)]
+        self.cos, self.sin = rope_table(cfg, max_len, dtype)
+        from engine.models.hy4_flash import kernels as K
+        self.mla_g = types.SimpleNamespace(norm=host_norm, rot=host_rot, mm=K.mm_reference, rows=K.mla_rows_reference)
+
+    @staticmethod
+    def pre(li: int) -> str:
+        return f"layers.{li}."
+
+    def linear(self, name: str, parts: tuple = (), f32: bool = False) -> Linear:
+        """`name`'s weight, or its parts' products side by side (the pack stores them apart)."""
+        if not parts:
+            return Linear(self.W[name + ".weight"], self.fmts, label=name, f32=f32)
+        p = name.rsplit(".", 1)[0] + "."
+        return Linear(None, self.fmts, parts=[self.W[p + q + ".weight"] for q in parts], label=name, f32=f32)
+
+    def embed(self) -> Embed:
+        return Embed(self.W["word_embeddings.weight"])
+
+    def head(self) -> Head:
+        return Head(self.W["lm_head.weight"], self.fmts)
+
+    def residual(self) -> ResidualAdd:
+        return ResidualAdd(add_rms, self.cfg.rms_norm_eps)
+
+    def kda(self, li: int) -> MixGDN:
+        c, a = self.cfg, self.pre(li) + "attention."
+        W, H, D = self.W, c.num_attention_heads, c.head_dim
+        fp32 = self.dtype == torch.float32
+        return MixGDN(li, self.linear(a + "qkvz", ("qkv_proj", "g_proj")), self.linear(a + "fb", ("f_proj", "b_proj"),
+                                                                                       f32=True),
+                      self.linear(a + "o_proj"), W[a + "conv1d.weight"], W[a + "A_log"], W[a + "dt_bias"],
+                      W[a + "o_norm.weight"], H, H, D, D, c.rms_norm_eps, sigmoid_gate=True, dtype=self.dtype,
+                      decay="channel", gate="bounded", lower=c.kda_lower_bound, beta_dtype=self.dtype,
+                      commit="parked", norm_rows=gated_rows if fp32 else None)
+
+    def mla(self, li: int) -> AttnMLA:
+        c, a = self.cfg, self.pre(li) + "attention."
+        return AttnMLA(li, "full", self.linear(a + "g_proj"), None, None, self.linear(a + "q_proj"),
+                       self.linear(a + "kv_a_proj_with_mqa"), self.W[a + "kv_a_layernorm.weight"],
+                       self.linear(a + "dense"), None, c.num_attention_heads, c.qk_head_dim, c.qk_nope_head_dim,
+                       c.qk_rope_head_dim, c.v_head_dim, c.kv_lora_rank, c.rms_norm_eps, self.mla_g, dtype=self.dtype,
+                       kv_b=self.W[a + "kv_b_proj.weight"], rope_table=(self.cos, self.sin), gate_form="head",
+                       list_keys=self.list_keys)
+
+    def mixer(self, li: int):
+        return self.mla(li) if self.cfg.is_mla(li) else self.kda(li)
+
+    def router(self, li: int) -> RouteTopK:
+        c, m = self.cfg, self.pre(li) + "mlp."
+        bias = self.W[m + "gate.expert_bias"].float().contiguous()
+        rt = RouteTopK(None, logits=self.linear(m + "gate", f32=True), k=c.num_experts_per_tok, rule="sigmoid",
+                       bias=bias, renorm=True, scale=c.routed_scaling_factor, eps=1e-20, score_dtype=torch.float32,
+                       groups=(c.n_group, c.topk_group, 2), logits_dtype=torch.float32, label=m + "router")
+        sel = (lambda logits: rt.reference(None, logits))
+        sel.__qualname__ = "route_topk.reference"
+        rt.select = sel
+        return rt
+
+    def moe(self, li: int) -> MoE:
+        c, m = self.cfg, self.pre(li) + "mlp."
+        Lr, Ls = c.expert_limits[li], c.shared_limits[li]
+        clamp = (GATE_LIMITS[Lr], Lr) if Lr else None
+        s = m + "shared_experts."
+        shared = DenseMLP(self.linear(s + "down_proj"), c.shared_intermediate_size,
+                          gate_up=self.linear(s + "gate_up", ("gate_proj", "up_proj")),
+                          act=shared_act(Ls, GATE_LIMITS[Ls]) if Ls else None, label=s + "mlp")
+        return MoE(self.router(li), Experts(self.experts[li], rows=pairs, chunk=pairs, clamp=clamp),
+                   Combine(dtype=self.dtype), shared=shared, label=m + "moe")
+
+    def dense(self, li: int) -> DenseMLP:
+        c, m = self.cfg, self.pre(li) + "mlp."
+        return DenseMLP(self.linear(m + "down_proj"), c.intermediate_size,
+                        gate_up=self.linear(m + "gate_up", ("gate_proj", "up_proj")), label=m + "mlp")
+
+    def mlp(self, li: int):
+        return self.dense(li) if self.cfg.is_dense(li) else self.moe(li)
+
+    def norm(self, li: int):
+        """The norm that opens layer li's attention (`input_layernorm`; past the last layer `model.norm`)."""
+        if li < self.cfg.num_hidden_layers:
+            return self.W[self.pre(li) + "input_layernorm.weight"]
+        return self.W["norm.weight"]
+
+    def post_norm(self, li: int):
+        """The norm that opens layer li's MLP."""
+        return self.W[self.pre(li) + "post_attention_layernorm.weight"]
+
+
+def describe(cfg, loaded, device="cpu", max_len: int = 32768, dtype=torch.bfloat16,
+             list_keys: int = LIST_KEYS) -> Model:
+    """The whole forward of a loaded model as sites."""
+    P = Parts(cfg, loaded, device=device, max_len=max_len, dtype=dtype, list_keys=list_keys)
+    sites = []
+    for li in range(cfg.num_hidden_layers):
+        sites.append(Site(P.mixer(li), close={"next_norm": P.post_norm(li)}))
+        sites.append(Site(P.mlp(li), close={"next_norm": P.norm(li + 1)}))
+    return Model(embed=P.embed(), residual=P.residual(), sites=sites, head=P.head(), pick=Pick(),
+                 vocab=cfg.vocab_size, hidden=cfg.hidden_size, dtype=dtype, begin={"norm": P.norm(0)},
+                 block_rows=BLOCK_ROWS, chunk_rows=CHUNK_ROWS)
