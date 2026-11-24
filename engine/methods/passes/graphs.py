@@ -14,9 +14,10 @@ each family's decode, verify, joint and commit graph classes.
 A capture runs the pass twice on a side stream first (the kernels' first calls, the constants), then captures it
 under the capture lock on the set's stream (engine/models/graph_set.py, engine/capture_lock.py), as every family's
 graph classes do. The warm-ups write what the pass writes, so what they may write is kept before and put back after:
-each state's sections whole and its views' rows from the length on (`CAPTURE_ROWS` of them, the most a block or a
-capture writes past the length). A graph keeps the tensors it was captured with: the caller stages into the same row
-buffers and the states keep their tensors (a restore copies in place).
+each state's sections whole, its held buffers whole (a parked commit's rows and their count: a warm-up walks them in
+and zeroes the count, the replay must find them again) and its views' rows from the length on (`CAPTURE_ROWS` of them,
+the most a block or a capture writes past the length). A graph keeps the tensors it was captured with: the caller
+stages into the same row buffers and the states keep their tensors (a restore copies in place).
 """
 
 from __future__ import annotations
@@ -28,10 +29,12 @@ CAPTURE_ROWS = 64
 
 
 def saved(states, rows: int = CAPTURE_ROWS) -> list:
-    """What a capture's warm-ups may write, cloned: each state's sections whole, its views' rows from its length on."""
+    """What a capture's warm-ups may write, cloned: each state's sections and held buffers whole, its views' rows from
+    its length on."""
     out = []
     for st in states:
-        for t in st.sections().values():
+        held = st.held().values() if hasattr(st, "held") else ()
+        for t in list(st.sections().values()) + list(held):
             out.append((t, 0, 0, t.shape[0] if t.dim() else 0))
         L = st.length
         for _, t, ax in st.views():
