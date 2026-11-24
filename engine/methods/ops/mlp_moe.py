@@ -23,7 +23,8 @@ the clamp pair (gate_max, up_lim): the gate|up products clamped between the two 
 gate_max, the up to [-up_lim, up_lim]. A gate limit whose rounded SiLU is the up limit makes the pair the clamp after
 the activation, min(silu(gate), up_lim) (tools/clamp_threshold.py finds it). The pair is handed to the family's pair
 group as its last two arguments, `rows(n, ids, bank, gate_max, up_lim)` (and `chunk`); the shared kernels take no
-pair, so without the group it is refused.
+pair, so without the group it is refused. A bank's chunk takes the `rows` group, unless a `chunk` of its own is
+handed (one that is not `rows`: tools/k_moe_clamp.chunk, the pair on the shared prefill module's launches).
 """
 
 from __future__ import annotations
@@ -83,12 +84,17 @@ class Experts(Op):
         if pair is not None:
             # the pair group in the place the family's kernels take today; a shared kernel's place refuses it
             plain_chunk = regime == "chunk" and not _is_bank(bank)
-            grp = (self.chunk if plain_chunk else
+            # a bank's chunk takes a handed chunk= of its own (the pair on the shared prefill module's launches); a
+            # chunk= that is the row group, or none, keeps the place it had
+            bank_chunk = (regime == "chunk" and _is_bank(bank) and self.chunk is not None
+                          and self.chunk is not self.rows)
+            grp = (self.chunk if plain_chunk or bank_chunk else
                    None if _is_bank(bank) and regime == "chunk" and self.chunk is None else self.rows)
             if grp is None:
                 raise ValueError(f"a clamp pair {pair} takes the family's pair group, handed in (rows=, and chunk= "
                                  "for a chunk): the shared kernels clamp gate and up by one limit or not at all")
-            kind, props = ("chunk", Props(False, "G", False)) if plain_chunk else ("rows", Props(True, "R", False))
+            kind, props = (("chunk", Props(False, "G", False)) if plain_chunk else
+                           ("chunk", Props(True, "R", False)) if bank_chunk else ("rows", Props(True, "R", False)))
             return [Step(self.name, f"{self.name}/{regime}", lambda ctx, n, ids: grp(n, ids, bank, *pair), props,
                          launches=(kind,),
                          scalars={"bank": type(bank).__name__, "group_rows": self.group_rows, "clamp": self.clamp})]

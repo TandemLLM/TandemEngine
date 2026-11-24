@@ -17,6 +17,9 @@ layer kinds (KDA, gated MLA, a dense MLP, MoE layers with and without SwiGLU lim
   6  the capabilities hold against the runtime (engine/methods/serving/build.py `check_caps`); on a CUDA device the
      description computes in bf16 only (its kernels' dtype; the device group itself runs in
      tests/test_lingsante_device.py)                                 test_capabilities_and_the_device
+  7  on a device, a prompt chunk's experts in one grouped call: the shared fn_prefill_kernels.moe_grouped without a
+     limit, tools/k_moe_clamp.chunk with the layer's pair (host form, the binding only)
+                                                       test_the_device_binds_a_chunk_of_experts_in_one_grouped_call
 
 The E1 proof (the description in fp32 against the vendor's model) runs outside the repository (it needs the vendor's
 code). CPU, no Triton. Run: python tests/test_lingsante_describe.py
@@ -289,6 +292,49 @@ def test_capabilities_and_the_device():
         raise AssertionError("an fp32 description bound on a device whose kernels compute in bf16")
     assert {"mix.gdn", "route.topk", "mlp.experts", "attn.mla"} <= set(D.KERNELS)
     return "capabilities hold; a device takes bf16 only"
+
+
+def test_the_device_binds_a_chunk_of_experts_in_one_grouped_call():
+    """Round 4 P1 (host form): the device description's experts. An EXL3 bank's rows and blocks on
+    tools/k_moe_clamp.pairs; its prompt chunk in one grouped call: a layer without a limit on the shared
+    fn_prefill_kernels.moe_grouped (chunk=None, the op's bank branch), a layer with one on tools/k_moe_clamp.chunk with
+    its pair; plain experts on `pairs` everywhere, the host's description as before. The device's own pieces (the
+    router's kernel) are stood in: only the experts' binding is read here."""
+    import types
+    from tools import fn_kernels as FK
+    from tools import k_moe_clamp as KM
+    cfg, loaded, model, _ = build()
+    host = [s.op.experts for s in model.sites if type(s.op).__name__ == "MoE"]
+    assert all(e.rows is D.pairs and e.chunk is D.pairs for e in host), "the host: `pairs` for rows and chunks"
+    lim = {li: cfg.expert_limits[li] for li in range(cfg.num_hidden_layers) if not cfg.is_dense(li)}
+    assert sorted(set(bool(v) for v in lim.values())) == [False, True], f"layers with and without a limit: {lim}"
+    hp = D.Parts(cfg, loaded, "cpu", MAX_LEN)
+    bare = object.__new__(FK.MoEBank)
+    holder = types.SimpleNamespace(bank=lambda device: bare)       # the pack's holder (lfm2_moe/load.py ExpertsEXL3)
+
+    def device_parts(experts):
+        p = object.__new__(D.Parts)
+        p.__dict__.update(hp.__dict__)
+        p.cuda, p.router, p.experts = True, hp.router, experts
+        return p
+    for form in (holder, bare):
+        p = device_parts({li: form for li in lim})
+        for li, L in lim.items():
+            ex = p.moe(li).experts
+            assert ex.bank is bare and ex.rows is KM.pairs, (li, ex.rows)
+            if L:
+                assert ex.chunk is KM.chunk and ex.clamp == (D.GATE_LIMITS[L], L), (li, ex.chunk, ex.clamp)
+                kind = "chunk"
+            else:
+                assert ex.chunk is None and ex.clamp is None, (li, ex.chunk, ex.clamp)
+                kind = "fn_prefill_kernels.moe_grouped"
+            assert ex.bind("chunk")[0].describe()["launches"] == [kind], (li, ex.bind("chunk")[0].describe())
+            for regime in ("row", "block"):
+                assert ex.bind(regime)[0].describe()["launches"] == ["rows"], (li, regime)
+    plain = device_parts(loaded.experts)
+    assert all(plain.moe(li).experts.chunk is D.pairs and plain.moe(li).experts.rows is D.pairs for li in lim)
+    return (f"{len(lim)} MoE layers: a chunk in one grouped call (moe_grouped, or k_moe_clamp.chunk with the pair); "
+            "plain experts and the host as before")
 
 
 if __name__ == "__main__":

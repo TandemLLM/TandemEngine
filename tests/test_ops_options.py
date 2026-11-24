@@ -15,7 +15,8 @@
      score negative; ties to the lower id; fp32 logits keep an order bf16 would tie; M rows are M one-row calls
   5  `Experts`' clamp pair: handed to the family's pair group as its last two arguments; M rows are M one-row calls;
      with E0's gate limits (tools/clamp_threshold.py) it is the clamp after the activation on every bf16 gate value
-     and on every pair; refused where only a shared kernel would take it; one limit as before
+     and on every pair; refused where only a shared kernel would take it; one limit as before; a bank's chunk takes
+     a handed chunk= of its own (its rows and blocks the row group; a chunk= that is the row group as before)
 
 Run: python tests/test_ops_options.py
 """
@@ -542,6 +543,26 @@ def test_the_clamp_pair():
         else:
             raise AssertionError(f"a pair bound with {kw} in the {regime} regime")
     assert callable(Experts(bare, rows=grp, chunk=grp, clamp=(4.0625, 4.0)).bind("chunk")[0].fn), "a bank's chunk"
+    # a bank's chunk takes a handed chunk= of its own (round 4 P1, tools/k_moe_clamp.chunk), the pair as its last two
+    # arguments; its rows and blocks stay on the row group; a chunk= that is the row group keeps the step it had
+    got = []
+
+    def own(n, ids_, bank_, gate_max, up_lim):
+        got.append(("chunk", bank_ is bare, gate_max, up_lim))
+        return n
+
+    def row_grp(n, ids_, bank_, gate_max, up_lim):
+        got.append(("rows", bank_ is bare, gate_max, up_lim))
+        return n
+    ex = Experts(bare, rows=row_grp, chunk=own, clamp=(4.0625, 4.0))
+    st = ex.bind("chunk")[0]
+    st(None, x, ids)
+    for regime in ("row", "block"):
+        ex.bind(regime)[0](None, x[:1], ids[:1])
+    assert got == [("chunk", True, 4.0625, 4.0), ("rows", True, 4.0625, 4.0), ("rows", True, 4.0625, 4.0)], got
+    d_own, d_same = st.describe(), Experts(bare, rows=row_grp, chunk=row_grp, clamp=(4.0625, 4.0)).bind("chunk")[0].describe()
+    assert d_own["launches"] == ["chunk"] and d_same["launches"] == ["rows"], (d_own["launches"], d_same["launches"])
+    assert d_own["props"] == d_same["props"] and d_own["props"]["cut"] == "R", (d_own["props"], d_same["props"])
     sc = Experts(bank, rows=grp, clamp=(4.0625, 4.0)).bind("row")[0].describe()["scalars"]
     assert sc["clamp"] == ["4.0625", "4.0"] and Experts(bank, rows=grp).bind("row")[0].describe()["scalars"][
         "clamp"] is None

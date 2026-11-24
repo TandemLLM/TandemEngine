@@ -14,8 +14,14 @@ makes it min(silu(gate), up_lim) clamp(up, -up_lim, up_lim) under those rounding
                                             an expert's tiles decoded once for up to MOE_GR of its pairs, in slices
                                             of SUB rows; a pair's bits are its own either way
 
+    chunk(n, ids, bank, gate_max=None, up_lim=None) -> yd [M S, H] fp32
+
+A prompt chunk in one call on the shared prefill module's launches (fn_prefill_kernels.moe_grouped's body), the same
+clamp pair between its gate|up and down GEMMs: `mlp.experts`' `chunk(n, ids, bank, gate_max, up_lim)` for a bank with
+a clamp pair (ENG-605 round 4, P1). Without a limit it is moe_grouped's launches; with one limit for both, its clamp.
+
 Never `moe_experts`' staged path: with FN_MOE_AS 2 it writes no gate|up buffer to clamp. The bank kernels run only
-where fn_kernels builds inline; `pairs` refuses elsewhere.
+where fn_kernels builds inline; `pairs` refuses elsewhere, as `chunk` does where fn_prefill_kernels does not.
 
 `pairs_reference`: the same contract in torch over the bank's dequantised matrices (fn_prefill_kernels'
 `moe_grouped_reference` with the two limits), any device.
@@ -73,6 +79,56 @@ def pairs(n: torch.Tensor, ids: torch.Tensor, bank, gate_max=None, up_lim=None) 
         return _pairs(mod, FK, z, ids, bank, gate_max, up_lim, grouped=False)
     return torch.cat([_pairs(mod, FK, z[i:i + SUB], ids[i:i + SUB], bank, gate_max, up_lim, grouped=True)
                       for i in range(0, M, SUB)])
+
+
+#: the rows an item of the prefill module's group GEMM takes in `chunk`: `mlp.experts`' group_rows default, the
+#: rows its bank branch hands fn_prefill_kernels.moe_grouped
+CHUNK_ITEM_ROWS = 64
+
+
+def chunk(n: torch.Tensor, ids: torch.Tensor, bank, gate_max=None, up_lim=None, rows: int = CHUNK_ITEM_ROWS) -> torch.Tensor:
+    """A prompt chunk's pairs on the shared prefill module's launches (fn_prefill_kernels.moe_grouped's body: the
+    pairs grouped by expert on the device, `pre_pair_rot`, the gate|up group GEMM, `pre_pair_silu_rot`, the down group
+    GEMM to each pair's own place), the bf16 gate|up buffer clamped in place between the two GEMMs by the pair: the
+    gate to at most `gate_max`, the up to [-up_lim, up_lim] -> yd [M S, H] fp32, unweighted, in the pairs' order.
+    No limit: moe_grouped's launches without a clamp; one limit for both: its `clamp`. Runs only where
+    fn_prefill_kernels builds inline; elsewhere it refuses (the host takes pairs_reference), never a fallback."""
+    from tools import fn_prefill_kernels as PK
+    from tools import gpu as _gpu
+    if not _gpu.profile(n.device).inline("fn_prefill_kernels"):
+        raise ValueError("the clamp pair's chunk runs on the prefill module's inline kernels (a device that builds "
+                         "fn_prefill_kernels inline); the host takes pairs_reference")
+    x = n.contiguous()
+    M, S = ids.shape
+    P = M * S
+    mod = PK._module()
+    g = PK.group_plan(ids.reshape(-1), bank.n, rows)
+    R, prow = g["R"], g["prow"]
+    row = torch.div(g["order"], S, rounding_mode="floor").to(torch.int32)
+    kbmax = bank.ks[-1]
+    xh = torch.empty(2, R, bank.H, dtype=torch.float16, device=x.device)
+    if PK.ROT_ROWS:
+        prow_o = torch.empty_like(prow)
+        prow_o.index_copy_(0, g["order"], prow)
+        row_o = torch.arange(M, dtype=torch.int32, device=x.device).repeat_interleave(S)
+        mod.pre_pair_rot(x, row_o, ids.reshape(-1).to(torch.int32).contiguous(), prow_o, bank.tr, bank.kb, bank.su,
+                         bank.sv, 0, xh)
+    else:
+        mod.pre_pair_rot(x, row, g["eid"], prow, bank.tr, bank.kb, bank.su, bank.sv, 0, xh)
+    ygu = torch.empty(R, 2 * bank.I, dtype=torch.bfloat16, device=x.device)
+    mod.pre_group_gemm(xh, g["cnt"], g["pstart"], g["iend"], bank.tr, bank.kb, bank.su, bank.sv, 0, bank.I, ygu, None,
+                       g["items"], rows // 16, kbmax)
+    clamp_gu(ygu.view(R, 2, bank.I), gate_max, up_lim)
+    del xh
+    xd = torch.empty(1, R, bank.I, dtype=torch.float16, device=x.device)
+    mod.pre_pair_silu_rot(ygu, g["eid"], prow, bank.tr, bank.kb, bank.su, bank.sv, xd)
+    del ygu
+    dst = torch.empty(R, dtype=torch.int32, device=x.device)
+    dst.index_copy_(0, prow.long(), g["order"].to(torch.int32))
+    yd = torch.empty(P, bank.H, dtype=torch.float32, device=x.device)
+    mod.pre_group_gemm(xd, g["cnt"], g["pstart"], g["iend"], bank.tr, bank.kb, bank.su, bank.sv, 2, bank.H, yd, dst,
+                       g["items"], rows // 16, kbmax)
+    return yd
 
 
 def pairs_reference(n: torch.Tensor, ids: torch.Tensor, bank, gate_max=None, up_lim=None) -> torch.Tensor:

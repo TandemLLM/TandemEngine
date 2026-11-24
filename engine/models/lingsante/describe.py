@@ -51,8 +51,10 @@ Hy4-flash's references for the latent attention (engine/models/hy4_flash/kernels
     output norm on tools/fn_kernels.gated_norm
   - the latent attention on Hy4-flash's `norm`, `rot`, `mm` and `mla_rows`
   - the router's fp32 scores on `gemv`, the grouped choice on tools/k_route_groups
-  - an EXL3 bank's experts on tools/k_moe_clamp.pairs (its two launches, the clamp between where the layer has one),
-    plain experts (a random test model's) on `pairs`; the combine on tools/fn_kernels.moe_combine
+  - an EXL3 bank's experts on tools/k_moe_clamp.pairs (its two launches, the clamp between where the layer has one);
+    a prompt chunk in one grouped call on the shared tools/fn_prefill_kernels.moe_grouped, a layer with a limit on
+    tools/k_moe_clamp.chunk (the same launches, the clamp between); plain experts (a random test model's) on `pairs`;
+    the combine on tools/fn_kernels.moe_combine
   - the norms and the residual seam on LFM2.5's `add_rms`
 """
 
@@ -111,7 +113,9 @@ KERNELS = {
     "norm.gated": ("tools/fn_kernels.gated_norm", "the same"),
     "attn.mla": ("engine/models/hy4_flash/kernels.py norm, rot, mm, mla_rows", "the same at T rows"),
     "route.topk": ("engine/models/hy4_flash/kernels.py gemv, tools/k_route_groups.py", "the same"),
-    "mlp.experts": ("tools/k_moe_clamp.py (the bank's two launches, the clamp between)", "its grouped launches"),
+    "mlp.experts": ("tools/k_moe_clamp.py (the bank's two launches, the clamp between)",
+                    "tools/fn_prefill_kernels.moe_grouped, one call a chunk; a layer with a limit tools/k_moe_clamp.chunk "
+                    "(the same launches, the clamp between)"),
     "linear (as stored)": ("engine/models/hy4_flash/kernels.py gemv", "the same"),
     "mlp.combine": ("tools/fn_kernels.moe_combine", "the same"),
     "residual.add": ("engine/models/lfm2_moe/kernels.py add_rms", "the same"),
@@ -403,16 +407,17 @@ class Parts:
         shared = DenseMLP(self.linear(s + "down_proj"), c.shared_intermediate_size,
                           gate_up=self.linear(s + "gate_up", ("gate_proj", "up_proj")),
                           act=shared_act(Ls, GATE_LIMITS[Ls]) if Ls else None, label=s + "mlp")
-        bank, rows = self.experts[li], pairs
-        if self.cuda and hasattr(bank, "bank"):
-            from tools import k_moe_clamp as KM
-            bank, rows = bank.bank(self.device), KM.pairs
-        elif self.cuda:
+        bank, rows, chunk = self.experts[li], pairs, pairs
+        if self.cuda:
             from tools import fn_kernels as FK
+            if hasattr(bank, "bank"):
+                bank = bank.bank(self.device)
             if isinstance(bank, FK.MoEBank):
+                # an EXL3 bank's prompt chunk in one grouped call: without a limit the shared
+                # fn_prefill_kernels.moe_grouped (chunk=None, the op's bank branch), with one the pair on its launches
                 from tools import k_moe_clamp as KM
-                rows = KM.pairs
-        return MoE(self.router(li), Experts(bank, rows=rows, chunk=rows, clamp=clamp),
+                rows, chunk = KM.pairs, (KM.chunk if clamp else None)
+        return MoE(self.router(li), Experts(bank, rows=rows, chunk=chunk, clamp=clamp),
                    Combine(dtype=self.dtype), shared=shared, label=m + "moe")
 
     def dense(self, li: int) -> DenseMLP:
