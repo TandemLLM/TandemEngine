@@ -111,8 +111,13 @@ HOST = types.SimpleNamespace(norm=_norm, rot=_rot, mm=K_.mm_reference, rows=_row
 
 
 def _kernels():
-    """The milestone kernels themselves, in the Triton interpreter."""
-    return types.SimpleNamespace(norm=K_.norm, rot=K_.rot, mm=K_.mm, rows=K_.mla_rows)
+    """The milestone kernels themselves, in the Triton interpreter; `mla_rows` behind the same recorder as the host's
+    `_rows`, so the twins' read check sees the kernel group's calls too."""
+    def rows(qa, qr, lat, ctl, sel, sink, scale):
+        if RECORD[0]:
+            READS.append((ctl.clone(), sel.clone()))
+        return K_.mla_rows(qa, qr, lat, ctl, sel, sink, scale)
+    return types.SimpleNamespace(norm=K_.norm, rot=K_.rot, mm=K_.mm, rows=rows)
 
 
 # ------------------------------------------------------------------ the model
