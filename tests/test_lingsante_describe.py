@@ -348,7 +348,7 @@ def test_the_split_latent_attention():
     assert D.MLA == "rows" and D.MLA_KINDS == ("rows", "split")
     cfg = config_from_dict(TINY)
     loaded = D.host_loaded(cfg, release_tensors(cfg, 0, 3.0))
-    rows = D.describe(cfg, loaded, "cpu", MAX_LEN, list_keys=64)
+    rows = D.describe(cfg, loaded, "cpu", MAX_LEN, list_keys=64, mla="rows")
     split = D.describe(cfg, loaded, "cpu", MAX_LEN, list_keys=64, mla="split")
     mla = [s.op for s in split.sites if type(s.op).__name__ == "AttnMLA"]
     assert mla and all(op.split and op.list_keys == 0 and op.cls_key == "mla" for op in mla)
