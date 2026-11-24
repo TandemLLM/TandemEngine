@@ -2,7 +2,7 @@
 
     MixGDN(layer, qkvz, ab, out, conv_weight, a_log, dt_bias, norm, key_heads, value_heads, key_dim, value_dim, eps,
            sigmoid_gate=False, chunk=None, dtype=bf16, decay="head", gate="softplus", lower=None,
-           beta_dtype=fp32, commit="walk", norm_rows=None)
+           beta_dtype=fp32, commit="walk", norm_rows=None, kernels=None)
 
 The rows' q | k | v | z projection and their a | b gates once over every lane's rows (two `linear`s), then a lane at
 a time: the short conv over each row's last inputs on its own path (`csrc`, the staged window of distances 3, 2, 1)
@@ -38,9 +38,13 @@ The options, each today's form at its default (and in the plan digest only when 
 
     norm_rows         the output norm's row form, handed in (`norm.gated`'s `rows(o, z, w, eps, sigmoid)`: a family
                       computing in fp32 keeps its rows unrounded); None: the shared kernels, or the bf16 reference
+    kernels           the family's row kernels, handed in, on any device (`gdn_pre`, `gdn_rows`, `flush` with
+                      tools/fn_seq_kernels' arguments plus the options above, as tools/k_gdn_kc's): the parked rows
+                      handed to the row kernel (`pre=`), which folds them in and zeroes their count in the pass; a
+                      flush is its call over no rows; a prompt chunk the same rows as a chain. None: as below
 
 fp32 gate rows are an `ab` linear with fp32 out (`Linear(f32=True)`), read as they come. On a device the shared row
-kernels take today's form only: every option above, and fp32 gate rows, bind on a host.
+kernels take today's form only: every option above, and fp32 gate rows, bind on a host or on kernels handed in.
 """
 
 from __future__ import annotations
@@ -163,7 +167,7 @@ class MixGDN(Op):
     def __init__(self, layer: int, qkvz, ab, out, conv_weight, a_log, dt_bias, norm, key_heads: int, value_heads: int,
                  key_dim: int, value_dim: int, eps: float, sigmoid_gate: bool = False, chunk=None, dtype=torch.bfloat16,
                  decay: str = "head", gate: str = "softplus", lower: float | None = None, beta_dtype=torch.float32,
-                 commit: str = "walk", norm_rows=None):
+                 commit: str = "walk", norm_rows=None, kernels=None):
         if value_heads % key_heads:
             raise ValueError(f"{value_heads} value heads over {key_heads} key heads")
         if decay not in DECAYS or gate not in GATES or commit not in COMMITS:
@@ -186,7 +190,7 @@ class MixGDN(Op):
         self.norm = NormGated(norm, eps, sigmoid=sigmoid_gate, rows=norm_rows)
         self.chunk_k, self.dtype, self.eps = chunk, dtype, eps
         self.decay, self.gate, self.lower = decay, gate, (None if lower is None else float(lower))
-        self.beta_dtype, self.commit_kind = beta_dtype, commit
+        self.beta_dtype, self.commit_kind, self.kernels = beta_dtype, commit, kernels
         li = self.layer
         self.S, self.conv, self.tiles = f"gdn.S.{li}", f"gdn.conv.{li}", f"gdn.tiles.{li}"
         self.park = tuple(f"gdn.park.{k}.{li}" for k in ("y", "g", "beta", "n"))
@@ -296,9 +300,18 @@ class MixGDN(Op):
             pn.zero_()
 
     def flush_step(self) -> Step:
-        """`Runtime.flush`: the state's parked rows walked in now."""
-        return Step(self.name, f"{self.name}.flush", lambda cctx: self._walk_parked(cctx.state), Props(True, "R", True),
-                    stateful=True, lanes="each", launches=("gdn_walk",), scalars={"layer": self.layer})
+        """`Runtime.flush`: the state's parked rows walked in now (kernels handed in: their `flush`)."""
+        K = self.kernels
+        if K is None:
+            return Step(self.name, f"{self.name}.flush", lambda cctx: self._walk_parked(cctx.state),
+                        Props(True, "R", True), stateful=True, lanes="each", launches=("gdn_walk",),
+                        scalars={"layer": self.layer})
+
+        def run(cctx):
+            st = cctx.state
+            K.flush(st[self.S], tuple(st[k] for k in self.park), self.key_dim, self.Hv // self.Hk)
+        return Step(self.name, f"{self.name}.flush", run, Props(True, "R", True), stateful=True, lanes="each",
+                    launches=(f"{K.__name__}.flush",), scalars={"layer": self.layer, "kernels": K.__name__})
 
     def drop_step(self) -> Step:
         """`Runtime.drop_parked`: the state's parked rows forgotten."""
@@ -306,7 +319,31 @@ class MixGDN(Op):
                     Props(True, "R", True), stateful=True, lanes="each", launches=("zero",),
                     scalars={"layer": self.layer})
 
+    def _kernel_lane(self, regime):
+        """The row kernels handed in: the parked rows to the row kernel (`pre=`), a prompt chunk a chain of rows (the
+        window moved to its last taps, the state written)."""
+        K, rep = self.kernels, self.Hv // self.Hk
+        kw = {"decay": self.decay, "gate": self.gate, "lower": self.lower, "beta_dtype": self.beta_dtype}
+
+        def lane(ctx, p, qkvz, ab):
+            st, d = p.state, p.d
+            pre = tuple(st[k] for k in self.park) if self.parks else None
+            conv = st[self.conv]
+            if regime == "chunk":
+                y, g, beta = K.gdn_pre(qkvz, conv, self.wc, d["csrc"], ab, self.a_log, self.dt_bias, **kw)
+                conv.copy_(torch.cat([conv, qkvz[:, :self.C].T.unsqueeze(0).to(conv.dtype)], -1)[..., 1 - self.taps:])
+                tiles, write = torch.empty(0, dtype=torch.float32, device=qkvz.device), True
+            else:
+                y, g, beta = K.gdn_pre(qkvz, conv, self.wc, d["csrc"], ab, self.a_log, self.dt_bias, shift=ctx.write,
+                                       **kw)
+                tiles, write = p.rb["scratch"][self.tiles], ctx.write
+            o = K.gdn_rows(y, self.key_dim, g, beta, st[self.S], tiles, d["gctl"], rep, write, pre=pre)
+            return y, g, beta, o
+        return lane
+
     def _lane(self, device, regime):
+        if self.kernels is not None:
+            return self._kernel_lane(regime)
         rep = self.Hv // self.Hk
         host = self._host(device)
         if host:
@@ -375,11 +412,15 @@ class MixGDN(Op):
             for p in ctx.parts:
                 hh[p.sl] = one(ctx, p, qkvz[p.sl], ab[p.sl])
             return hh
-        props = Props(True, "R", regime != "chunk" or self._host(device))
+        K = self.kernels
+        props = Props(True, "R", regime != "chunk" or self._host(device) or K is not None)
+        launches = ("gdn_pre", "gdn_rows", "gated_norm") if K is None else \
+            (f"{K.__name__}.gdn_pre", f"{K.__name__}.gdn_rows", "gated_norm")
         core = Step(self.name, f"{self.name}.core/{regime}", core_fn, props, stateful=True, lanes="each",
-                    launches=("gdn_pre", "gdn_rows", "gated_norm"),
+                    launches=launches,
                     scalars={"key_heads": self.Hk, "value_heads": self.Hv, "key_dim": self.Dk, "value_dim": Dv,
-                             "taps": self.taps, "eps": self.eps, **self._options()}, subs=(norm_s,))
+                             "taps": self.taps, "eps": self.eps, **self._options(),
+                             **({} if K is None else {"kernels": K.__name__})}, subs=(norm_s,))
 
         def run(ctx, x):
             return out_s(ctx, core(ctx, qkvz_s(ctx, x), ab_s(ctx, x)))
