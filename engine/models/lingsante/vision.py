@@ -7,6 +7,9 @@
   rope_positions   every prompt row's (t, h, w) rotary coordinates and the delta after the prompt, by the vendor's
                    rule (`get_rope_index`), with engine/vision.py's `rope_positions` signature
   rope_axes        which axis each rotary pair reads (`apply_video_rope`), with `mrope_axes`' signature
+  vision_config    the tower's engine/vision.py `VisionConfig` from the vision folder's vl-config.json
+  tower_tensors    the folder's tensors under the names engine/vision.py's `VisionTower` reads (`NAMES`)
+  load_tower       the folder's tower: engine/vision.py's `VisionTower`, its code unchanged, over those tensors
 
 The vendor is inclusionAI/LingSante-3.1-air-VL at 1f398c93: image_processing_bailingmm2.py and
 modeling_bailing_moe_v3_vl.py, read as data. Its image processor is Qwen2-VL's: one smart resize to a multiple of
@@ -21,13 +24,26 @@ it resumes at s + 1. The delta is read from t alone (the vendor's `llm_positions
 THE AXES are not Qwen's. Of the rotary's pairs (qk_rope_head_dim / 2 = 32 for `mrope_section` [8, 12, 12]), the
 first h + w alternate h and w (even pairs h, odd pairs w) and the last t read t; the vendor's second half of the
 duplicated-half table repeats the pattern, which is what `mrope_cos_sin`'s `cat([ff, ff])` computes.
+
+THE TOWER is engine/vision.py's (round 4 V2). The vendor's BailingMoeV3VLVisionModel is Qwen3's ViT without DeepStack
+(27 blocks of 1,152, 16 heads, patch 16, temporal patch 2, merge 2, the learned 48 x 48 position table resampled
+bilinearly, the 2-D rotary at theta 10,000, `gelu_pytorch_tanh`) whose merger only norms (`disable_merger_proj`);
+the projector the vendor's ForConditionalGeneration holds beside it, `linear_proj` = Linear(4,608 -> 2,560), exact
+GELU, Linear(2,560 -> 2,560), is the tail of `VisionTower.encode` (the merged rows' fc1, exact GELU, fc2) with
+`linear_proj.0` as `merger.linear_fc1` and `linear_proj.2` as `merger.linear_fc2`. So the tower is a name map and
+no code. One known difference: the vendor embeds patches by unfold and a linear, the tower by conv3d (the same
+products, summed in another order; round 4 VR2 bounds it). The weights stay bf16, as released (the bucket's
+lingsante-exl3/vision/, never the pack). The rows leave it at the text model's hidden size (2,560).
 """
 
 from __future__ import annotations
 
+import json
+import os
+
 import torch
 
-from engine.vision import Image, Span, digest_of
+from engine.vision import Image, Span, VisionConfig, VisionTower, digest_of
 
 #: The vendor's preprocessor_config.json (BailingMM2ImageProcessor) at 1f398c93, the values that set the patches.
 #: Not in the pack (its repo holds no processor config); the vision folder carries the same file beside the tower.
@@ -135,3 +151,66 @@ def rope_axes(rotary_dim: int, section: list[int]) -> list[int]:
     if t + h + w != nf:
         raise ValueError(f"mrope_section {list(section)} sums to {t + h + w}, not the rotary's {nf} pairs")
     return [1 if j % 2 == 0 else 2 for j in range(h + w)] + [0] * t
+
+
+# ------------------------------------------------------------------ the tower (round 4 V2)
+#: the vision folder's files (the bucket's lingsante-exl3/vision/: kit/vision_extract.py's output)
+TOWER_FILE, CONFIG_FILE, PREPROCESSOR_FILE = "vision.safetensors", "vl-config.json", "preprocessor_config.json"
+#: the folder's names -> VisionTower's: the tower under `model.visual.` (block, patch embedding, position table and
+#: merger norm names as the 27B's), the projector's two linears as the merger's
+NAMES = (("model.visual.", ""), ("linear_proj.0.", "merger.linear_fc1."), ("linear_proj.2.", "merger.linear_fc2."))
+_VIT = "qwen3_moe_vit"
+
+
+def vision_config(conf: dict) -> VisionConfig:
+    """The tower's `VisionConfig` from the vendor's VL config.json (the folder's vl-config.json), refusing a tower
+    that is not this one: another model type, a merger with its own projection, DeepStack layers."""
+    v = conf.get("vision_config") or {}
+    if v.get("model_type") != _VIT:
+        raise ValueError(f"vision model_type {v.get('model_type')!r}: this family's tower is {_VIT}")
+    if v.get("disable_merger_proj") is not True:
+        raise ValueError("a merger with its own projection: this tower's merger only norms (disable_merger_proj)")
+    if v.get("deepstack_visual_indexes"):
+        raise ValueError("DeepStack vision layers: this tower has none")
+    if v.get("hidden_act", "gelu_pytorch_tanh") != "gelu_pytorch_tanh":
+        raise ValueError(f"vision hidden_act {v.get('hidden_act')!r}: the vendor's blocks are gelu_pytorch_tanh")
+    text = conf["text_config"]
+    return VisionConfig(
+        depth=int(v["depth"]), hidden_size=int(v["hidden_size"]), num_heads=int(v["num_heads"]),
+        intermediate_size=int(v["intermediate_size"]), patch_size=int(v["patch_size"]),
+        temporal_patch_size=int(v.get("temporal_patch_size", 2)), spatial_merge_size=int(v.get("spatial_merge_size", 2)),
+        in_channels=int(v.get("in_channels", 3)),
+        # the projector's output: the text model's hidden size (the vendor's linear_proj), not vision out_hidden_size
+        out_hidden_size=int(text["hidden_size"]), num_position_embeddings=int(v["num_position_embeddings"]),
+        hidden_act="gelu_pytorch_tanh",
+        # the vendor's rot_pos_emb builds its table at theta 10,000 (modeling_bailing_moe_v3_vl.py rot_pos_emb)
+        rope_theta=10000.0,
+        image_token_id=int(conf.get("image_token_id", -1)), video_token_id=int(conf.get("video_token_id", -1)),
+        vision_start_token_id=int(conf.get("vision_start_token_id", -1)),
+        vision_end_token_id=int(conf.get("vision_end_token_id", -1)), deepstack=[])
+
+
+def tower_tensors(tensors: dict) -> dict:
+    """The folder's tensors (vendor names) under VisionTower's names (`NAMES`); a name no entry maps is refused."""
+    out = {}
+    for k, t in tensors.items():
+        for pre, to in NAMES:
+            if k.startswith(pre):
+                name = to + k[len(pre):]
+                if name in out:
+                    raise ValueError(f"{k}: {name} twice")
+                out[name] = t
+                break
+        else:
+            raise ValueError(f"vision tensor {k!r}: no name in VisionTower's (NAMES)")
+    return out
+
+
+def load_tower(folder: str, device="cuda", dtype=torch.bfloat16) -> VisionTower:
+    """The vision folder's tower and projector as engine/vision.py's `VisionTower` (its code unchanged; it refuses a
+    missing tensor), in `dtype` (the served bf16; fp32 for a reference check)."""
+    from safetensors.torch import load_file
+    with open(os.path.join(folder, CONFIG_FILE)) as f:
+        cfg = vision_config(json.load(f))
+    return VisionTower(cfg, tower_tensors(load_file(os.path.join(folder, TOWER_FILE), device="cpu")), device=device,
+                       dtype=dtype)

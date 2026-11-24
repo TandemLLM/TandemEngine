@@ -1,9 +1,9 @@
-"""ENG-595 (round 4, V3 and V4): LingSante-3.1-air-VL's image processor, rotary positions and axes
-(engine/models/lingsante/vision.py) and the shared image context with a model's own layout
+"""ENG-595 (round 4, V2, V3 and V4): LingSante-3.1-air-VL's tower by a name map, image processor, rotary positions and
+axes (engine/models/lingsante/vision.py) and the shared image context with a model's own layout
 (engine/methods/mm_layout.py `LayoutMM`).
 
-The vendor's code (inclusionAI/LingSante-3.1-air-VL at 1f398c93) is not run here; its checks (VR1 processor, VR3
-positions, VR4 rotary, all on CPU) are round 4's records. Here, without it:
+The vendor's code (inclusionAI/LingSante-3.1-air-VL at 1f398c93) is not run here; its checks (VR1 processor, VR2
+tower and projector on the real weights, VR3 positions, VR4 rotary, all on CPU) are round 4's records. Here, without it:
 
   1  positions by the vendor's rule, written out by hand: t = s, h = s + row - (H - 1) // 2, w = s + col - (W - 1) // 2,
      text again at s + 1, the delta from t; negative coordinates; images back to back; an image last
@@ -19,6 +19,12 @@ positions, VR4 rotary, all on CPU) are round 4's records. Here, without it:
   6  the processor: grids by the vendor's resize rule (min 4,096 pixels, max 4,194,304, multiples of 32), the
      server's interface, patches in the tower's dtype, a lower --image-max-pixels obeyed and a higher one capped,
      the vendor's preprocessor_config read and another refused                           test_processor
+  7  the tower's config from the vendor's VL config.json: the tower's sizes, rows at the text model's width, the
+     vision rotary's theta; another tower refused (model type, a merger with a projection, DeepStack, the activation)
+                                                                     test_vision_config
+  8  the tower by the name map (V2): the vendor's names onto engine/vision.py VisionTower's, every name it reads and
+     nothing else, an unmapped name refused; the folder's tower (`load_tower`) is the mapped tower bit for bit
+                                                                     test_tower_by_the_name_map
 
 CPU. Run: python tests/test_lingsante_vision.py
 """
@@ -219,6 +225,101 @@ def test_processor():
             continue
         raise AssertionError(f"accepted {bad}")
     return f"{len(want) + 1} grids; dtype cast; cap lowered, not raised; config read, two refused"
+
+
+# ------------------------------------------------------------------ the tower (V2)
+#: the vendor's VL config.json at 1f398c93 (the vision folder's vl-config.json): the keys the tower reads
+VL = {"model_type": "bailing_moe_v3_vl", "image_token_id": 157157, "video_token_id": 156909,
+      "vision_start_token_id": 157158, "vision_end_token_id": 157159, "mrope_section": [8, 12, 12],
+      "text_config": {"hidden_size": 2560},
+      "vision_config": {"model_type": "qwen3_moe_vit", "depth": 27, "hidden_size": 1152, "hidden_act": "gelu_pytorch_tanh",
+                        "intermediate_size": 4304, "num_heads": 16, "in_channels": 3, "patch_size": 16,
+                        "spatial_merge_size": 2, "temporal_patch_size": 2, "out_hidden_size": 4096,
+                        "num_position_embeddings": 2304, "initializer_range": 0.02, "disable_merger_proj": True}}
+
+
+def test_vision_config():
+    c = LV.vision_config(VL)
+    assert (c.depth, c.hidden_size, c.num_heads, c.intermediate_size, c.patch_size, c.temporal_patch_size,
+            c.spatial_merge_size, c.in_channels, c.num_position_embeddings) == (27, 1152, 16, 4304, 16, 2, 2, 3, 2304)
+    # the rows leave the projector at the text model's width; the vendor's out_hidden_size (4,096) is no output's
+    assert c.out_hidden_size == 2560 and c.hidden_act == "gelu_pytorch_tanh" and c.rope_theta == 10000.0
+    assert (c.image_token_id, c.vision_start_token_id, c.vision_end_token_id) == (157157, 157158, 157159)
+    assert c.deepstack == [] and c.head_dim == 72 and c.patch_dim == 1536
+    for bad in ({"model_type": "qwen2_vit"}, {"disable_merger_proj": False}, {"deepstack_visual_indexes": [8]},
+                {"hidden_act": "silu"}):
+        try:
+            LV.vision_config({**VL, "vision_config": {**VL["vision_config"], **bad}})
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted {bad}")
+    return "the vendor's config read, four other towers refused"
+
+
+def _vendor_tensors(cfg, text_h, seed=0):
+    """Random tensors of a tower under the vendor's names (`model.visual.*`, `linear_proj.0/2`), its shapes."""
+    g = torch.Generator().manual_seed(seed)
+    D, I, P = cfg.hidden_size, cfg.intermediate_size, cfg.patch_size
+
+    def r(*shape, s=0.1):
+        return (torch.randn(*shape, generator=g) * s).to(torch.bfloat16)
+    t = {"model.visual.patch_embed.proj.weight": r(D, cfg.in_channels, cfg.temporal_patch_size, P, P),
+         "model.visual.patch_embed.proj.bias": r(D), "model.visual.pos_embed.weight": r(cfg.num_position_embeddings, D),
+         "model.visual.merger.norm.weight": 1 + r(D), "model.visual.merger.norm.bias": r(D),
+         "linear_proj.0.weight": r(text_h, 4 * D), "linear_proj.0.bias": r(text_h),
+         "linear_proj.2.weight": r(text_h, text_h), "linear_proj.2.bias": r(text_h)}
+    for i in range(cfg.depth):
+        p = f"model.visual.blocks.{i}."
+        t.update({p + "norm1.weight": 1 + r(D), p + "norm1.bias": r(D), p + "norm2.weight": 1 + r(D),
+                  p + "norm2.bias": r(D), p + "attn.qkv.weight": r(3 * D, D), p + "attn.qkv.bias": r(3 * D),
+                  p + "attn.proj.weight": r(D, D), p + "attn.proj.bias": r(D), p + "mlp.linear_fc1.weight": r(I, D),
+                  p + "mlp.linear_fc1.bias": r(I), p + "mlp.linear_fc2.weight": r(D, I), p + "mlp.linear_fc2.bias": r(D)})
+    return t
+
+
+def test_tower_by_the_name_map():
+    import json
+    import tempfile
+    from safetensors.torch import save_file
+    vc = {**VL["vision_config"], "depth": 2, "hidden_size": 64, "num_heads": 2, "intermediate_size": 96,
+          "patch_size": 4, "num_position_embeddings": 16}
+    conf = {**VL, "text_config": {"hidden_size": 48}, "vision_config": vc}
+    cfg = LV.vision_config(conf)
+    vt = _vendor_tensors(cfg, 48)
+    mapped = LV.tower_tensors(vt)
+    tower = V.VisionTower(cfg, mapped, device="cpu", dtype=torch.float32)
+    # every name the tower reads, nothing else: the map is the whole difference
+    assert sorted(mapped) == sorted(tower._required()) and len(mapped) == len(vt)
+    assert torch.equal(mapped["merger.linear_fc1.weight"], vt["linear_proj.0.weight"])
+    assert torch.equal(mapped["merger.linear_fc2.bias"], vt["linear_proj.2.bias"])
+    assert torch.equal(mapped["blocks.1.attn.qkv.weight"], vt["model.visual.blocks.1.attn.qkv.weight"])
+    try:
+        LV.tower_tensors({**vt, "model.language_model.embed.weight": vt["linear_proj.0.bias"]})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("an unmapped name was taken")
+    try:
+        V.VisionTower(cfg, {k: v for k, v in mapped.items() if k != "merger.linear_fc2.weight"}, device="cpu")
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("a missing projector weight was taken")
+    # the folder's form: load_tower reads vision.safetensors and vl-config.json, rows at the text model's width
+    with tempfile.TemporaryDirectory() as d:
+        save_file(vt, os.path.join(d, LV.TOWER_FILE))
+        with open(os.path.join(d, LV.CONFIG_FILE), "w") as f:
+            json.dump(conf, f)
+        t32 = LV.load_tower(d, device="cpu", dtype=torch.float32)
+        t16 = LV.load_tower(d, device="cpu")
+    g = torch.Generator().manual_seed(1)
+    grid = (1, 4, 6)
+    px = torch.randn(24, cfg.patch_dim, generator=g)
+    a, b = tower.encode(px, grid), t32.encode(px, grid)
+    assert a.shape == (6, 48) and torch.equal(a, b), "load_tower is the mapped tower"
+    c = t16.encode(px, grid)
+    assert c.dtype == torch.bfloat16 and c.shape == (6, 48)
+    return "the vendor's names onto VisionTower's, one refused, a missing one refused; the folder's tower equal"
 
 
 # ------------------------------------------------------------------ run
