@@ -241,9 +241,9 @@ GOLDEN_FP4 = {
     # ENG-605 D3: attn.mla's path members and
     # tools/k_mla_full beside the serial kernel (MLA "rows" still the default); round 4 P2: tools/k_gemv_tile beside
     # Hy4-flash's gemv (STORED "gemv" still the default); round 4 D6: the shared expert as the bank's expert E beside
-    # its own mlp.dense (SHARED "dense" still the default; tools/k_moe_clamp's shared slot), unreleased, every other
-    # family's holds
-    "bailing_hybrid": "03d36fe43e1d8909a71da752ebf35f88a342e8adb0f5344685dea508aa67f614",
+    # its own mlp.dense (SHARED "dense" still the default; tools/k_moe_clamp's shared slot); ENG-595 round 4 V6:
+    # attn.mla's rope_from option (the table still the default), unreleased, every other family's holds
+    "bailing_hybrid": "b2c4d69a1f0870cde5571d03dfd4a65d5c08710c2f22d22159de90dd26551f63",
 }
 #: adapters the refactor may move once (the coordinator's OK, 2026-10-22): Flint's knobs leave the shared
 #: table and its kernels take the generic launch option

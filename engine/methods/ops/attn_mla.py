@@ -55,8 +55,13 @@ and its options (each at today's meaning when not set): `kv_b` and `rope_table` 
 at the staged "pos") are required; `sink` None is the finite FINITE_SINK, which no row's weight sees (a sink of -inf
 makes exp(-inf + inf) for a row with no key); `scale` (default qk ** -0.5); `gate_form` "channel" (the gate as wide
 as the output, bf16) or "head" (one value a head: its sigmoid in fp32 times the head's v values, rounded to the rows'
-dtype); `q_a` with `q_a_norm` None (q_b reads the site's input) and `post_norm` None (no norm after o_proj). The kinds
-"window" and "sparse" refuse these options. A full layer's prompt chunk is its rows on the same kernel (a range each).
+dtype); `q_a` with `q_a_norm` None (q_b reads the site's input) and `post_norm` None (no norm after o_proj);
+`rope_from` (ENG-595 round 4 V6; `rope` names the rotary's width) "table" (each row's cos and sin read from the table at
+its staged "pos") or "staged": a prompt chunk whose call staged its rows' cos and sin (`d["rope_cos"]`,
+`d["rope_sin"]` [M, rope / 2] in the table's dtype: `embed.image_rows` for an image's rows and the text between images,
+whose rotary is not the row's position) reads those, any other chunk, every decode step and every block reads the
+table as "table" does (their rows are text). The kinds "window" and "sparse" refuse these options. A full layer's
+prompt chunk is its rows on the same kernel (a range each).
 """
 
 from __future__ import annotations
@@ -71,6 +76,8 @@ KINDS = ("window", "sparse", "full")
 GATE_FORMS = ("channel", "head")
 #: the sink of a full layer with none: finite, so exp(sink - max) is 0 for every row (one key at least)
 FINITE_SINK = -1e30
+#: where a full layer's rows read their rotary: the table at "pos", or a prompt chunk's staged rows where it has them
+ROPE_FROM = ("table", "staged")
 
 
 def _list_bound(w, keys: int) -> None:
@@ -127,7 +134,7 @@ class AttnMLA(Op):
     def __init__(self, layer: int, kind: str, gate, q_a, q_a_norm, q_b, kv_a, kv_a_norm, o_proj, post_norm,
                  heads: int, qk: int, nope: int, rope: int, v: int, rank: int, eps: float, group, index=None,
                  window: int = 0, rope_key=None, dtype=torch.bfloat16, kv_b=None, rope_table=None, sink=None,
-                 scale: float | None = None, gate_form: str = "channel", list_keys: int = 0):
+                 scale: float | None = None, gate_form: str = "channel", list_keys: int = 0, rope_from: str = "table"):
         if kind not in KINDS:
             raise ValueError(f"kind {kind!r}: one of {KINDS}")
         if kind == "full" and index is not None:
@@ -144,9 +151,13 @@ class AttnMLA(Op):
         self.full = kind == "full"
         if self.full:
             self._full_init(kv_b, rope_table, sink, scale, gate_form, list_keys)
+            if rope_from not in ROPE_FROM:
+                raise ValueError(f"rope_from {rope_from!r}: one of {ROPE_FROM}")
+            self.rope_from = rope_from
         elif (kv_b is not None or rope_table is not None or sink is not None or scale is not None
-              or gate_form != "channel" or list_keys):
-            raise ValueError("kv_b, rope_table, sink, scale, gate_form and list_keys are the full kind's options")
+              or gate_form != "channel" or list_keys or rope_from != "table"):
+            raise ValueError("kv_b, rope_table, sink, scale, gate_form, list_keys and rope_from are the full kind's "
+                             "options")
 
     def _full_init(self, kv_b, rope_table, sink, scale, gate_form, list_keys) -> None:
         if gate_form not in GATE_FORMS:
@@ -212,6 +223,8 @@ class AttnMLA(Op):
             out["list_keys"] = self.list_keys
         if getattr(self, "split", False):
             out["paths"] = "anc"
+        if self.rope_from != "table":
+            out["rope"] = self.rope_from
         return out
 
     def weights(self) -> dict:
@@ -291,6 +304,7 @@ class AttnMLA(Op):
         G, R, eps, H, nope = self.G, self.R, self.eps, self.heads, self.nope
         listed = regime != "chunk" and self.list_keys > 0
         split, chunk = self.split, regime == "chunk"
+        staged = chunk and self.rope_from == "staged"
 
         def _split_rows(p, d, M, qa, qr, lat):
             """The path members' read: a block's rows by "ctl" and "anc" in the runtime's class with the row buffers'
@@ -313,7 +327,10 @@ class AttnMLA(Op):
             qin = x if qa_s is None else G.norm(qa_s(ctx, x), self.q_a_norm, eps)
             q = qb_s(ctx, qin).contiguous().view(M, H, self.qk)
             ckv = kva_s(ctx, x).contiguous()
-            cos, sin = self.cos[d["pos"]], self.sin[d["pos"]]
+            if staged and "rope_cos" in d:
+                cos, sin = d["rope_cos"], d["rope_sin"]
+            else:
+                cos, sin = self.cos[d["pos"]], self.sin[d["pos"]]
             G.rot(q, cos, sin, nope)
             G.norm(ckv[:, :R], self.kv_a_norm, eps, out=ckv[:, :R])
             G.rot(ckv.view(M, 1, R + self.rope), cos, sin, R)
