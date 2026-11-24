@@ -8,8 +8,9 @@ query's low-rank pair and the output norm; layer 1 with the finite sink, the hea
 output norm and its own scale.
 
   1  twins: a chain block's rows (every width) are the decode steps' rows, a tree block's rows its paths' decode
-     rows, a prompt chunk's rows the decode steps' (logits, final rows and the view's latents), bit for bit; a chain
-     row reads the range of its keys in place, a branch row its list (the committed rows, then its path's)
+     rows, a prompt chunk's rows the decode steps' (logits, final rows and the view's latents; one chunk a pass, and
+     three consecutive chunks of one state in one pass), bit for bit; a chain row reads the range of its keys in
+     place, a branch row its list (the committed rows, then its path's)
   2  the commit: a tree verified and a moved path committed leaves the view's rows, the next decode step and the
      next verify as plain decode leaves them; a chain path moves nothing
   3  the self-check passes every case (chains of every width, the tree, two lanes, the image), the prompt fed by
@@ -17,7 +18,8 @@ output norm and its own scale.
      block with no list) is refused on the host, never cut, and a chain block still runs
   4  the arithmetic it names: one full layer's rows against a transcription of gated latent attention in fp32 (keys
      and values expanded by kv_b, every earlier row visible, the sink as one more logit, the head gate in fp32),
-     within bf16 rounding; the finite sink is no sink
+     within bf16 rounding; the finite sink is no sink; the head gate is upstream's expression and the channel gate
+     the other kinds', to the bit
   5  options: the window and sparse kinds describe their core as before, have no columns and no commit step, and
      refuse the full kind's options; a full layer refuses what it cannot take; its options set are in its scalars and
      the plan digest; only full layers are the runtime's committers
@@ -41,7 +43,6 @@ sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 
 import torch  # noqa: E402
-import torch.nn.functional as F  # noqa: E402
 
 from engine.methods.formats.bf16 import Plain  # noqa: E402
 from engine.methods.ops.attn_mla import FINITE_SINK, AttnMLA  # noqa: E402
@@ -255,8 +256,18 @@ def _twins(group):
         _same(pst.hidden, h_all, f"prompt chunks of {chunk}: every chunk's final rows")
         for got, want in zip(_lats(pst, len(seq)), _lats(plain, len(seq))):
             _same(got, want, f"prompt chunks of {chunk}: the latents")
+    # consecutive chunks of one state in one pass: each starts past the one before it (its `start`; the state's
+    # length moves only after the pass)
+    cst = rt.new_state(MAX_LEN)
+    cuts = [(0, 8), (8, 16), (16, len(seq))]
+    res = rt.chunks([(cst, seq[a:b], "all" if b == len(seq) else "none") for a, b in cuts])
+    assert cst.length == len(seq)
+    _same(res[-1]["logits"], lg_all[16:], "three chunks in one pass: the last chunk's logits")
+    _same(torch.cat([r["hidden"] for r in res]), h_all, "three chunks in one pass: every chunk's final rows")
+    for got, want in zip(_lats(cst, len(seq)), _lats(plain, len(seq))):
+        _same(got, want, "three chunks in one pass: the latents")
     return f"chains 1..{BLOCK}, a tree of {len(tree[0])} rows ({sum(p[-1] != len(p) - 1 for p in paths)} by list), " \
-           f"prompts of {len(seq)} in chunks of 8 and 5"
+           f"prompts of {len(seq)} in chunks of 8 and 5, and three chunks in one pass"
 
 
 def test_full_rows_are_the_decode_steps_rows():
@@ -378,7 +389,20 @@ def test_the_arithmetic_is_gated_latent_attention():
         assert y.dtype == torch.bfloat16 and err < 2e-2, (form, err)
         out.append(f"form {form}: relative error {err:.1e}")
     assert FINITE_SINK == -1e30
-    return "; ".join(out)
+    # the gate to the bit, a row at a time: the head form is upstream's (o [heads, v] in fp32 times sigmoid(g) in
+    # fp32, rounded to o's dtype), the channel form the window and sparse kinds' (bf16)
+    g = torch.Generator().manual_seed(77)
+    o = _r(g, 5, HEADS, V, scale=1.0)
+    for form, width in ((1, HEADS), (0, HEADS * V)):
+        op, _ = layer(form, form)
+        gt = _r(g, 5, width, scale=2.0)
+        if form == 1:
+            want = [(o[i:i + 1].float() * torch.sigmoid(gt[i:i + 1].float()).unsqueeze(-1)).to(o.dtype).view(1, -1)
+                    for i in range(5)]
+        else:
+            want = [o[i:i + 1].reshape(1, -1) * torch.sigmoid(gt[i:i + 1]) for i in range(5)]
+        _same(op._gated(o, gt), torch.cat(want), f"the {op.gate_form} gate")
+    return "; ".join(out) + "; both gates to the bit"
 
 
 # ------------------------------------------------------------------ 5
