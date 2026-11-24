@@ -11,6 +11,10 @@ interface every cache tier already reads (engine/models/state.py `ModelState`, `
     block             the last verify block (tokens, parents, its rows' paths, its row buffers' key)
     hidden            the final normed rows of the last prompt pass, every chunk's (what a drafter syncs from)
     pages             the KV pool's paged set of its views, or None
+    held()            name -> tensor, the buffers the ops hold for the sequence between calls outside its stored state
+                      (a parked commit's rows and their count): read as `state[name]`, never in `sections()`,
+                      `views()`, `names()` or a snapshot
+    parked            rows a commit parked for the next call, 0 for none (the host's count: `Runtime.parked`)
 
 The names and their order are a stored format: the tiers compare layouts by position, so two views of the same shape
 and dtype in the other order would restore one into the other and pass every check. A name declared twice is refused.
@@ -38,9 +42,11 @@ class GenericState(SectionState):
         dev = torch.device(device)
         if paged and _kvp.POOL is not None and self.cap >= _kvp.PAGED_MIN_ROWS and dev.type == "cuda":
             self.pages = _kvp.PagedSet(owner if owner is not None else _kvp.OWNER)
+        self.parked = 0
         self._t: dict = {}
         self._sec: list = []
         self._views: list = []
+        self._held: list = []
         for d in decls:
             for s in d.sections:
                 self._add(s.name, torch.zeros(*s.shape, dtype=s.dtype, device=dev))
@@ -54,6 +60,9 @@ class GenericState(SectionState):
                                                         name=f"{name}.{v.name}")).tensor
                 self._add(v.name, t)
                 self._views.append((v.name, v.axis))
+            for name, shape, dtype in d.held:
+                self._add(name, torch.zeros(*shape, dtype=dtype, device=dev))
+                self._held.append(name)
 
     def _add(self, name: str, t: torch.Tensor) -> None:
         if name in self._t:
@@ -76,11 +85,15 @@ class GenericState(SectionState):
     def views(self) -> list:
         return [(n, self._t[n], ax) for n, ax in self._views]
 
+    def held(self) -> dict:
+        return {n: self._t[n] for n in self._held}
+
     def reset_inplace(self) -> None:
-        """A new sequence in the same buffers: the sections zeroed, the length 0 (view rows past the length are
-        never read)."""
+        """A new sequence in the same buffers: the sections and the held buffers zeroed, nothing parked, the length 0
+        (view rows past the length are never read)."""
         self.length = 0
         self.block = None
         self.hidden = None
-        for n in self._sec:
+        self.parked = 0
+        for n in self._sec + self._held:
             self._t[n].zero_()

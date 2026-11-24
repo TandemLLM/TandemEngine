@@ -13,6 +13,8 @@
      plan runs them a lane at a time inside the pass, D9: 5 rows together, 2 and 3 alone)
   5  refused: more rows than a joint pass takes, a block one row past the width the block plan is compiled for (a
      block of that width runs), a commit of a path that is not a root path of the last block
+  6  a model with no op that parks its commit: `parked` is False after a commit, `flush` and `drop_parked` issue
+     nothing and leave the state as it is
 
 Run: python tests/test_passes_runtime.py
 """
@@ -188,6 +190,22 @@ def test_what_the_runtime_refuses():
         else:
             raise AssertionError(why)
     assert rt.verify(list(range(4, 20)), list(range(-1, 15)), a)["logits"].shape[0] == 16
+
+
+def test_no_parked_rows_without_an_op_that_parks():
+    rt = Runtime(toy.model(), "cpu", 64)
+    a = _fed(rt, PROMPT)
+    rt.verify([7, 11, 23, 44], [-1, 0, 1, 0], a)
+    rt.commit(a, [0, 3])
+    assert rt.parkers == [] and not rt.parked(a) and a.parked == 0
+    kept = _sections(a)
+    with T.Recorder() as rec:
+        rt.flush(a, trace=rec)
+        rt.drop_parked(a, trace=rec)
+    assert rec.events == [], rec.events[:3]
+    now = _sections(a)
+    assert all(torch.equal(kept[k], now[k]) for k in kept)
+    return "parked False; flush and drop issue nothing"
 
 
 if __name__ == "__main__":

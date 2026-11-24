@@ -164,13 +164,17 @@ class View:
 @dataclass(frozen=True)
 class StateDecl:
     """What an op keeps of a sequence: sections, views (in this order), and scratch rows a block needs
-    (name -> (shape with ROWS for the block's rows, dtype))."""
+    (name -> (shape with ROWS for the block's rows, dtype)); `held`: (name, shape, dtype) buffers it keeps for the
+    sequence between calls that are not its stored state (a parked commit's rows and their count): made with the
+    state, outside its sections, views and snapshots."""
     sections: tuple = ()
     views: tuple = ()
     scratch: tuple = ()
+    held: tuple = ()
 
     def __add__(self, other: "StateDecl") -> "StateDecl":
-        return StateDecl(self.sections + other.sections, self.views + other.views, self.scratch + other.scratch)
+        return StateDecl(self.sections + other.sections, self.views + other.views, self.scratch + other.scratch,
+                         self.held + other.held)
 
     def names(self) -> list[str]:
         return [s.name for s in self.sections] + [v.name for v in self.views]
@@ -213,7 +217,9 @@ class Op:
         """Move a verified path's rows into the state (a stateless op has nothing to move). A stateful op gives its
         commit as `commit_step() -> Step` run on the commit's context (engine/methods/passes/runtime.py `CommitCtx`:
         the state, the block's row buffers, the commit's device columns "idx", "src", "dst" and the op's own from
-        `commit_columns() -> [(name, width, fill(path))]`), in the plan's order."""
+        `commit_columns() -> [(name, width, fill(path))]`), in the plan's order. An op whose commit parks the path's
+        rows for the state's next call (`parks` true; its steps walk them in at their lane's entry) also gives
+        `flush_step()` (walk them in now) and `drop_step()` (forget them), run on a context with the state only."""
 
     def reference(self, ctx, *inputs):
         """The arithmetic's definition in torch."""

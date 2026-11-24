@@ -17,6 +17,14 @@
                                               plan's order (window rows taken from the block, cache rows moved down,
                                               a matrix state walked over the path), then the length moved; captured
                                               with `graphs` for a lone block when every op's commit step can be
+    rt.parked(st), rt.flush(st), rt.drop_parked(st)
+                                              an op whose commit parks a path's rows for the state's next call (it
+                                              walks them in first, `parks`): whether `st` has rows parked; walk them
+                                              into the state now (before anything else reads the state: a snapshot, a
+                                              tier, an image); forget them (the state was replaced or reset). False
+                                              and nothing done for a model with no such op. Every pass on a state
+                                              takes its parked rows in, and a commit on a state with rows still parked
+                                              walks them in first
 
 The prompt pass (ENG-506, R30; design 3.5, D5, D9, D21, D62):
 
@@ -105,6 +113,8 @@ class Runtime:
         self.ccols = S.columns(model.ops(), chunk=True)
         self.classed = [op for op in model.ops() if hasattr(op, "ctx_class")]
         self.committers = [op for op in model.ops() if hasattr(op, "commit_step")]
+        #: the ops whose commit parks a path's rows for the next call (`flush_step`, `drop_step`)
+        self.parkers = [op for op in self.committers if getattr(op, "parks", False)]
         #: a commit is captured only when every op's commit step can be (`commit_graph`, default true)
         self.commit_graph = all(getattr(op, "commit_graph", True) for op in self.committers)
         self._ccols = _commit_columns(self.committers)
@@ -164,9 +174,10 @@ class Runtime:
         ctx = Ctx("row" if r0 == 1 else "block", parts, write, trace)
         if graphs is None or trace is not None or any(p.rb.get("inputs") for p in parts):
             plan.run(ctx)
-            return
-        from engine.methods.passes import graphs as G
-        graphs.run(G.key(plan, parts, write), lambda: plan.run(ctx), [p.state for p in parts])
+        else:
+            from engine.methods.passes import graphs as G
+            graphs.run(G.key(plan, parts, write), lambda: plan.run(ctx), [p.state for p in parts])
+        self._taken_in(parts)
 
     def _sync(self) -> None:
         if self.device.type == "cuda":
@@ -230,6 +241,7 @@ class Runtime:
             parts.append(Part(st, kb["d"], rb, M, slice(r0, r0 + M), {}, ("chunk", j), start))
             r0 += M
         plan.run(Ctx("chunk", parts, True, trace, yield_))
+        self._taken_in(parts)
         lengths = {}
         for p in parts:
             lengths[id(p.state)] = (p.state, max(lengths.get(id(p.state), (None, 0))[1], p.start + p.M))
@@ -322,6 +334,8 @@ class Runtime:
         if path and (path[0] != 0 or any(parents[b] != a for a, b in zip(path, path[1:]))):
             raise ValueError(f"{path} is not a root path of the last block")
         n = len(path)
+        if n and self.parked(st):
+            self.flush(st, trace)
         if n:
             moved = any(path[j] != j for j in range(n))
             cb = self._commit_buffers((len(tokens), n, moved))
@@ -350,7 +364,47 @@ class Runtime:
                     graphs.run(("commit", len(tokens), n, moved, id(st)), run, [st])
                 else:
                     run()
+            if self.parkers:
+                st.parked = n
         st.length += n
+
+    # ------------------------------------------------------------------ parked rows
+    def parked(self, st) -> bool:
+        """`st` has rows a commit parked for its next call (the state's own count, read on the host)."""
+        return bool(self.parkers) and getattr(st, "parked", 0) > 0
+
+    @torch.no_grad()
+    def flush(self, st, trace=None) -> None:
+        """Walk `st`'s parked rows into its state now: each parking op's flush step, in the plan's order."""
+        if not self.parked(st):
+            return
+        cctx = CommitCtx(st, {}, {}, int(st.parked), False, trace)
+        for step in self._park_steps()[0]:
+            step(cctx)
+        st.parked = 0
+        self._sync()
+
+    @torch.no_grad()
+    def drop_parked(self, st, trace=None) -> None:
+        """Forget `st`'s parked rows (its state was replaced or reset): each parking op's count zeroed."""
+        if not self.parkers:
+            return
+        cctx = CommitCtx(st, {}, {}, 0, False, trace)
+        for step in self._park_steps()[1]:
+            step(cctx)
+        st.parked = 0
+
+    def _park_steps(self) -> tuple:
+        got = getattr(self, "_psteps", None)
+        if got is None:
+            got = self._psteps = ([op.flush_step() for op in self.parkers], [op.drop_step() for op in self.parkers])
+        return got
+
+    def _taken_in(self, parts) -> None:
+        """A pass took its states' parked rows in (each parking op walks them in at its lane's entry)."""
+        if self.parkers:
+            for p in parts:
+                p.state.parked = 0
 
     def _commit_steps(self) -> list:
         got = getattr(self, "_csteps", None)
