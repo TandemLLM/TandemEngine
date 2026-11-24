@@ -44,8 +44,9 @@ def test_every_family_has_a_spec():
            for n, a in REGISTRY.items() if a.spec != ServeSpec()}
     # SPD-217: Ornith (qwen3_5_moe) builds side slots now, so its spec is the default one
     # Hy4-flash builds side slots too (ENG-485: its lanes take turns)
+    # LingSante (bailing_hybrid, ENG-603): the arg-key form, no wrapper, a system message in place, side slots
     assert own == {"flint": ("argkey", True, False, True), "lfm2_moe": ("pythonic", False, True, True),
-                   "hy_v4_flash": ("argkey", False, True, True)}, own
+                   "hy_v4_flash": ("argkey", False, True, True), "bailing_hybrid": ("argkey", False, False, True)}, own
     return f"{len(REGISTRY)} families, {len(own)} with their own spec"
 
 

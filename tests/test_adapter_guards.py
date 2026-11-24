@@ -234,6 +234,9 @@ GOLDEN_FP4 = {
     # Hy4-flash: a new family (its first golden), then the moves above; recomputed on hy4-m1's merge of hy4-m1-serve
     # and hy4-rowinv (2026-11-21): R83's, and every other family's holds
     "hy_v4_flash": "e08ccbc870b719d9899bed731b64a8896f9d13d281efc67ecaa1f2f4c6dff933",
+    # LingSante (ENG-599): a new family, its first golden (its description, the ops and passes that run it, the shared
+    # loader, LFM2.5's reader and Hy4-flash's kernels; engine/models/lingsante/describe.py MODULES)
+    "bailing_hybrid": "6c7cc3cdf8309a6abec420750e77d3c1983791f7bc11b670377f3bef2c4a069f",
 }
 #: adapters the refactor may move once (the coordinator's OK, 2026-10-22): Flint's knobs leave the shared
 #: table and its kernels take the generic launch option

@@ -12,6 +12,8 @@ file, no engine and no serving module.
                                        first, `w2` [E, H, I]); `dtype`: every floating tensor cast to it (fp32: exact)
     CAPS, PREFILL_TOK_S                what the generic serving object reads (path.md Part 2)
     KERNELS                            the device's kernel groups, by op
+    FAMILY, serve(a, ctx), manifest()  the record the generic serving object takes (engine/methods/serving/build.py),
+                                       the registry's builder over it, the fingerprint's modules (MODULES)
 
 The forward, two sites a layer (the plain pre-norm shape): the embedding (`model.word_embeddings`, as stored), layer
 0's `input_layernorm` as the residual's begin; the attention site closed with the layer's `post_attention_layernorm`;
@@ -62,7 +64,9 @@ from engine.methods.ops.mlp_moe import Experts, MoE
 from engine.methods.ops.pick import Pick
 from engine.methods.ops.residual_add import ResidualAdd
 from engine.methods.ops.route_topk import RouteTopK
+from engine.methods.manifest import Manifest
 from engine.methods.passes.plan import Model, Site
+from engine.methods.serving import build
 from engine.methods.serving.loader import Loaded
 from engine.models.adapter import Capabilities
 from engine.models.lingsante import names as N
@@ -96,6 +100,25 @@ KERNELS = {
     "mlp.combine": ("tools/fn_kernels.moe_combine", "the same"),
     "residual.add": ("engine/models/lfm2_moe/kernels.py add_rms", "the same"),
 }
+
+#: the model's name in ops/prices/ and models/
+MODEL_ID = "lingsante-3.1-air-vl"
+#: the files that compute its rows (fp4: written by hand, `files()` follows only `tools` imports): this package, the
+#: ops it is built from with their base, the formats, the passes that run it, the shared loader and the readers and
+#: kernels it takes from other packages; tests/test_family_lingsante.py holds the list to the import closure
+MODULES = ("engine/models/lingsante/__init__.py", "engine/models/lingsante/config.py",
+           "engine/models/lingsante/describe.py", "engine/models/lingsante/names.py",
+           "engine/methods/ops/attn_mla.py", "engine/methods/ops/base.py", "engine/methods/ops/embed.py",
+           "engine/methods/ops/head.py", "engine/methods/ops/linear.py", "engine/methods/ops/mix_gdn.py",
+           "engine/methods/ops/mlp_combine.py", "engine/methods/ops/mlp_dense.py", "engine/methods/ops/mlp_moe.py",
+           "engine/methods/ops/norm_gated.py", "engine/methods/ops/pick.py", "engine/methods/ops/registry.py",
+           "engine/methods/ops/residual_add.py", "engine/methods/ops/route_topk.py",
+           "engine/methods/formats/base.py", "engine/methods/formats/bf16.py",
+           "engine/methods/passes/graphs.py", "engine/methods/passes/plan.py", "engine/methods/passes/runtime.py",
+           "engine/methods/passes/stage.py", "engine/methods/passes/state.py", "engine/methods/serving/loader.py",
+           "engine/models/state.py",
+           "engine/models/hy4_flash/kernels.py", "engine/models/lfm2_moe/load.py", "engine/models/lfm2_moe/pack.py",
+           "engine/settings.py")
 
 
 # ------------------------------------------------------------------ the host's kernel group
@@ -367,3 +390,17 @@ def describe(cfg, loaded, device="cpu", max_len: int = 32768, dtype=torch.bfloat
     return Model(embed=P.embed(), residual=P.residual(), sites=sites, head=P.head(), pick=Pick(),
                  vocab=cfg.vocab_size, hidden=cfg.hidden_size, dtype=dtype, begin={"norm": P.norm(0)},
                  block_rows=BLOCK_ROWS, chunk_rows=CHUNK_ROWS)
+
+
+# ------------------------------------------------------------------ what the server reads
+def manifest() -> Manifest:
+    return Manifest(arch="bailing_hybrid", modules=MODULES)
+
+
+FAMILY = build.Family(label="LingSante-3.1-air-VL", model_id=MODEL_ID, caps=CAPS, manifest=manifest, load=N.load,
+                      describe=describe, prefill_tok_s=PREFILL_TOK_S,
+                      weights_info={"format": "exl3", "kv_cache": "bf16 latents"})
+
+
+def serve(a, ctx):                          # Arch.serve = "engine.models.lingsante.describe:serve"
+    return build.serve(a, ctx, FAMILY)

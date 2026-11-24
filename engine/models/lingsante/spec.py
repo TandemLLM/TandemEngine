@@ -1,6 +1,6 @@
 """LingSante-3.1-air-VL's serving data (ENG-603): what the server reads about its model, as the shared types.
 
-The registry entry (`arch.py`) lands with the serving object (ENG-599) and takes `spec=SPEC`: an `arch.py` must
+The registry entry (`arch.py`, with the serving object, ENG-599) takes `spec=SPEC`: an `arch.py` must
 register a family (tests/test_adapter_guards.py `test_every_adapter_has_the_contract`), and a registered family
 needs its manifest and `serve` hook, which the serving object brings.
 

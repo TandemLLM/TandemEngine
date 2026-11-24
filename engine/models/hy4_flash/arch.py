@@ -30,4 +30,7 @@ ARCH = register(Arch(
     # Flash-Next's reference primitives (the stable top-k, the expert bank, an EXL3 projection's product) and
     # its n-gram table readers (the O_DIRECT row reader, the codebook)
     uses=("engine/models/flashnext/ref.py", "engine/models/flashnext/ple.py"),
+    # its kernels, whose host references (`mm_reference`, `mla_rows_reference`) another family's latent attention
+    # takes
+    shares=("engine/models/hy4_flash/kernels.py",),
 ))

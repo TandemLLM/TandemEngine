@@ -73,6 +73,10 @@ def test_only_hy4_flash_sets_prompt_rows():
         mod = sys.modules.get(f"engine.models.{a.package.split('/')[-1]}.serving") if a.package else None
         holders = [v for v in vars(mod).values() if isinstance(v, type) and isinstance(getattr(v, "caps", None), Capabilities)] \
             if mod else []
+        if not holders and a.serve:             # a described family: its serve module's Family record
+            from engine.methods.serving.build import Family
+            import importlib
+            holders = [v for v in vars(importlib.import_module(a.serve.split(":")[0])).values() if isinstance(v, Family)]
         if name == "qwen3_5":
             from engine.model import Qwen38Engine
             import engine.models.qwen3_5.adapter  # noqa: F401  (sets Qwen38Engine.caps)

@@ -1,7 +1,8 @@
 {
  "about": "tests/test_effort_table.py: every family's template call, prompt and budget for each effort a request can carry. Written on the tree named here; a family's rows change only with its spec.",
  "added": {
-  "plan_rows": "the client_word wins plans and the reasoning.enabled switch, on 70c250f6 (hy4-m1, the DGX Spark, 2026-11-21), TandemApp 7207618; every row before them as written on main"
+  "plan_rows": "the client_word wins plans and the reasoning.enabled switch, on 70c250f6 (hy4-m1, the DGX Spark, 2026-11-21), TandemApp 7207618; every row before them as written on main",
+  "rows": "ENG-599: LingSante (bailing_hybrid) registered: its 210 rows written with --write --families bailing_hybrid on the Mac (CPU) on ling3-runtime past b3c4869c and merged; every row before them as it was; no plan rows (a pair test, TandemApp) and no real-template rows"
  },
  "made_on": {
   "engine": "87137125",
@@ -62144,6 +62145,3570 @@
   }
  },
  "rows": {
+  "bailing_hybrid|enable_thinking=false|default=-|limit=2048": {
+   "budget": 0,
+   "calls": 3,
+   "calls_sha": "48061261a8819318",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": false
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 84,
+   "prompt_sha": "eefcb5eb478ac8ac",
+   "status": "200",
+   "think": []
+  },
+  "bailing_hybrid|enable_thinking=false|default=-|limit=32768": {
+   "budget": 0,
+   "calls": 3,
+   "calls_sha": "48061261a8819318",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": false
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 84,
+   "prompt_sha": "eefcb5eb478ac8ac",
+   "status": "200",
+   "think": []
+  },
+  "bailing_hybrid|enable_thinking=false|default=low|limit=2048": {
+   "budget": 0,
+   "calls": 3,
+   "calls_sha": "2e0c7909a2f7145e",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": false,
+    "reasoning_effort": "low"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 84,
+   "prompt_sha": "eefcb5eb478ac8ac",
+   "status": "200",
+   "think": []
+  },
+  "bailing_hybrid|enable_thinking=false|default=low|limit=32768": {
+   "budget": 0,
+   "calls": 3,
+   "calls_sha": "2e0c7909a2f7145e",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": false,
+    "reasoning_effort": "low"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 84,
+   "prompt_sha": "eefcb5eb478ac8ac",
+   "status": "200",
+   "think": []
+  },
+  "bailing_hybrid|enable_thinking=false|default=medium|limit=2048": {
+   "budget": 0,
+   "calls": 3,
+   "calls_sha": "275a33fc081c3d65",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": false,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 84,
+   "prompt_sha": "eefcb5eb478ac8ac",
+   "status": "200",
+   "think": []
+  },
+  "bailing_hybrid|enable_thinking=false|default=medium|limit=32768": {
+   "budget": 0,
+   "calls": 3,
+   "calls_sha": "275a33fc081c3d65",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": false,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 84,
+   "prompt_sha": "eefcb5eb478ac8ac",
+   "status": "200",
+   "think": []
+  },
+  "bailing_hybrid|enable_thinking=false|default=off|limit=2048": {
+   "budget": 0,
+   "calls": 1,
+   "calls_sha": "d2b65fdaeded0d0e",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": false
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 84,
+   "prompt_sha": "eefcb5eb478ac8ac",
+   "status": "200",
+   "think": []
+  },
+  "bailing_hybrid|enable_thinking=false|default=off|limit=32768": {
+   "budget": 0,
+   "calls": 1,
+   "calls_sha": "d2b65fdaeded0d0e",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": false
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 84,
+   "prompt_sha": "eefcb5eb478ac8ac",
+   "status": "200",
+   "think": []
+  },
+  "bailing_hybrid|enable_thinking=false|default=xhigh|limit=2048": {
+   "budget": 0,
+   "calls": 3,
+   "calls_sha": "9ae93466f78012c3",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": false,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 84,
+   "prompt_sha": "eefcb5eb478ac8ac",
+   "status": "200",
+   "think": []
+  },
+  "bailing_hybrid|enable_thinking=false|default=xhigh|limit=32768": {
+   "budget": 0,
+   "calls": 3,
+   "calls_sha": "9ae93466f78012c3",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": false,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 84,
+   "prompt_sha": "eefcb5eb478ac8ac",
+   "status": "200",
+   "think": []
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=dict|default=-|limit=2048": {
+   "budget": null,
+   "calls": 0,
+   "calls_sha": "4f53cda18c2baa0c",
+   "kwargs": {},
+   "max_new": null,
+   "monitor": null,
+   "prompt_len": 0,
+   "prompt_sha": "4f53cda18c2baa0c",
+   "status": "400",
+   "think": []
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=dict|default=-|limit=32768": {
+   "budget": null,
+   "calls": 0,
+   "calls_sha": "4f53cda18c2baa0c",
+   "kwargs": {},
+   "max_new": null,
+   "monitor": null,
+   "prompt_len": 0,
+   "prompt_sha": "4f53cda18c2baa0c",
+   "status": "400",
+   "think": []
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=dict|default=low|limit=2048": {
+   "budget": null,
+   "calls": 0,
+   "calls_sha": "4f53cda18c2baa0c",
+   "kwargs": {},
+   "max_new": null,
+   "monitor": null,
+   "prompt_len": 0,
+   "prompt_sha": "4f53cda18c2baa0c",
+   "status": "400",
+   "think": []
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=dict|default=low|limit=32768": {
+   "budget": null,
+   "calls": 0,
+   "calls_sha": "4f53cda18c2baa0c",
+   "kwargs": {},
+   "max_new": null,
+   "monitor": null,
+   "prompt_len": 0,
+   "prompt_sha": "4f53cda18c2baa0c",
+   "status": "400",
+   "think": []
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=dict|default=medium|limit=2048": {
+   "budget": null,
+   "calls": 0,
+   "calls_sha": "4f53cda18c2baa0c",
+   "kwargs": {},
+   "max_new": null,
+   "monitor": null,
+   "prompt_len": 0,
+   "prompt_sha": "4f53cda18c2baa0c",
+   "status": "400",
+   "think": []
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=dict|default=medium|limit=32768": {
+   "budget": null,
+   "calls": 0,
+   "calls_sha": "4f53cda18c2baa0c",
+   "kwargs": {},
+   "max_new": null,
+   "monitor": null,
+   "prompt_len": 0,
+   "prompt_sha": "4f53cda18c2baa0c",
+   "status": "400",
+   "think": []
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=dict|default=off|limit=2048": {
+   "budget": null,
+   "calls": 0,
+   "calls_sha": "4f53cda18c2baa0c",
+   "kwargs": {},
+   "max_new": null,
+   "monitor": null,
+   "prompt_len": 0,
+   "prompt_sha": "4f53cda18c2baa0c",
+   "status": "400",
+   "think": []
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=dict|default=off|limit=32768": {
+   "budget": null,
+   "calls": 0,
+   "calls_sha": "4f53cda18c2baa0c",
+   "kwargs": {},
+   "max_new": null,
+   "monitor": null,
+   "prompt_len": 0,
+   "prompt_sha": "4f53cda18c2baa0c",
+   "status": "400",
+   "think": []
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=dict|default=xhigh|limit=2048": {
+   "budget": null,
+   "calls": 0,
+   "calls_sha": "4f53cda18c2baa0c",
+   "kwargs": {},
+   "max_new": null,
+   "monitor": null,
+   "prompt_len": 0,
+   "prompt_sha": "4f53cda18c2baa0c",
+   "status": "400",
+   "think": []
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=dict|default=xhigh|limit=32768": {
+   "budget": null,
+   "calls": 0,
+   "calls_sha": "4f53cda18c2baa0c",
+   "kwargs": {},
+   "max_new": null,
+   "monitor": null,
+   "prompt_len": 0,
+   "prompt_sha": "4f53cda18c2baa0c",
+   "status": "400",
+   "think": []
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=high|default=-|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "63d1085d122345d1",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 16384 (chat_template_kwargs.reasoning_effort), in force 16384, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=high|default=-|limit=32768": {
+   "budget": 16384,
+   "calls": 3,
+   "calls_sha": "63d1085d122345d1",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 16384 (chat_template_kwargs.reasoning_effort), in force 16384, answer reserve 2048 of 32768 -> cap 16384"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=high|default=low|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 16384 (chat_template_kwargs.reasoning_effort), in force 16384, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=high|default=low|limit=32768": {
+   "budget": 16384,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 16384 (chat_template_kwargs.reasoning_effort), in force 16384, answer reserve 2048 of 32768 -> cap 16384"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=high|default=medium|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 16384 (chat_template_kwargs.reasoning_effort), in force 16384, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=high|default=medium|limit=32768": {
+   "budget": 16384,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 16384 (chat_template_kwargs.reasoning_effort), in force 16384, answer reserve 2048 of 32768 -> cap 16384"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=high|default=off|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "63d1085d122345d1",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 16384 (chat_template_kwargs.reasoning_effort), in force 16384, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=high|default=off|limit=32768": {
+   "budget": 16384,
+   "calls": 3,
+   "calls_sha": "63d1085d122345d1",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 16384 (chat_template_kwargs.reasoning_effort), in force 16384, answer reserve 2048 of 32768 -> cap 16384"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=high|default=xhigh|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 16384 (chat_template_kwargs.reasoning_effort), in force 16384, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=high|default=xhigh|limit=32768": {
+   "budget": 16384,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 16384 (chat_template_kwargs.reasoning_effort), in force 16384, answer reserve 2048 of 32768 -> cap 16384"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=list|default=-|limit=2048": {
+   "budget": null,
+   "calls": 0,
+   "calls_sha": "4f53cda18c2baa0c",
+   "kwargs": {},
+   "max_new": null,
+   "monitor": null,
+   "prompt_len": 0,
+   "prompt_sha": "4f53cda18c2baa0c",
+   "status": "400",
+   "think": []
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=list|default=-|limit=32768": {
+   "budget": null,
+   "calls": 0,
+   "calls_sha": "4f53cda18c2baa0c",
+   "kwargs": {},
+   "max_new": null,
+   "monitor": null,
+   "prompt_len": 0,
+   "prompt_sha": "4f53cda18c2baa0c",
+   "status": "400",
+   "think": []
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=list|default=low|limit=2048": {
+   "budget": null,
+   "calls": 0,
+   "calls_sha": "4f53cda18c2baa0c",
+   "kwargs": {},
+   "max_new": null,
+   "monitor": null,
+   "prompt_len": 0,
+   "prompt_sha": "4f53cda18c2baa0c",
+   "status": "400",
+   "think": []
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=list|default=low|limit=32768": {
+   "budget": null,
+   "calls": 0,
+   "calls_sha": "4f53cda18c2baa0c",
+   "kwargs": {},
+   "max_new": null,
+   "monitor": null,
+   "prompt_len": 0,
+   "prompt_sha": "4f53cda18c2baa0c",
+   "status": "400",
+   "think": []
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=list|default=medium|limit=2048": {
+   "budget": null,
+   "calls": 0,
+   "calls_sha": "4f53cda18c2baa0c",
+   "kwargs": {},
+   "max_new": null,
+   "monitor": null,
+   "prompt_len": 0,
+   "prompt_sha": "4f53cda18c2baa0c",
+   "status": "400",
+   "think": []
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=list|default=medium|limit=32768": {
+   "budget": null,
+   "calls": 0,
+   "calls_sha": "4f53cda18c2baa0c",
+   "kwargs": {},
+   "max_new": null,
+   "monitor": null,
+   "prompt_len": 0,
+   "prompt_sha": "4f53cda18c2baa0c",
+   "status": "400",
+   "think": []
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=list|default=off|limit=2048": {
+   "budget": null,
+   "calls": 0,
+   "calls_sha": "4f53cda18c2baa0c",
+   "kwargs": {},
+   "max_new": null,
+   "monitor": null,
+   "prompt_len": 0,
+   "prompt_sha": "4f53cda18c2baa0c",
+   "status": "400",
+   "think": []
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=list|default=off|limit=32768": {
+   "budget": null,
+   "calls": 0,
+   "calls_sha": "4f53cda18c2baa0c",
+   "kwargs": {},
+   "max_new": null,
+   "monitor": null,
+   "prompt_len": 0,
+   "prompt_sha": "4f53cda18c2baa0c",
+   "status": "400",
+   "think": []
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=list|default=xhigh|limit=2048": {
+   "budget": null,
+   "calls": 0,
+   "calls_sha": "4f53cda18c2baa0c",
+   "kwargs": {},
+   "max_new": null,
+   "monitor": null,
+   "prompt_len": 0,
+   "prompt_sha": "4f53cda18c2baa0c",
+   "status": "400",
+   "think": []
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=list|default=xhigh|limit=32768": {
+   "budget": null,
+   "calls": 0,
+   "calls_sha": "4f53cda18c2baa0c",
+   "kwargs": {},
+   "max_new": null,
+   "monitor": null,
+   "prompt_len": 0,
+   "prompt_sha": "4f53cda18c2baa0c",
+   "status": "400",
+   "think": []
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=low|default=-|limit=2048": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (chat_template_kwargs.reasoning_effort), in force 1024, answer reserve 512 of 2048 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=low|default=-|limit=32768": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (chat_template_kwargs.reasoning_effort), in force 1024, answer reserve 2048 of 32768 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=low|default=low|limit=2048": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (chat_template_kwargs.reasoning_effort), in force 1024, answer reserve 512 of 2048 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=low|default=low|limit=32768": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (chat_template_kwargs.reasoning_effort), in force 1024, answer reserve 2048 of 32768 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=low|default=medium|limit=2048": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (chat_template_kwargs.reasoning_effort), in force 1024, answer reserve 512 of 2048 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=low|default=medium|limit=32768": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (chat_template_kwargs.reasoning_effort), in force 1024, answer reserve 2048 of 32768 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=low|default=off|limit=2048": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (chat_template_kwargs.reasoning_effort), in force 1024, answer reserve 512 of 2048 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=low|default=off|limit=32768": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (chat_template_kwargs.reasoning_effort), in force 1024, answer reserve 2048 of 32768 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=low|default=xhigh|limit=2048": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (chat_template_kwargs.reasoning_effort), in force 1024, answer reserve 512 of 2048 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=low|default=xhigh|limit=32768": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (chat_template_kwargs.reasoning_effort), in force 1024, answer reserve 2048 of 32768 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=max|default=-|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (chat_template_kwargs.reasoning_effort), in force none, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=max|default=-|limit=32768": {
+   "budget": 30719,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (chat_template_kwargs.reasoning_effort), in force none, answer reserve 2048 of 32768 -> cap 30719"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=max|default=low|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (chat_template_kwargs.reasoning_effort), in force none, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=max|default=low|limit=32768": {
+   "budget": 30719,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (chat_template_kwargs.reasoning_effort), in force none, answer reserve 2048 of 32768 -> cap 30719"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=max|default=medium|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (chat_template_kwargs.reasoning_effort), in force none, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=max|default=medium|limit=32768": {
+   "budget": 30719,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (chat_template_kwargs.reasoning_effort), in force none, answer reserve 2048 of 32768 -> cap 30719"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=max|default=off|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (chat_template_kwargs.reasoning_effort), in force none, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=max|default=off|limit=32768": {
+   "budget": 30719,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (chat_template_kwargs.reasoning_effort), in force none, answer reserve 2048 of 32768 -> cap 30719"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=max|default=xhigh|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (chat_template_kwargs.reasoning_effort), in force none, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=max|default=xhigh|limit=32768": {
+   "budget": 30719,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (chat_template_kwargs.reasoning_effort), in force none, answer reserve 2048 of 32768 -> cap 30719"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=medium|default=-|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 8192 (chat_template_kwargs.reasoning_effort), in force 8192, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=medium|default=-|limit=32768": {
+   "budget": 8192,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 8192 (chat_template_kwargs.reasoning_effort), in force 8192, answer reserve 2048 of 32768 -> cap 8192"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=medium|default=low|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 8192 (chat_template_kwargs.reasoning_effort), in force 8192, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=medium|default=low|limit=32768": {
+   "budget": 8192,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 8192 (chat_template_kwargs.reasoning_effort), in force 8192, answer reserve 2048 of 32768 -> cap 8192"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=medium|default=medium|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 8192 (chat_template_kwargs.reasoning_effort), in force 8192, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=medium|default=medium|limit=32768": {
+   "budget": 8192,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 8192 (chat_template_kwargs.reasoning_effort), in force 8192, answer reserve 2048 of 32768 -> cap 8192"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=medium|default=off|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 8192 (chat_template_kwargs.reasoning_effort), in force 8192, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=medium|default=off|limit=32768": {
+   "budget": 8192,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 8192 (chat_template_kwargs.reasoning_effort), in force 8192, answer reserve 2048 of 32768 -> cap 8192"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=medium|default=xhigh|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 8192 (chat_template_kwargs.reasoning_effort), in force 8192, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=medium|default=xhigh|limit=32768": {
+   "budget": 8192,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 8192 (chat_template_kwargs.reasoning_effort), in force 8192, answer reserve 2048 of 32768 -> cap 8192"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=minimal|default=-|limit=2048": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (chat_template_kwargs.reasoning_effort), in force 1024, answer reserve 512 of 2048 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=minimal|default=-|limit=32768": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (chat_template_kwargs.reasoning_effort), in force 1024, answer reserve 2048 of 32768 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=minimal|default=low|limit=2048": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (chat_template_kwargs.reasoning_effort), in force 1024, answer reserve 512 of 2048 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=minimal|default=low|limit=32768": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (chat_template_kwargs.reasoning_effort), in force 1024, answer reserve 2048 of 32768 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=minimal|default=medium|limit=2048": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (chat_template_kwargs.reasoning_effort), in force 1024, answer reserve 512 of 2048 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=minimal|default=medium|limit=32768": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (chat_template_kwargs.reasoning_effort), in force 1024, answer reserve 2048 of 32768 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=minimal|default=off|limit=2048": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (chat_template_kwargs.reasoning_effort), in force 1024, answer reserve 512 of 2048 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=minimal|default=off|limit=32768": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (chat_template_kwargs.reasoning_effort), in force 1024, answer reserve 2048 of 32768 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=minimal|default=xhigh|limit=2048": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (chat_template_kwargs.reasoning_effort), in force 1024, answer reserve 512 of 2048 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=minimal|default=xhigh|limit=32768": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (chat_template_kwargs.reasoning_effort), in force 1024, answer reserve 2048 of 32768 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=none|default=-|limit=2048": {
+   "budget": 0,
+   "calls": 3,
+   "calls_sha": "48061261a8819318",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": false
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 84,
+   "prompt_sha": "eefcb5eb478ac8ac",
+   "status": "200",
+   "think": []
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=none|default=-|limit=32768": {
+   "budget": 0,
+   "calls": 3,
+   "calls_sha": "48061261a8819318",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": false
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 84,
+   "prompt_sha": "eefcb5eb478ac8ac",
+   "status": "200",
+   "think": []
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=none|default=low|limit=2048": {
+   "budget": 0,
+   "calls": 3,
+   "calls_sha": "2e0c7909a2f7145e",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": false,
+    "reasoning_effort": "low"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 84,
+   "prompt_sha": "eefcb5eb478ac8ac",
+   "status": "200",
+   "think": []
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=none|default=low|limit=32768": {
+   "budget": 0,
+   "calls": 3,
+   "calls_sha": "2e0c7909a2f7145e",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": false,
+    "reasoning_effort": "low"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 84,
+   "prompt_sha": "eefcb5eb478ac8ac",
+   "status": "200",
+   "think": []
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=none|default=medium|limit=2048": {
+   "budget": 0,
+   "calls": 3,
+   "calls_sha": "275a33fc081c3d65",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": false,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 84,
+   "prompt_sha": "eefcb5eb478ac8ac",
+   "status": "200",
+   "think": []
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=none|default=medium|limit=32768": {
+   "budget": 0,
+   "calls": 3,
+   "calls_sha": "275a33fc081c3d65",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": false,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 84,
+   "prompt_sha": "eefcb5eb478ac8ac",
+   "status": "200",
+   "think": []
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=none|default=off|limit=2048": {
+   "budget": 0,
+   "calls": 3,
+   "calls_sha": "48061261a8819318",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": false
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 84,
+   "prompt_sha": "eefcb5eb478ac8ac",
+   "status": "200",
+   "think": []
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=none|default=off|limit=32768": {
+   "budget": 0,
+   "calls": 3,
+   "calls_sha": "48061261a8819318",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": false
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 84,
+   "prompt_sha": "eefcb5eb478ac8ac",
+   "status": "200",
+   "think": []
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=none|default=xhigh|limit=2048": {
+   "budget": 0,
+   "calls": 3,
+   "calls_sha": "9ae93466f78012c3",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": false,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 84,
+   "prompt_sha": "eefcb5eb478ac8ac",
+   "status": "200",
+   "think": []
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=none|default=xhigh|limit=32768": {
+   "budget": 0,
+   "calls": 3,
+   "calls_sha": "9ae93466f78012c3",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": false,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 84,
+   "prompt_sha": "eefcb5eb478ac8ac",
+   "status": "200",
+   "think": []
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=xhigh|default=-|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (chat_template_kwargs.reasoning_effort), in force none, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=xhigh|default=-|limit=32768": {
+   "budget": 30719,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (chat_template_kwargs.reasoning_effort), in force none, answer reserve 2048 of 32768 -> cap 30719"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=xhigh|default=low|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (chat_template_kwargs.reasoning_effort), in force none, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=xhigh|default=low|limit=32768": {
+   "budget": 30719,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (chat_template_kwargs.reasoning_effort), in force none, answer reserve 2048 of 32768 -> cap 30719"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=xhigh|default=medium|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (chat_template_kwargs.reasoning_effort), in force none, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=xhigh|default=medium|limit=32768": {
+   "budget": 30719,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (chat_template_kwargs.reasoning_effort), in force none, answer reserve 2048 of 32768 -> cap 30719"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=xhigh|default=off|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (chat_template_kwargs.reasoning_effort), in force none, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=xhigh|default=off|limit=32768": {
+   "budget": 30719,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (chat_template_kwargs.reasoning_effort), in force none, answer reserve 2048 of 32768 -> cap 30719"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=xhigh|default=xhigh|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (chat_template_kwargs.reasoning_effort), in force none, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|kwargs.reasoning_effort=xhigh|default=xhigh|limit=32768": {
+   "budget": 30719,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (chat_template_kwargs.reasoning_effort), in force none, answer reserve 2048 of 32768 -> cap 30719"
+   ]
+  },
+  "bailing_hybrid|max_reasoning_tokens=512|default=-|limit=2048": {
+   "budget": 512,
+   "calls": 3,
+   "calls_sha": "63d1085d122345d1",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 512 (max_reasoning_tokens), in force 512, answer reserve 512 of 2048 -> cap 512"
+   ]
+  },
+  "bailing_hybrid|max_reasoning_tokens=512|default=-|limit=32768": {
+   "budget": 512,
+   "calls": 3,
+   "calls_sha": "63d1085d122345d1",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 512 (max_reasoning_tokens), in force 512, answer reserve 2048 of 32768 -> cap 512"
+   ]
+  },
+  "bailing_hybrid|max_reasoning_tokens=512|default=low|limit=2048": {
+   "budget": 512,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 512 (max_reasoning_tokens), in force 512, answer reserve 512 of 2048 -> cap 512"
+   ]
+  },
+  "bailing_hybrid|max_reasoning_tokens=512|default=low|limit=32768": {
+   "budget": 512,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 512 (max_reasoning_tokens), in force 512, answer reserve 2048 of 32768 -> cap 512"
+   ]
+  },
+  "bailing_hybrid|max_reasoning_tokens=512|default=medium|limit=2048": {
+   "budget": 512,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 512 (max_reasoning_tokens), in force 512, answer reserve 512 of 2048 -> cap 512"
+   ]
+  },
+  "bailing_hybrid|max_reasoning_tokens=512|default=medium|limit=32768": {
+   "budget": 512,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 512 (max_reasoning_tokens), in force 512, answer reserve 2048 of 32768 -> cap 512"
+   ]
+  },
+  "bailing_hybrid|max_reasoning_tokens=512|default=off|limit=2048": {
+   "budget": 512,
+   "calls": 3,
+   "calls_sha": "63d1085d122345d1",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 512 (max_reasoning_tokens), in force 512, answer reserve 512 of 2048 -> cap 512"
+   ]
+  },
+  "bailing_hybrid|max_reasoning_tokens=512|default=off|limit=32768": {
+   "budget": 512,
+   "calls": 3,
+   "calls_sha": "63d1085d122345d1",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 512 (max_reasoning_tokens), in force 512, answer reserve 2048 of 32768 -> cap 512"
+   ]
+  },
+  "bailing_hybrid|max_reasoning_tokens=512|default=xhigh|limit=2048": {
+   "budget": 512,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 512 (max_reasoning_tokens), in force 512, answer reserve 512 of 2048 -> cap 512"
+   ]
+  },
+  "bailing_hybrid|max_reasoning_tokens=512|default=xhigh|limit=32768": {
+   "budget": 512,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 512 (max_reasoning_tokens), in force 512, answer reserve 2048 of 32768 -> cap 512"
+   ]
+  },
+  "bailing_hybrid|nothing|default=-|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "63d1085d122345d1",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> answer reserve 512 of 2048, in force none -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|nothing|default=-|limit=32768": {
+   "budget": 30719,
+   "calls": 3,
+   "calls_sha": "63d1085d122345d1",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> answer reserve 2048 of 32768, in force none -> cap 30719"
+   ]
+  },
+  "bailing_hybrid|nothing|default=low|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> answer reserve 512 of 2048, in force none -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|nothing|default=low|limit=32768": {
+   "budget": 30719,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> answer reserve 2048 of 32768, in force none -> cap 30719"
+   ]
+  },
+  "bailing_hybrid|nothing|default=medium|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> answer reserve 512 of 2048, in force none -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|nothing|default=medium|limit=32768": {
+   "budget": 30719,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> answer reserve 2048 of 32768, in force none -> cap 30719"
+   ]
+  },
+  "bailing_hybrid|nothing|default=off|limit=2048": {
+   "budget": 0,
+   "calls": 3,
+   "calls_sha": "48061261a8819318",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": false
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 84,
+   "prompt_sha": "eefcb5eb478ac8ac",
+   "status": "200",
+   "think": []
+  },
+  "bailing_hybrid|nothing|default=off|limit=32768": {
+   "budget": 0,
+   "calls": 3,
+   "calls_sha": "48061261a8819318",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": false
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 84,
+   "prompt_sha": "eefcb5eb478ac8ac",
+   "status": "200",
+   "think": []
+  },
+  "bailing_hybrid|nothing|default=xhigh|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> answer reserve 512 of 2048, in force none -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|nothing|default=xhigh|limit=32768": {
+   "budget": 30719,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> answer reserve 2048 of 32768, in force none -> cap 30719"
+   ]
+  },
+  "bailing_hybrid|reasoning.enabled|default=-|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 8192 (reasoning.enabled), in force 8192, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|reasoning.enabled|default=-|limit=32768": {
+   "budget": 8192,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 8192 (reasoning.enabled), in force 8192, answer reserve 2048 of 32768 -> cap 8192"
+   ]
+  },
+  "bailing_hybrid|reasoning.enabled|default=low|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 8192 (reasoning.enabled), in force 8192, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|reasoning.enabled|default=low|limit=32768": {
+   "budget": 8192,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 8192 (reasoning.enabled), in force 8192, answer reserve 2048 of 32768 -> cap 8192"
+   ]
+  },
+  "bailing_hybrid|reasoning.enabled|default=medium|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 8192 (reasoning.enabled), in force 8192, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|reasoning.enabled|default=medium|limit=32768": {
+   "budget": 8192,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 8192 (reasoning.enabled), in force 8192, answer reserve 2048 of 32768 -> cap 8192"
+   ]
+  },
+  "bailing_hybrid|reasoning.enabled|default=off|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 8192 (reasoning.enabled), in force 8192, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|reasoning.enabled|default=off|limit=32768": {
+   "budget": 8192,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 8192 (reasoning.enabled), in force 8192, answer reserve 2048 of 32768 -> cap 8192"
+   ]
+  },
+  "bailing_hybrid|reasoning.enabled|default=xhigh|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 8192 (reasoning.enabled), in force 8192, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|reasoning.enabled|default=xhigh|limit=32768": {
+   "budget": 8192,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 8192 (reasoning.enabled), in force 8192, answer reserve 2048 of 32768 -> cap 8192"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=high|default=-|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "63d1085d122345d1",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 16384 (reasoning_effort), in force 16384, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=high|default=-|limit=32768": {
+   "budget": 16384,
+   "calls": 3,
+   "calls_sha": "63d1085d122345d1",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 16384 (reasoning_effort), in force 16384, answer reserve 2048 of 32768 -> cap 16384"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=high|default=low|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 16384 (reasoning_effort), in force 16384, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=high|default=low|limit=32768": {
+   "budget": 16384,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 16384 (reasoning_effort), in force 16384, answer reserve 2048 of 32768 -> cap 16384"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=high|default=medium|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 16384 (reasoning_effort), in force 16384, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=high|default=medium|limit=32768": {
+   "budget": 16384,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 16384 (reasoning_effort), in force 16384, answer reserve 2048 of 32768 -> cap 16384"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=high|default=off|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "63d1085d122345d1",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 16384 (reasoning_effort), in force 16384, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=high|default=off|limit=32768": {
+   "budget": 16384,
+   "calls": 3,
+   "calls_sha": "63d1085d122345d1",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 16384 (reasoning_effort), in force 16384, answer reserve 2048 of 32768 -> cap 16384"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=high|default=xhigh|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 16384 (reasoning_effort), in force 16384, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=high|default=xhigh|limit=32768": {
+   "budget": 16384,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 16384 (reasoning_effort), in force 16384, answer reserve 2048 of 32768 -> cap 16384"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=low|default=-|limit=2048": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (reasoning_effort), in force 1024, answer reserve 512 of 2048 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=low|default=-|limit=32768": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (reasoning_effort), in force 1024, answer reserve 2048 of 32768 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=low|default=low|limit=2048": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (reasoning_effort), in force 1024, answer reserve 512 of 2048 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=low|default=low|limit=32768": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (reasoning_effort), in force 1024, answer reserve 2048 of 32768 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=low|default=medium|limit=2048": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (reasoning_effort), in force 1024, answer reserve 512 of 2048 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=low|default=medium|limit=32768": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (reasoning_effort), in force 1024, answer reserve 2048 of 32768 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=low|default=off|limit=2048": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (reasoning_effort), in force 1024, answer reserve 512 of 2048 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=low|default=off|limit=32768": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (reasoning_effort), in force 1024, answer reserve 2048 of 32768 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=low|default=xhigh|limit=2048": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (reasoning_effort), in force 1024, answer reserve 512 of 2048 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=low|default=xhigh|limit=32768": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (reasoning_effort), in force 1024, answer reserve 2048 of 32768 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=max|default=-|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (reasoning_effort), in force none, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=max|default=-|limit=32768": {
+   "budget": 30719,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (reasoning_effort), in force none, answer reserve 2048 of 32768 -> cap 30719"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=max|default=low|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (reasoning_effort), in force none, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=max|default=low|limit=32768": {
+   "budget": 30719,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (reasoning_effort), in force none, answer reserve 2048 of 32768 -> cap 30719"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=max|default=medium|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (reasoning_effort), in force none, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=max|default=medium|limit=32768": {
+   "budget": 30719,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (reasoning_effort), in force none, answer reserve 2048 of 32768 -> cap 30719"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=max|default=off|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (reasoning_effort), in force none, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=max|default=off|limit=32768": {
+   "budget": 30719,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (reasoning_effort), in force none, answer reserve 2048 of 32768 -> cap 30719"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=max|default=xhigh|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (reasoning_effort), in force none, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=max|default=xhigh|limit=32768": {
+   "budget": 30719,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (reasoning_effort), in force none, answer reserve 2048 of 32768 -> cap 30719"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=medium|default=-|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 8192 (reasoning_effort), in force 8192, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=medium|default=-|limit=32768": {
+   "budget": 8192,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 8192 (reasoning_effort), in force 8192, answer reserve 2048 of 32768 -> cap 8192"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=medium|default=low|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 8192 (reasoning_effort), in force 8192, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=medium|default=low|limit=32768": {
+   "budget": 8192,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 8192 (reasoning_effort), in force 8192, answer reserve 2048 of 32768 -> cap 8192"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=medium|default=medium|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 8192 (reasoning_effort), in force 8192, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=medium|default=medium|limit=32768": {
+   "budget": 8192,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 8192 (reasoning_effort), in force 8192, answer reserve 2048 of 32768 -> cap 8192"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=medium|default=off|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 8192 (reasoning_effort), in force 8192, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=medium|default=off|limit=32768": {
+   "budget": 8192,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 8192 (reasoning_effort), in force 8192, answer reserve 2048 of 32768 -> cap 8192"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=medium|default=xhigh|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 8192 (reasoning_effort), in force 8192, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=medium|default=xhigh|limit=32768": {
+   "budget": 8192,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 8192 (reasoning_effort), in force 8192, answer reserve 2048 of 32768 -> cap 8192"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=minimal|default=-|limit=2048": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (reasoning_effort), in force 1024, answer reserve 512 of 2048 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=minimal|default=-|limit=32768": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (reasoning_effort), in force 1024, answer reserve 2048 of 32768 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=minimal|default=low|limit=2048": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (reasoning_effort), in force 1024, answer reserve 512 of 2048 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=minimal|default=low|limit=32768": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (reasoning_effort), in force 1024, answer reserve 2048 of 32768 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=minimal|default=medium|limit=2048": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (reasoning_effort), in force 1024, answer reserve 512 of 2048 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=minimal|default=medium|limit=32768": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (reasoning_effort), in force 1024, answer reserve 2048 of 32768 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=minimal|default=off|limit=2048": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (reasoning_effort), in force 1024, answer reserve 512 of 2048 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=minimal|default=off|limit=32768": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (reasoning_effort), in force 1024, answer reserve 2048 of 32768 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=minimal|default=xhigh|limit=2048": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (reasoning_effort), in force 1024, answer reserve 512 of 2048 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=minimal|default=xhigh|limit=32768": {
+   "budget": 1024,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 1024 (reasoning_effort), in force 1024, answer reserve 2048 of 32768 -> cap 1024"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=none|default=-|limit=2048": {
+   "budget": 0,
+   "calls": 3,
+   "calls_sha": "48061261a8819318",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": false
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 84,
+   "prompt_sha": "eefcb5eb478ac8ac",
+   "status": "200",
+   "think": []
+  },
+  "bailing_hybrid|reasoning_effort=none|default=-|limit=32768": {
+   "budget": 0,
+   "calls": 3,
+   "calls_sha": "48061261a8819318",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": false
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 84,
+   "prompt_sha": "eefcb5eb478ac8ac",
+   "status": "200",
+   "think": []
+  },
+  "bailing_hybrid|reasoning_effort=none|default=low|limit=2048": {
+   "budget": 0,
+   "calls": 3,
+   "calls_sha": "2e0c7909a2f7145e",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": false,
+    "reasoning_effort": "low"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 84,
+   "prompt_sha": "eefcb5eb478ac8ac",
+   "status": "200",
+   "think": []
+  },
+  "bailing_hybrid|reasoning_effort=none|default=low|limit=32768": {
+   "budget": 0,
+   "calls": 3,
+   "calls_sha": "2e0c7909a2f7145e",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": false,
+    "reasoning_effort": "low"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 84,
+   "prompt_sha": "eefcb5eb478ac8ac",
+   "status": "200",
+   "think": []
+  },
+  "bailing_hybrid|reasoning_effort=none|default=medium|limit=2048": {
+   "budget": 0,
+   "calls": 3,
+   "calls_sha": "275a33fc081c3d65",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": false,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 84,
+   "prompt_sha": "eefcb5eb478ac8ac",
+   "status": "200",
+   "think": []
+  },
+  "bailing_hybrid|reasoning_effort=none|default=medium|limit=32768": {
+   "budget": 0,
+   "calls": 3,
+   "calls_sha": "275a33fc081c3d65",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": false,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 84,
+   "prompt_sha": "eefcb5eb478ac8ac",
+   "status": "200",
+   "think": []
+  },
+  "bailing_hybrid|reasoning_effort=none|default=off|limit=2048": {
+   "budget": 0,
+   "calls": 3,
+   "calls_sha": "48061261a8819318",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": false
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 84,
+   "prompt_sha": "eefcb5eb478ac8ac",
+   "status": "200",
+   "think": []
+  },
+  "bailing_hybrid|reasoning_effort=none|default=off|limit=32768": {
+   "budget": 0,
+   "calls": 3,
+   "calls_sha": "48061261a8819318",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": false
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 84,
+   "prompt_sha": "eefcb5eb478ac8ac",
+   "status": "200",
+   "think": []
+  },
+  "bailing_hybrid|reasoning_effort=none|default=xhigh|limit=2048": {
+   "budget": 0,
+   "calls": 3,
+   "calls_sha": "9ae93466f78012c3",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": false,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 84,
+   "prompt_sha": "eefcb5eb478ac8ac",
+   "status": "200",
+   "think": []
+  },
+  "bailing_hybrid|reasoning_effort=none|default=xhigh|limit=32768": {
+   "budget": 0,
+   "calls": 3,
+   "calls_sha": "9ae93466f78012c3",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": false,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 84,
+   "prompt_sha": "eefcb5eb478ac8ac",
+   "status": "200",
+   "think": []
+  },
+  "bailing_hybrid|reasoning_effort=xhigh|default=-|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (reasoning_effort), in force none, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=xhigh|default=-|limit=32768": {
+   "budget": 30719,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (reasoning_effort), in force none, answer reserve 2048 of 32768 -> cap 30719"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=xhigh|default=low|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (reasoning_effort), in force none, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=xhigh|default=low|limit=32768": {
+   "budget": 30719,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (reasoning_effort), in force none, answer reserve 2048 of 32768 -> cap 30719"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=xhigh|default=medium|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (reasoning_effort), in force none, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=xhigh|default=medium|limit=32768": {
+   "budget": 30719,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (reasoning_effort), in force none, answer reserve 2048 of 32768 -> cap 30719"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=xhigh|default=off|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (reasoning_effort), in force none, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=xhigh|default=off|limit=32768": {
+   "budget": 30719,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (reasoning_effort), in force none, answer reserve 2048 of 32768 -> cap 30719"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=xhigh|default=xhigh|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (reasoning_effort), in force none, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|reasoning_effort=xhigh|default=xhigh|limit=32768": {
+   "budget": 30719,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (reasoning_effort), in force none, answer reserve 2048 of 32768 -> cap 30719"
+   ]
+  },
+  "bailing_hybrid|thinking.type=enabled|default=-|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "63d1085d122345d1",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (thinking.type), in force none, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|thinking.type=enabled|default=-|limit=32768": {
+   "budget": 30719,
+   "calls": 3,
+   "calls_sha": "63d1085d122345d1",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (thinking.type), in force none, answer reserve 2048 of 32768 -> cap 30719"
+   ]
+  },
+  "bailing_hybrid|thinking.type=enabled|default=low|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (thinking.type), in force none, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|thinking.type=enabled|default=low|limit=32768": {
+   "budget": 30719,
+   "calls": 3,
+   "calls_sha": "56c89baf49ef7381",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (thinking.type), in force none, answer reserve 2048 of 32768 -> cap 30719"
+   ]
+  },
+  "bailing_hybrid|thinking.type=enabled|default=medium|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (thinking.type), in force none, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|thinking.type=enabled|default=medium|limit=32768": {
+   "budget": 30719,
+   "calls": 3,
+   "calls_sha": "321a65dc55fdb543",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "medium"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (thinking.type), in force none, answer reserve 2048 of 32768 -> cap 30719"
+   ]
+  },
+  "bailing_hybrid|thinking.type=enabled|default=off|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "63d1085d122345d1",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (thinking.type), in force none, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|thinking.type=enabled|default=off|limit=32768": {
+   "budget": 30719,
+   "calls": 3,
+   "calls_sha": "63d1085d122345d1",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (thinking.type), in force none, answer reserve 2048 of 32768 -> cap 30719"
+   ]
+  },
+  "bailing_hybrid|thinking.type=enabled|default=xhigh|limit=2048": {
+   "budget": 1535,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 2048,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (thinking.type), in force none, answer reserve 512 of 2048 -> cap 1535"
+   ]
+  },
+  "bailing_hybrid|thinking.type=enabled|default=xhigh|limit=32768": {
+   "budget": 30719,
+   "calls": 3,
+   "calls_sha": "3ea35f420fc38aad",
+   "kwargs": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   },
+   "max_new": 32768,
+   "monitor": false,
+   "prompt_len": 80,
+   "prompt_sha": "8ee064a5a06333f4",
+   "status": "200",
+   "think": [
+    "[think] <cid> client budget 0 (thinking.type), in force none, answer reserve 2048 of 32768 -> cap 30719"
+   ]
+  },
   "flint|enable_thinking=false|default=-|limit=2048": {
    "budget": 0,
    "calls": 3,
