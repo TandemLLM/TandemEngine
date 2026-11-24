@@ -16,6 +16,10 @@ keys and steps of 4 (so a short prompt crosses chunks); the kernels' own form ru
   6  twins (on a feed of 30, so blocks and prompts cross a chunk) and the self-check on the kernels themselves
      (kernels.py `norm`, `rot`, `mm` and k_mla_full.split in chunks of 32) in the Triton interpreter (skipped without
      Triton)
+  7  ENG-605 round 4 P4: a group whose `split` runs a prompt chunk's rows on the query-tiled program (`group(tile=3)`,
+     its `chunk_launch`): the prompt step's launches name it, the decode and block steps' do not, only the prompt
+     plan's digest moves; the twins of 1 hold on the host's tiled schedule
+  8  the twins of 6 with the kernels' tiled prompt program in the Triton interpreter (skipped without Triton)
 
 Run: python tests/test_ops_mla_split.py
 """
@@ -48,19 +52,20 @@ from tools import k_mla_full as KF  # noqa: E402
 CHUNK = 8
 
 
-def _host(chunk=CHUNK):
+def _host(chunk=CHUNK, tile=0):
     return types.SimpleNamespace(norm=MF._norm, rot=MF._rot, mm=K_.mm_reference, rows=MF._rows,
-                                 **vars(KF.group(chunk=chunk, device=False, bn=4)))
+                                 **vars(KF.group(chunk=chunk, device=False, bn=4, tile=tile)))
 
 
 HOST = _host()
 
 
-def _kernels(chunk=32):
+def _kernels(chunk=32, tile=0):
     if not KF.HAVE_TRITON:
         from scriptmode import Skip
         raise Skip("no Triton (the interpreter runs on the Spark CPU)")
-    return types.SimpleNamespace(norm=K_.norm, rot=K_.rot, mm=K_.mm, rows=K_.mla_rows, **vars(KF.group(chunk=chunk)))
+    return types.SimpleNamespace(norm=K_.norm, rot=K_.rot, mm=K_.mm, rows=K_.mla_rows,
+                                 **vars(KF.group(chunk=chunk, tile=tile)))
 
 
 def _model(group=HOST, block_rows=MF.BLOCK, seed=0):
@@ -231,6 +236,30 @@ def test_the_kernels_in_the_interpreter():
     # a feed of 30: the blocks (to 42 keys) and the prompts cross the kernel's chunk of 32
     got = _twins(G, [(7 * i + 3) % MF.VOCAB for i in range(30)])
     return got + "; " + _self_check(G, feeds=("decode",))
+
+
+# ------------------------------------------------------------------ 7
+def test_the_query_tiled_prompt_program_through_the_op():
+    tiled = _host(tile=3)
+    assert tiled.chunk_launch == "split_q3" and not hasattr(HOST, "chunk_launch")
+    op, _ = MF.layer(0, 0, tiled, list_keys=0)
+    want = {"chunk": "split_q3", "block": "split", "row": "split"}
+    for regime, name in want.items():
+        core = op.bind(regime)[0].subs[0]
+        assert core.launches == ("norm", "rot", "index_copy", "mm", name, "combine", "mm", "sigmoid_mul"), \
+            (regime, core.launches)
+    base, _ = MF.layer(0, 0, HOST, list_keys=0)
+    assert base.bind("chunk")[0].subs[0].launches[4] == "split"
+    a, b = Runtime(_model(tiled), "cpu", MF.MAX_LEN), Runtime(_model(), "cpu", MF.MAX_LEN)
+    assert a.plan_digest("chunk") != b.plan_digest("chunk")
+    assert a.plan_digest("row") == b.plan_digest("row") and a.plan_digest("block") == b.plan_digest("block")
+    return "launches " + str(want) + "; only the prompt plan's digest moves; " + _twins(tiled)
+
+
+# ------------------------------------------------------------------ 8
+def test_the_kernels_tiled_in_the_interpreter():
+    G = _kernels(tile=3)
+    return _twins(G, [(7 * i + 3) % MF.VOCAB for i in range(30)])
 
 
 if __name__ == "__main__":

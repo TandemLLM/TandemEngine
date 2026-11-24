@@ -24,6 +24,9 @@ LINGSANTE_TEST_SHARED (describe.py SHARED_KINDS; default describe.SHARED; round 
 "bank" (or LINGSANTE_TEST_SHARED_EXL3=1 for the "dense" side of an A/B) each MoE layer's shared expert is a random
 EXL3 expert at 6 bits on the device (the pack's form: the bank's expert E with "bank", fn_kernels.dense with "dense")
 and its dequantised bf16 matrices on the host; otherwise plain bf16 as before.
+LINGSANTE_TEST_MLA_TILE (describe.py MLA_TILES; default describe.MLA_TILE; round 4 P4, with LINGSANTE_TEST_MLA=split
+only): a prompt chunk's latent attention on k_mla_full's query-tiled program, on the device and on the host (its
+schedule's reference).
 """
 
 from __future__ import annotations
@@ -52,6 +55,7 @@ DEV_CFG = {**TINY, "hidden_size": 256, "intermediate_size": 384, "moe_intermedia
 MLA = os.environ.get("LINGSANTE_TEST_MLA", D.MLA)
 STORED = os.environ.get("LINGSANTE_TEST_STORED", D.STORED)
 SHARED = os.environ.get("LINGSANTE_TEST_SHARED", D.SHARED)
+MLA_TILE = int(os.environ.get("LINGSANTE_TEST_MLA_TILE", str(D.MLA_TILE)))
 SHARED_EXL3 = SHARED == "bank" or os.environ.get("LINGSANTE_TEST_SHARED_EXL3") == "1"
 ML = int(os.environ.get("LINGSANTE_TEST_ML", "512"))
 PROMPT_N = int(os.environ.get("LINGSANTE_TEST_PROMPT", "24"))
@@ -110,8 +114,10 @@ def models():
                     hw[s + w + ".weight"] = one.block(0, j).dequant().to(torch.bfloat16).cpu()
         host = Loaded(idx=None, W=hw, cuts={}, experts={li: _plain_bank(b, cfg.num_experts) for li, b in banks.items()})
         dl = Loaded(idx=None, W=dw, cuts={}, experts=banks)
-        _M.update(cfg=cfg, host=Runtime(D.describe(cfg, host, "cpu", ML, mla=MLA, shared=SHARED), "cpu", ML),
-                  dev=Runtime(D.describe(cfg, dl, "cuda", ML, mla=MLA, stored=STORED, shared=SHARED), "cuda", ML))
+        _M.update(cfg=cfg, host=Runtime(D.describe(cfg, host, "cpu", ML, mla=MLA, shared=SHARED, mla_tile=MLA_TILE),
+                                        "cpu", ML),
+                  dev=Runtime(D.describe(cfg, dl, "cuda", ML, mla=MLA, stored=STORED, shared=SHARED,
+                                         mla_tile=MLA_TILE), "cuda", ML))
     return _M["cfg"], _M["host"], _M["dev"]
 
 

@@ -244,9 +244,10 @@ GOLDEN_FP4 = {
     # its own mlp.dense (SHARED "dense" still the default; tools/k_moe_clamp's shared slot); ENG-595 round 4 V6:
     # attn.mla's rope_from option (the table still the default); round 4 V5: embed.image_rows before site 0 with the
     # plain stream's pre-site seam (ops/image_rows.py, ops/residual_add.py, passes/plan.py's pre_seam, engine/vision.py's
-    # mrope_cos_sin), its latent attention reading staged rotary rows (a text sequence's bits unchanged), unreleased,
-    # every other family's holds
-    "bailing_hybrid": "a4b6d5c1fe2e47413c97c52e4f570bce9c7ea70581f2dd8426335d8bcc6bfabd",
+    # mrope_cos_sin), its latent attention reading staged rotary rows (a text sequence's bits unchanged); round 4 P4:
+    # k_mla_full's query-tiled prompt program beside its row program and attn.mla's optional `chunk_launch` (MLA_TILE 0
+    # still the default), unreleased, every other family's holds
+    "bailing_hybrid": "d5597211b9ff2f9d970534c314ac0f8f4db8c43a2fc0c72c39e29c164c6cd25b",
 }
 #: adapters the refactor may move once (the coordinator's OK, 2026-10-22): Flint's knobs leave the shared
 #: table and its kernels take the generic launch option

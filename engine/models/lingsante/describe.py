@@ -3,7 +3,7 @@ whole forward as sites. Run on the host, the description is the model's torch re
 file, no engine and no serving module.
 
     describe(cfg, loaded, device="cpu", max_len=32768, dtype=bf16, list_keys=LIST_KEYS, mla=MLA, stored=STORED,
-             shared=SHARED) -> Model
+             shared=SHARED, mla_tile=MLA_TILE) -> Model
     Parts(cfg, loaded, ...)            the ops of one loaded model: a layer's `mixer`, `mlp`, the norms (`norm`,
                                        `post_norm`), `embed`, `head`, `residual`
     host_loaded(cfg, tensors, dtype=None) -> Loaded
@@ -61,7 +61,9 @@ Hy4-flash's references for the latent attention (engine/models/hy4_flash/kernels
     output norm on tools/fn_kernels.gated_norm
   - the latent attention on Hy4-flash's `norm`, `rot`, `mm` and `mla_rows`; with `mla="split"` (ENG-605 D3, design B1)
     its rows on tools/k_mla_full.split instead: keys in fixed 512-key chunks, a tree's paths through "anc", the class in
-    the graph key (the host's form: k_mla_full.split_reference)
+    the graph key (the host's form: k_mla_full.split_reference); with `mla_tile` (round 4 P4, "split" only) a prompt
+    chunk's rows on its query-tiled program, `mla_tile` rows a program, each row the row program's bits (the host's
+    form: k_mla_full.split_tiled_reference); decode steps and blocks unchanged
   - the router's fp32 scores on `gemv` (a prompt chunk's with `stored="tile"` on tools/k_gemv_tile), the grouped
     choice on tools/k_route_groups
   - an EXL3 bank's experts on tools/k_moe_clamp.pairs (its two launches, the clamp between where the layer has one);
@@ -111,6 +113,12 @@ LIST_KEYS = 128
 #: B1 moves it to "split" once, in round 4's window C, after its device proof (ling3-serve/round4/D3/device-todo.txt)
 MLA = "rows"
 MLA_KINDS = ("rows", "split")
+#: the latent attention's prompt program with MLA "split" (ENG-605 round 4 P4): 0 (the row program, one row a program,
+#: D3's) or the rows a program of tools/k_mla_full's query-tiled program (a chunk's keys loaded once for the program's
+#: rows, each row's own sums in the row program's order: its bits, EQ). It moves off 0 only after its device proof
+#: (ling3-serve/round4/P4/device-todo.txt); decode steps and blocks never take it
+MLA_TILE = 0
+MLA_TILES = (0, 2, 3, 4)
 #: the product of a weight read as stored (the routers, KDA's b gate, MLA's head gate): "gemv" (Hy4-flash's, one
 #: program an element, at every row count) or "tile" (ENG-605 round 4 P2: a call of at least TILE_MIN_ROWS rows on
 #: tools/k_gemv_tile.gemv, a tile of outputs a program, each element `gemv`'s own sum; decode and blocks stay on
@@ -451,9 +459,15 @@ class Parts:
     experts), on `device`, in `dtype`, for sequences of up to `max_len` rows."""
 
     def __init__(self, cfg, loaded, device="cpu", max_len: int = 32768, dtype=torch.bfloat16,
-                 list_keys: int = LIST_KEYS, mla: str = MLA, stored: str = STORED, shared: str = SHARED):
+                 list_keys: int = LIST_KEYS, mla: str = MLA, stored: str = STORED, shared: str = SHARED,
+                 mla_tile: int = MLA_TILE):
         if mla not in MLA_KINDS:
             raise ValueError(f"mla {mla!r}: one of {MLA_KINDS}")
+        if mla_tile not in MLA_TILES:
+            raise ValueError(f"mla_tile {mla_tile!r}: one of {MLA_TILES}")
+        if mla_tile and mla != "split":
+            raise ValueError(f"mla_tile {mla_tile} is the split kernel's prompt program (its rows' bits): mla \"split\", "
+                             f"not {mla!r}")
         if stored not in STORED_KINDS:
             raise ValueError(f"stored {stored!r}: one of {STORED_KINDS}")
         if shared not in SHARED_KINDS:
@@ -480,7 +494,7 @@ class Parts:
             self.mla_g = types.SimpleNamespace(norm=host_norm, rot=host_rot, mm=K.mm_reference,
                                                rows=K.mla_rows_reference)
             self.add_rms = add_rms
-        self.mla_kind, self.stored, self.shared = mla, stored, shared
+        self.mla_kind, self.stored, self.shared, self.mla_tile = mla, stored, shared, int(mla_tile)
         if shared == "bank":
             # the shared slot's constant columns, made here (never inside a capture): id E, weight 1
             self.slot = (torch.full((SLOT_ROWS, 1), cfg.num_experts, dtype=torch.int32, device=self.device),
@@ -489,7 +503,7 @@ class Parts:
             # the path members on the same group (attn.mla reads every row through them; a tree's paths by "anc", so
             # no list)
             from tools import k_mla_full as KF
-            for k, v in vars(KF.group(device=self.cuda)).items():
+            for k, v in vars(KF.group(device=self.cuda, tile=self.mla_tile)).items():
                 setattr(self.mla_g, k, v)
             self.list_keys = 0
 
@@ -632,11 +646,13 @@ class Parts:
 
 
 def describe(cfg, loaded, device="cpu", max_len: int = 32768, dtype=torch.bfloat16,
-             list_keys: int = LIST_KEYS, mla: str = MLA, stored: str = STORED, shared: str = SHARED) -> Model:
+             list_keys: int = LIST_KEYS, mla: str = MLA, stored: str = STORED, shared: str = SHARED,
+             mla_tile: int = MLA_TILE) -> Model:
     """The whole forward of a loaded model as sites (`mla`: the latent attention's row kernel, MLA_KINDS; `stored`:
-    the product of a weight read as stored, STORED_KINDS; `shared`: the shared expert's form, SHARED_KINDS)."""
+    the product of a weight read as stored, STORED_KINDS; `shared`: the shared expert's form, SHARED_KINDS;
+    `mla_tile`: with "split", a prompt chunk's rows a program of its query-tiled program, MLA_TILES)."""
     P = Parts(cfg, loaded, device=device, max_len=max_len, dtype=dtype, list_keys=list_keys, mla=mla,
-              stored=stored, shared=shared)
+              stored=stored, shared=shared, mla_tile=mla_tile)
     sites = []
     for li in range(cfg.num_hidden_layers):
         pre = {"pre": (P.image_rows(),), "pre_seam": {"norm": P.norm(0)}} if li == 0 else {}

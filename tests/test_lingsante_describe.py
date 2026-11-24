@@ -29,6 +29,11 @@ layer kinds (KDA, gated MLA, a dense MLP, MoE layers with and without SwiGLU lim
      STORED_TILE, fewer on Hy4-flash's `gemv`, the same roundings after; the plan digest names the kernel; the default
      still "gemv"; the host's description unchanged by it; an unknown kind refused (the kernel's bits:
      tests/test_k_gemv_tile.py, on the device)                 test_the_stored_products_of_a_chunk_in_tiles
+ 10  ENG-605 round 4 P4: `mla_tile` (with "split" only): a prompt chunk's rows on k_mla_full's query-tiled program
+     (the host's form: its schedule's reference), its name in the prompt plan's launches (decode and block plans
+     unchanged); the prompt pass's rows, its state and the decode after it are "split"'s to the bit; the default 0;
+     "rows" and an unknown tile refused (the kernel's bits: tests/test_k_mla_tiled.py, on the device)
+                                                       test_the_query_tiled_prompt_program
 
 The E1 proof (the description in fp32 against the vendor's model) runs outside the repository (it needs the vendor's
 code). CPU, no Triton. Run: python tests/test_lingsante_describe.py
@@ -441,6 +446,58 @@ def test_the_stored_products_of_a_chunk_in_tiles():
         raise AssertionError("an unknown stored kind was taken")
     return (f"from {D.TILE_MIN_ROWS} rows on the tile {D.STORED_TILE}, fewer on gemv; the digest names the kernel; "
             "the host unchanged")
+
+
+def test_the_query_tiled_prompt_program():
+    """ENG-605 round 4 P4 on the host: the description with `mla="split", mla_tile=t` against `mla="split"` (whatever
+    describe.MLA is: the option names the split kernel's prompt program)."""
+    from tools import k_mla_full as KF
+    assert D.MLA_TILE == 0 and D.MLA_TILES == (0, 2, 3, 4)
+    cfg = config_from_dict(TINY)
+    loaded = D.host_loaded(cfg, release_tensors(cfg, 0, 3.0))
+    base = D.describe(cfg, loaded, "cpu", MAX_LEN, mla="split")
+    rb = Runtime(base, "cpu", MAX_LEN)
+    long = [(7 * i + 3) % 60 for i in range(90)]
+    st_b = rb.new_state(MAX_LEN)
+    want = rb.prompt(st_b, long, head="all").float()
+    _, dec_b = _decode(rb, long[:20])
+    out = []
+    for t in (2, 3, 4):
+        m = D.describe(cfg, loaded, "cpu", MAX_LEN, mla="split", mla_tile=t)
+        mla = [s.op for s in m.sites if type(s.op).__name__ == "AttnMLA"]
+        assert mla and all(isinstance(op.G.split, KF._Host) and op.G.split.tile == t
+                           and op.G.chunk_launch == f"split_q{t}" for op in mla), t
+        rt = Runtime(m, "cpu", MAX_LEN)
+        assert rt.plan_digest("chunk") != rb.plan_digest("chunk"), t
+        assert rt.plan_digest("row") == rb.plan_digest("row") and rt.plan_digest("block") == rb.plan_digest("block"), t
+        launches = json.dumps(P.compile(m, "chunk").describe())
+        assert f'"split_q{t}"' in launches and '"split_q' not in json.dumps(P.compile(base, "chunk").describe())
+        st = rt.new_state(MAX_LEN)
+        got = rt.prompt(st, long, head="all").float()
+        assert torch.equal(got.view(torch.int32), want.view(torch.int32)), f"tile {t}: the prompt's rows"
+        for (k, a), (_, b) in zip(sorted(st.sections().items()), sorted(st_b.sections().items())):
+            assert torch.equal(a, b), (t, k)
+        for (n, a, _), (_, b, _) in zip(sorted(st.views(), key=lambda v: v[0]), sorted(st_b.views(), key=lambda v: v[0])):
+            assert torch.equal(a, b), (t, n)
+        _, dec = _decode(rt, long[:20])
+        assert torch.equal(dec.view(torch.int32), dec_b.view(torch.int32)), f"tile {t}: decode"
+        out.append(t)
+    for bad in ({"mla": "rows", "mla_tile": 4}, {"mla": "split", "mla_tile": 1}, {"mla": "split", "mla_tile": 5}):
+        try:
+            D.describe(cfg, loaded, "cpu", MAX_LEN, **bad)
+        except ValueError as e:
+            assert "mla_tile" in str(e), (bad, e)
+        else:
+            raise AssertionError(f"{bad} was taken")
+    if D.MLA == "rows":
+        try:
+            D.describe(cfg, loaded, "cpu", MAX_LEN, mla_tile=2)
+        except ValueError as e:
+            assert "split" in str(e)
+        else:
+            raise AssertionError("a tile on the rows kernel was taken")
+    return (f"tiles {out}: a {len(long)}-row prompt's rows, state and 20 decode steps equal split's; the prompt plan "
+            "names split_q<tile>, row and block plans unchanged; rows and unknown tiles refused")
 
 
 if __name__ == "__main__":

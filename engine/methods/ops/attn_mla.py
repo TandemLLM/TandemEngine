@@ -48,6 +48,9 @@ them in every regime instead of `group.rows`:
     group.class_of(keys, cap) -> ns              the call's context class (programs a row spreads over, never a row's
                                                  bits): the op's `ctx_class`, in the runtime's classes and the graph key
     group.anc                                    the ancestors' width
+    group.chunk_launch (optional)                the name of the program its `split` runs a prompt chunk's rows on
+                                                 when that is not the rows' own ("split"): the prompt step's launches
+                                                 record it, so the plan digest does (decode steps and blocks: "split")
 
 With them a tree's rows read their path through "anc" at any length, so there is no list (`list_keys` must be 0).
 
@@ -356,7 +359,8 @@ class AttnMLA(Op):
         for s in subs:
             props = props.weakest(s.props)
         core = Step(self.name, f"{self.name}.core/{regime}", core_fn, props, stateful=True, lanes="each",
-                    launches=("norm", "rot", "index_copy", "mm") + (("split", "combine") if split else ("rows",))
+                    launches=("norm", "rot", "index_copy", "mm")
+                    + (((getattr(G, "chunk_launch", "split") if chunk else "split"), "combine") if split else ("rows",))
                     + ("mm", "sigmoid_mul"),
                     scalars={"kind": self.kind, "heads": H, "qk": self.qk, "nope": nope, "rope": self.rope,
                              "v": self.v, "rank": R, "eps": eps, **self._options()}, subs=subs)
