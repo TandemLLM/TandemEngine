@@ -14,6 +14,10 @@ heads they do not). Projections plain bf16 (the device: Hy4-flash's `gemv`), the
 
 Every K check is torch.equal on logits rows, sections and counts. Skipped without a CUDA device that builds
 fn_kernels inline. Run: python tests/test_lingsante_device.py
+
+The latent attention's kernel and the lengths from the environment (ENG-605 D3, round 4 window C): LINGSANTE_TEST_MLA
+(describe.py MLA_KINDS; default describe.MLA), LINGSANTE_TEST_ML (max_len, default 512), LINGSANTE_TEST_PROMPT (the
+prompt's tokens, default 24; past 512 keys with "split" only: "rows" reads a tree by a list of LIST_KEYS).
 """
 
 from __future__ import annotations
@@ -39,8 +43,9 @@ DEV_CFG = {**TINY, "hidden_size": 256, "intermediate_size": 384, "moe_intermedia
            "moe_shared_expert_intermediate_size": 128, "num_attention_heads": 2, "num_key_value_heads": 2,
            "head_dim": 128, "kv_lora_rank": 512, "qk_nope_head_dim": 128, "qk_rope_head_dim": 64, "v_head_dim": 128,
            "rotary_dim": 64, "vocab_size": 128}
-ML = 512
-PROMPT_N = 24
+MLA = os.environ.get("LINGSANTE_TEST_MLA", D.MLA)
+ML = int(os.environ.get("LINGSANTE_TEST_ML", "512"))
+PROMPT_N = int(os.environ.get("LINGSANTE_TEST_PROMPT", "24"))
 STEPS = 32
 #: written before the first device run (ling3-serve/wp12/rules.md)
 RULES = {"p3_worst": 5e-2, "p3_median": 1e-2, "p3_state": 5e-2}
@@ -88,8 +93,8 @@ def models():
                  for li in rel.experts}
         host = Loaded(idx=None, W=rel.W, cuts={}, experts={li: _plain_bank(b, cfg.num_experts) for li, b in banks.items()})
         dl = Loaded(idx=None, W={k: v.to(dev) for k, v in rel.W.items()}, cuts={}, experts=banks)
-        _M.update(cfg=cfg, host=Runtime(D.describe(cfg, host, "cpu", ML), "cpu", ML),
-                  dev=Runtime(D.describe(cfg, dl, "cuda", ML), "cuda", ML))
+        _M.update(cfg=cfg, host=Runtime(D.describe(cfg, host, "cpu", ML, mla=MLA), "cpu", ML),
+                  dev=Runtime(D.describe(cfg, dl, "cuda", ML, mla=MLA), "cuda", ML))
     return _M["cfg"], _M["host"], _M["dev"]
 
 
