@@ -909,6 +909,57 @@ def test_t11_the_self_check_at_every_width():
            "no drafter"
 
 
+def test_t11_the_build_refuses_what_the_object_does_not_hold():
+    """D55: a declared capability the runtime or the registry contradicts stops the start, naming it."""
+    import dataclasses
+    rt = _rt()
+    cases = {"joint_verify": dict(joint_verify=True), "joint_plain": dict(joint_plain=True),
+             "side_lane": dict(side_lane=True), "reread_end": dict(reread_end=True),
+             "anchor_grid": dict(anchor_grid=Q.CFG.chunk_rows * 2)}
+    for word, kw in cases.items():
+        try:
+            B.check_caps(family(caps=dataclasses.replace(CAPS, **kw)), rt)
+        except ValueError as e:
+            assert word in str(e), (word, e)
+        else:
+            raise AssertionError(f"{word}: accepted")
+    B.check_caps(FAMILY, rt)
+    B.check_caps(family(caps=dataclasses.replace(CAPS, prompt_rows=True, reread_end=True)), rt)
+    try:
+        B.check_caps(FAMILY, rt, arch_side_slots=False)
+    except ValueError as e:
+        assert "side_slots" in str(e)
+    else:
+        raise AssertionError("a registry spec without side slots: accepted")
+    try:
+        B.build(family(caps=dataclasses.replace(CAPS, joint_verify=True)), "/nonexistent", ML, check=False, log=None)
+    except ValueError as e:
+        assert "joint_verify" in str(e)
+    else:
+        raise AssertionError("build accepted joint_verify")
+    try:
+        B.build(family(load=lambda path, device, log: (NS(vocab_size=V), _W(), {})), "/nonexistent", ML, check=False)
+    except ValueError as e:
+        assert "hidden_size" in str(e) and "num_hidden_layers" in str(e), e
+    else:
+        raise AssertionError("a config without the fields the server reads: accepted")
+
+    class Joint(Serving):
+        def forward_tree_multi(self, items):
+            return []
+    real = sys.modules["engine.methods.serving.serving"].Serving
+    sys.modules["engine.methods.serving.serving"].Serving = Joint
+    try:
+        B.build(FAMILY, "/nonexistent", ML, check=False, log=None)
+    except ValueError as e:
+        assert "present: forward_tree_multi" in str(e), e
+    else:
+        raise AssertionError("a serving object with an absent verb: accepted")
+    finally:
+        sys.modules["engine.methods.serving.serving"].Serving = real
+    return f"{len(cases) + 1} capabilities refused, a config without the server's fields, an absent verb present"
+
+
 # ------------------------------------------------------------------ T12
 class LineTok:
     """tests/test_end_anchor.py's ChatTok over tests/test_app_loop.py's FakeTok (those files import engine.model):
