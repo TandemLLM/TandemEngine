@@ -199,7 +199,7 @@ def _code_strings(path):
 def test_the_passes_name_no_family():
     bad = []
     n = 0
-    for sub in ("engine/methods/passes", "engine/methods/ops", "engine/methods/formats"):
+    for sub in ("engine/methods/passes", "engine/methods/ops", "engine/methods/formats", "engine/methods/serving"):
         d = os.path.join(ROOT, sub)
         for f in sorted(os.listdir(d)):
             if not f.endswith(".py"):
