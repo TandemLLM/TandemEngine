@@ -2,7 +2,8 @@
 whole forward as sites. Run on the host, the description is the model's torch reference; there is no other reference
 file, no engine and no serving module.
 
-    describe(cfg, loaded, device="cpu", max_len=32768, dtype=bf16, list_keys=LIST_KEYS, mla=MLA, stored=STORED) -> Model
+    describe(cfg, loaded, device="cpu", max_len=32768, dtype=bf16, list_keys=LIST_KEYS, mla=MLA, stored=STORED,
+             shared=SHARED) -> Model
     Parts(cfg, loaded, ...)            the ops of one loaded model: a layer's `mixer`, `mlp`, the norms (`norm`,
                                        `post_norm`), `embed`, `head`, `residual`
     host_loaded(cfg, tensors, dtype=None) -> Loaded
@@ -33,6 +34,9 @@ the MLP site closed with the next layer's `input_layernorm` (after the last laye
     best), the top `num_experts_per_tok`, the chosen scores renormalised (1e-20) times `routed_scaling_factor`; the
     experts, the combine, one shared expert, joined by an add. A layer with a SwiGLU limit clamps after the activation,
     min(silu(g), L) * clamp(u, -L, L), for its routed experts (`Experts(clamp=(g*, L))`) and its shared one (`act=`).
+    With `shared="bank"` (ENG-605 round 4 D6) the shared expert is the bank's expert E instead: the router's ids take
+    one more slot, id E with weight 1, its pair runs with the routed ones (its own clamp pair: k_moe_clamp.Shared, or
+    `SharedPairs` for plain experts) and the combine adds it in fp32 before its one rounding; no `mlp.dense`, no add.
 
 Every product, norm and sum computes in fp32 and rounds to the rows' dtype where the device's kernels round: in bf16
 (the served dtype) a row's bits are the kernels' arithmetic, a row at a time; in fp32 nothing rounds, which is the
@@ -59,7 +63,9 @@ Hy4-flash's references for the latent attention (engine/models/hy4_flash/kernels
   - an EXL3 bank's experts on tools/k_moe_clamp.pairs (its two launches, the clamp between where the layer has one);
     a prompt chunk in one grouped call on the shared tools/fn_prefill_kernels.moe_grouped, a layer with a limit on
     tools/k_moe_clamp.chunk (the same launches, the clamp between); plain experts (a random test model's) on `pairs`;
-    the combine on tools/fn_kernels.moe_combine
+    the combine on tools/fn_kernels.moe_combine; with `shared="bank"` the shared expert in the same bank launches as
+    its last expert (`bank_with_shared`: one tools/fn_kernels.MoEBank of E + 1, the bank's kernels unchanged), the
+    layers with a limit on tools/k_moe_clamp.Shared (the routed pair and the shared slot's own between the launches)
   - the norms and the residual seam on LFM2.5's `add_rms`
 """
 
@@ -106,6 +112,17 @@ MLA_KINDS = ("rows", "split")
 #: `gemv`). It moves to "tile" only after its device proof equals `gemv` to the bit (ling3-serve/round4/P2/device-todo.txt)
 STORED = "gemv"
 STORED_KINDS = ("gemv", "tile")
+#: the shared expert: "dense" (its own `mlp.dense` beside the routed ones: the gate and up products, the activation,
+#: the down product, each rounded to bf16, joined to the combine's bf16 output by a bf16 add) or "bank" (ENG-605 round 4
+#: D6: it rides the routed bank as expert E, as tools/fn_kernels' MoEBank holds Flash-Next's: one more slot a row, id E
+#: with weight 1, its pair in the bank's launches with its own clamp pair, its fp32 output in the combine's sum, rounded
+#: once). Not the "dense" bits (the bank's K order and one rounding fewer): B1 moves it to "bank" once, in round 4's
+#: window C, after its device proof (ling3-serve/round4/D6/device-todo.txt)
+SHARED = "dense"
+SHARED_KINDS = ("dense", "bank")
+#: the rows the shared slot's constant columns (id E, weight 1) are made for at bind time; a call of more rows makes
+#: its own
+SLOT_ROWS = CHUNK_ROWS
 #: the fewest rows a call takes on the tile: past a verify block's 33 (a prompt chunk's), so decode and blocks keep
 #: their kernel and graphs
 TILE_MIN_ROWS = 64
@@ -143,6 +160,9 @@ KERNELS = {
     "linear (as stored)": ("engine/models/hy4_flash/kernels.py gemv",
                            "the same (STORED \"tile\": tools/k_gemv_tile.gemv)"),
     "mlp.combine": ("tools/fn_kernels.moe_combine", "the same"),
+    "mlp.dense (shared expert)": ("tools/fn_kernels.dense, its activation in torch (SHARED \"bank\": none, the bank's "
+                                  "launches as expert E, k_moe_clamp.Shared where a limit is)",
+                                  "tools/exl3_linear.exl3_matmul (SHARED \"bank\": the experts' chunk call)"),
     "residual.add": ("engine/models/lfm2_moe/kernels.py add_rms", "the same"),
 }
 
@@ -286,6 +306,80 @@ def pairs(n, ids, bank, gate_max=None, up_lim=None):
     return torch.stack(out)
 
 
+class SharedPairs:
+    """`pairs` for a plain bank with the shared expert as id bank.E (SHARED "bank" on plain experts: the host's
+    description, a random test model's device one): a routed pair as `pairs` computes it with the pair the op hands
+    in, the shared pair through its own weights (gate [I, H], up [I, H], down [H, I]) with its own clamp pair
+    `limits` = (gate_max, up_lim), either None: unclamped."""
+
+    def __init__(self, gate, up, down, limits=(None, None)):
+        self.gate, self.up, self.down, self.limits = gate, up, down, tuple(limits)
+
+    def __repr__(self) -> str:
+        return f"lingsante.SharedPairs{self.limits}"
+
+    def __call__(self, n, ids, bank, gate_max=None, up_lim=None):
+        M, S = ids.shape
+        I = bank.w13.shape[1] // 2
+        dt = n.dtype
+        out = []
+        for p, e in enumerate(ids.reshape(-1).tolist()):
+            xr = n[p // S].float()
+            if e == bank.E:
+                g = (self.gate.float() @ xr).to(dt).float()
+                u = (self.up.float() @ xr).to(dt).float()
+                out.append(self.down.float() @ act(g, u, dt, *self.limits))
+                continue
+            w13 = bank.w13[e].float()
+            g = (w13[:I] @ xr).to(dt).float()
+            u = (w13[I:] @ xr).to(dt).float()
+            out.append(bank.w2[e].float() @ act(g, u, dt, gate_max, up_lim))
+        if not out:
+            return torch.empty(0, n.shape[1], dtype=torch.float32, device=n.device)
+        return torch.stack(out)
+
+
+def shared_slot(select, E: int, cols):
+    """`route.topk`'s select with the shared expert in one more slot a row (SHARED "bank"): (ids, wts) -> ids
+    [M, k + 1] with id E last, wts [M, k + 1] with weight 1 there. `cols`: the constant columns (int32 E, fp32 1)
+    made at bind time on the rows' device, of SLOT_ROWS rows (a view of their first M; a call of more makes its own)."""
+    ci, cw = cols
+
+    def run(x):
+        ids, wts = select(x)
+        M = ids.shape[0]
+        if M <= ci.shape[0]:
+            a, b = ci[:M], cw[:M]
+        else:
+            a, b = ids.new_full((M, 1), E), wts.new_ones((M, 1))
+        return torch.cat((ids, a), 1), torch.cat((wts, b), 1)
+    run.__qualname__ = f"{getattr(select, '__qualname__', 'select')}+shared"
+    return run
+
+
+def bank_with_shared(experts, blocks, device):
+    """The layer's routed experts and its shared expert (`blocks`: gate, up, down EXL3Blocks) as one
+    tools/fn_kernels.MoEBank, the shared expert last (id E, the bank's own convention); `experts` the pack's holder
+    (lfm2_moe/load.py ExpertsEXL3) or a bank of the routed experts (its tensors are taken, nothing is copied)."""
+    from tools import exl3_linear as X
+    from tools import fn_kernels as FK
+    if not all(isinstance(b, X.EXL3Block) for b in blocks):
+        raise ValueError("SHARED 'bank' on an EXL3 bank takes the shared expert's EXL3 blocks: "
+                         f"got {[type(b).__name__ for b in blocks]}")
+    if isinstance(experts, FK.MoEBank):
+        trip = [tuple(tuple(experts.keep[9 * e + 3 * j: 9 * e + 3 * j + 3]) for j in range(3)) for e in range(experts.n)]
+        H, I = experts.H, experts.I
+    else:
+        trip = [tuple((b.t, b.suh[0], b.svh) for b in e) for e in experts.blocks]
+        H, I = experts.blocks[0][0].K, experts.blocks[0][0].N
+    g, u, d = blocks
+    if (g.K, g.N, u.K, u.N, d.K, d.N) != (H, I, H, I, I, H):
+        raise ValueError(f"the shared expert {[(b.N, b.K) for b in blocks]} is not the routed experts' shape "
+                         f"(gate and up {I} x {H}, down {H} x {I}): one bank holds one shape")
+    trip.append(tuple((b.t, b.suh[0], b.svh) for b in blocks))
+    return FK.MoEBank(trip, device)
+
+
 def shared_act(up_lim=None, gate_max=None):
     """`mlp.dense`'s act(gu, I) for a shared expert: `act` over its gate | up rows, in their dtype."""
     def run(gu, I):
@@ -350,11 +444,13 @@ class Parts:
     experts), on `device`, in `dtype`, for sequences of up to `max_len` rows."""
 
     def __init__(self, cfg, loaded, device="cpu", max_len: int = 32768, dtype=torch.bfloat16,
-                 list_keys: int = LIST_KEYS, mla: str = MLA, stored: str = STORED):
+                 list_keys: int = LIST_KEYS, mla: str = MLA, stored: str = STORED, shared: str = SHARED):
         if mla not in MLA_KINDS:
             raise ValueError(f"mla {mla!r}: one of {MLA_KINDS}")
         if stored not in STORED_KINDS:
             raise ValueError(f"stored {stored!r}: one of {STORED_KINDS}")
+        if shared not in SHARED_KINDS:
+            raise ValueError(f"shared {shared!r}: one of {SHARED_KINDS}")
         self.device = torch.device(device)
         self.cuda = self.device.type == "cuda"
         if self.cuda and dtype != torch.bfloat16:
@@ -377,7 +473,11 @@ class Parts:
             self.mla_g = types.SimpleNamespace(norm=host_norm, rot=host_rot, mm=K.mm_reference,
                                                rows=K.mla_rows_reference)
             self.add_rms = add_rms
-        self.mla_kind, self.stored = mla, stored
+        self.mla_kind, self.stored, self.shared = mla, stored, shared
+        if shared == "bank":
+            # the shared slot's constant columns, made here (never inside a capture): id E, weight 1
+            self.slot = (torch.full((SLOT_ROWS, 1), cfg.num_experts, dtype=torch.int32, device=self.device),
+                         torch.ones(SLOT_ROWS, 1, dtype=torch.float32, device=self.device))
         if mla == "split":
             # the path members on the same group (attn.mla reads every row through them; a tree's paths by "anc", so
             # no list)
@@ -454,6 +554,8 @@ class Parts:
         Lr, Ls = c.expert_limits[li], c.shared_limits[li]
         clamp = (GATE_LIMITS[Lr], Lr) if Lr else None
         s = m + "shared_experts."
+        if self.shared == "bank":
+            return self.moe_bank(li, clamp, (GATE_LIMITS[Ls], Ls) if Ls else (None, None))
         shared = DenseMLP(self.linear(s + "down_proj"), c.shared_intermediate_size,
                           gate_up=self.linear(s + "gate_up", ("gate_proj", "up_proj")),
                           act=shared_act(Ls, GATE_LIMITS[Ls]) if Ls else None, label=s + "mlp")
@@ -469,6 +571,35 @@ class Parts:
                 rows, chunk = KM.pairs, (KM.chunk if clamp else None)
         return MoE(self.router(li), Experts(bank, rows=rows, chunk=chunk, clamp=clamp),
                    Combine(dtype=self.dtype), shared=shared, label=m + "moe")
+
+    def moe_bank(self, li: int, clamp, limits) -> MoE:
+        """SHARED "bank" (ENG-605 round 4 D6): the router's ids with the shared expert as id E in one more slot,
+        weight 1; the experts' bank holds it as its last expert (an EXL3 bank: one MoEBank of E + 1, the bank's
+        kernels unchanged; plain experts: `SharedPairs`); the combine's sum takes its output, rounded once; no shared
+        op. `limits`: the shared expert's clamp pair (None, None: none), apart from the routed `clamp`."""
+        c, m = self.cfg, self.pre(li) + "mlp."
+        s = m + "shared_experts."
+        blocks = [self.W[s + w + ".weight"] for w in N.MLP]
+        rt = self.router(li)
+        rt.select = shared_slot(rt.select, c.num_experts, self.slot)
+        bank = self.experts[li]
+        exl3 = False
+        if self.cuda:
+            from tools import fn_kernels as FK
+            exl3 = hasattr(bank, "bank") or isinstance(bank, FK.MoEBank)
+        if exl3:
+            from tools import k_moe_clamp as KM
+            bank = bank_with_shared(bank, blocks, self.device)
+            if clamp is None and limits == (None, None):
+                # no limit on either: the bank's pair launches, a chunk on the shared fn_prefill_kernels.moe_grouped
+                rows, chunk = KM.pairs, None
+            else:
+                sh = KM.Shared(*limits)
+                rows, chunk = sh.pairs, sh.chunk
+        else:
+            rows = chunk = SharedPairs(*blocks, limits=limits)
+        return MoE(rt, Experts(bank, rows=rows, chunk=chunk, clamp=clamp), Combine(dtype=self.dtype), shared=None,
+                   label=m + "moe")
 
     def dense(self, li: int) -> DenseMLP:
         c, m = self.cfg, self.pre(li) + "mlp."
@@ -490,11 +621,11 @@ class Parts:
 
 
 def describe(cfg, loaded, device="cpu", max_len: int = 32768, dtype=torch.bfloat16,
-             list_keys: int = LIST_KEYS, mla: str = MLA, stored: str = STORED) -> Model:
+             list_keys: int = LIST_KEYS, mla: str = MLA, stored: str = STORED, shared: str = SHARED) -> Model:
     """The whole forward of a loaded model as sites (`mla`: the latent attention's row kernel, MLA_KINDS; `stored`:
-    the product of a weight read as stored, STORED_KINDS)."""
+    the product of a weight read as stored, STORED_KINDS; `shared`: the shared expert's form, SHARED_KINDS)."""
     P = Parts(cfg, loaded, device=device, max_len=max_len, dtype=dtype, list_keys=list_keys, mla=mla,
-              stored=stored)
+              stored=stored, shared=shared)
     sites = []
     for li in range(cfg.num_hidden_layers):
         sites.append(Site(P.mixer(li), close={"next_norm": P.post_norm(li)}))

@@ -20,6 +20,10 @@ The latent attention's kernel and the lengths from the environment (ENG-605 D3, 
 prompt's tokens, default 24; past 512 keys with "split" only: "rows" reads a tree by a list of LIST_KEYS).
 LINGSANTE_TEST_STORED (describe.py STORED_KINDS; default describe.STORED; round 4 P2): the product of a weight read as
 stored; with "tile" a prompt of at least TILE_MIN_ROWS tokens reaches tools/k_gemv_tile.
+LINGSANTE_TEST_SHARED (describe.py SHARED_KINDS; default describe.SHARED; round 4 D6): the shared expert's form; with
+"bank" (or LINGSANTE_TEST_SHARED_EXL3=1 for the "dense" side of an A/B) each MoE layer's shared expert is a random
+EXL3 expert at 6 bits on the device (the pack's form: the bank's expert E with "bank", fn_kernels.dense with "dense")
+and its dequantised bf16 matrices on the host; otherwise plain bf16 as before.
 """
 
 from __future__ import annotations
@@ -47,6 +51,8 @@ DEV_CFG = {**TINY, "hidden_size": 256, "intermediate_size": 384, "moe_intermedia
            "rotary_dim": 64, "vocab_size": 128}
 MLA = os.environ.get("LINGSANTE_TEST_MLA", D.MLA)
 STORED = os.environ.get("LINGSANTE_TEST_STORED", D.STORED)
+SHARED = os.environ.get("LINGSANTE_TEST_SHARED", D.SHARED)
+SHARED_EXL3 = SHARED == "bank" or os.environ.get("LINGSANTE_TEST_SHARED_EXL3") == "1"
 ML = int(os.environ.get("LINGSANTE_TEST_ML", "512"))
 PROMPT_N = int(os.environ.get("LINGSANTE_TEST_PROMPT", "24"))
 STEPS = 32
@@ -94,10 +100,18 @@ def models():
         dev = torch.device("cuda")
         banks = {li: _bank(dev, cfg.hidden_size, cfg.moe_intermediate_size, cfg.num_experts, seed=li)
                  for li in rel.experts}
-        host = Loaded(idx=None, W=rel.W, cuts={}, experts={li: _plain_bank(b, cfg.num_experts) for li, b in banks.items()})
-        dl = Loaded(idx=None, W={k: v.to(dev) for k, v in rel.W.items()}, cuts={}, experts=banks)
-        _M.update(cfg=cfg, host=Runtime(D.describe(cfg, host, "cpu", ML, mla=MLA), "cpu", ML),
-                  dev=Runtime(D.describe(cfg, dl, "cuda", ML, mla=MLA, stored=STORED), "cuda", ML))
+        hw, dw = dict(rel.W), {k: v.to(dev) for k, v in rel.W.items()}
+        if SHARED_EXL3:
+            for li in rel.experts:
+                one = _bank(dev, cfg.hidden_size, cfg.moe_intermediate_size, 1, kb=6, seed=1000 + li)
+                s = f"layers.{li}.mlp.shared_experts."
+                for j, w in enumerate(("gate_proj", "up_proj", "down_proj")):
+                    dw[s + w + ".weight"] = one.block(0, j)
+                    hw[s + w + ".weight"] = one.block(0, j).dequant().to(torch.bfloat16).cpu()
+        host = Loaded(idx=None, W=hw, cuts={}, experts={li: _plain_bank(b, cfg.num_experts) for li, b in banks.items()})
+        dl = Loaded(idx=None, W=dw, cuts={}, experts=banks)
+        _M.update(cfg=cfg, host=Runtime(D.describe(cfg, host, "cpu", ML, mla=MLA, shared=SHARED), "cpu", ML),
+                  dev=Runtime(D.describe(cfg, dl, "cuda", ML, mla=MLA, stored=STORED, shared=SHARED), "cuda", ML))
     return _M["cfg"], _M["host"], _M["dev"]
 
 

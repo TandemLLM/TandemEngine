@@ -239,8 +239,10 @@ GOLDEN_FP4 = {
     # a prompt chunk's experts in one grouped call (describe.py, ops/mlp_moe.py's handed chunk for a clamp pair,
     # tools/k_moe_clamp.chunk), and the measured warm 32k prompt rate; ENG-605 D3: attn.mla's path members and
     # tools/k_mla_full beside the serial kernel (MLA "rows" still the default); round 4 P2: tools/k_gemv_tile beside
-    # Hy4-flash's gemv (STORED "gemv" still the default), unreleased, every other family's holds
-    "bailing_hybrid": "dd698969d635dc831bcb3ef7e0822862e0eed168a042076364cc7a02ce58728a",
+    # Hy4-flash's gemv (STORED "gemv" still the default); round 4 D6: the shared expert as the bank's expert E beside
+    # its own mlp.dense (SHARED "dense" still the default; tools/k_moe_clamp's shared slot), unreleased, every other
+    # family's holds
+    "bailing_hybrid": "c9166558a2da757ac999dd20656390e004c6c43a4d419897e5d365b8e2e70e73",
 }
 #: adapters the refactor may move once (the coordinator's OK, 2026-10-22): Flint's knobs leave the shared
 #: table and its kernels take the generic launch option
