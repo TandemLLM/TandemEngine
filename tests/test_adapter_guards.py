@@ -247,7 +247,7 @@ GOLDEN_FP4 = {
     # mrope_cos_sin), its latent attention reading staged rotary rows (a text sequence's bits unchanged); round 4 P4:
     # k_mla_full's query-tiled prompt program beside its row program and attn.mla's optional `chunk_launch` (MLA_TILE 0
     # still the default), unreleased, every other family's holds
-    "bailing_hybrid": "d5597211b9ff2f9d970534c314ac0f8f4db8c43a2fc0c72c39e29c164c6cd25b",
+    "bailing_hybrid": "28c42ef4fa3c58d38a3587a231acf381532c6649075be2e3f4de4aaa57636315",
 }
 #: adapters the refactor may move once (the coordinator's OK, 2026-10-22): Flint's knobs leave the shared
 #: table and its kernels take the generic launch option

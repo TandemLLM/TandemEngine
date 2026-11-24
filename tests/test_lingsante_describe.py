@@ -31,8 +31,9 @@ layer kinds (KDA, gated MLA, a dense MLP, MoE layers with and without SwiGLU lim
      tests/test_k_gemv_tile.py, on the device)                 test_the_stored_products_of_a_chunk_in_tiles
  10  ENG-605 round 4 P4: `mla_tile` (with "split" only): a prompt chunk's rows on k_mla_full's query-tiled program
      (the host's form: its schedule's reference), its name in the prompt plan's launches (decode and block plans
-     unchanged); the prompt pass's rows, its state and the decode after it are "split"'s to the bit; the default 0;
-     "rows" and an unknown tile refused (the kernel's bits: tests/test_k_mla_tiled.py, on the device)
+     unchanged); the prompt pass's rows, its state and the decode after it are "split"'s to the bit; MLA_TILE 0, the
+     default None follows the kernel (MLA_TILE with "split", 0 with "rows"); a tile on "rows" and an unknown tile
+     refused (the kernel's bits: tests/test_k_mla_tiled.py, on the device)
                                                        test_the_query_tiled_prompt_program
 
 The E1 proof (the description in fp32 against the vendor's model) runs outside the repository (it needs the vendor's
@@ -455,7 +456,7 @@ def test_the_query_tiled_prompt_program():
     assert D.MLA_TILE == 0 and D.MLA_TILES == (0, 2, 3, 4)
     cfg = config_from_dict(TINY)
     loaded = D.host_loaded(cfg, release_tensors(cfg, 0, 3.0))
-    base = D.describe(cfg, loaded, "cpu", MAX_LEN, mla="split")
+    base = D.describe(cfg, loaded, "cpu", MAX_LEN, mla="split", mla_tile=0)
     rb = Runtime(base, "cpu", MAX_LEN)
     long = [(7 * i + 3) % 60 for i in range(90)]
     st_b = rb.new_state(MAX_LEN)
@@ -496,6 +497,17 @@ def test_the_query_tiled_prompt_program():
             assert "split" in str(e)
         else:
             raise AssertionError("a tile on the rows kernel was taken")
+    # the default follows the kernel: an explicit "rows" never meets a tile, "split" takes MLA_TILE
+    old = D.MLA_TILE
+    try:
+        D.MLA_TILE = 3
+        rows = D.describe(cfg, loaded, "cpu", MAX_LEN, mla="rows")
+        assert not any(getattr(s.op, "split", False) for s in rows.sites)
+        sp = [s.op for s in D.describe(cfg, loaded, "cpu", MAX_LEN, mla="split").sites
+              if type(s.op).__name__ == "AttnMLA"]
+        assert sp and all(op.G.split.tile == 3 for op in sp)
+    finally:
+        D.MLA_TILE = old
     return (f"tiles {out}: a {len(long)}-row prompt's rows, state and 20 decode steps equal split's; the prompt plan "
             "names split_q<tile>, row and block plans unchanged; rows and unknown tiles refused")
 

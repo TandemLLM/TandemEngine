@@ -3,7 +3,7 @@ whole forward as sites. Run on the host, the description is the model's torch re
 file, no engine and no serving module.
 
     describe(cfg, loaded, device="cpu", max_len=32768, dtype=bf16, list_keys=LIST_KEYS, mla=MLA, stored=STORED,
-             shared=SHARED, mla_tile=MLA_TILE) -> Model
+             shared=SHARED, mla_tile=None) -> Model
     Parts(cfg, loaded, ...)            the ops of one loaded model: a layer's `mixer`, `mlp`, the norms (`norm`,
                                        `post_norm`), `embed`, `head`, `residual`
     host_loaded(cfg, tensors, dtype=None) -> Loaded
@@ -116,7 +116,8 @@ MLA_KINDS = ("rows", "split")
 #: the latent attention's prompt program with MLA "split" (ENG-605 round 4 P4): 0 (the row program, one row a program,
 #: D3's) or the rows a program of tools/k_mla_full's query-tiled program (a chunk's keys loaded once for the program's
 #: rows, each row's own sums in the row program's order: its bits, EQ). It moves off 0 only after its device proof
-#: (ling3-serve/round4/P4/device-todo.txt); decode steps and blocks never take it
+#: (ling3-serve/round4/P4/device-todo.txt); decode steps and blocks never take it. `mla_tile` None (the default) is
+#: MLA_TILE with "split" and 0 with "rows", so an explicit "rows" description never meets a tile
 MLA_TILE = 0
 MLA_TILES = (0, 2, 3, 4)
 #: the product of a weight read as stored (the routers, KDA's b gate, MLA's head gate): "gemv" (Hy4-flash's, one
@@ -460,9 +461,11 @@ class Parts:
 
     def __init__(self, cfg, loaded, device="cpu", max_len: int = 32768, dtype=torch.bfloat16,
                  list_keys: int = LIST_KEYS, mla: str = MLA, stored: str = STORED, shared: str = SHARED,
-                 mla_tile: int = MLA_TILE):
+                 mla_tile: int | None = None):
         if mla not in MLA_KINDS:
             raise ValueError(f"mla {mla!r}: one of {MLA_KINDS}")
+        if mla_tile is None:
+            mla_tile = MLA_TILE if mla == "split" else 0
         if mla_tile not in MLA_TILES:
             raise ValueError(f"mla_tile {mla_tile!r}: one of {MLA_TILES}")
         if mla_tile and mla != "split":
@@ -647,10 +650,11 @@ class Parts:
 
 def describe(cfg, loaded, device="cpu", max_len: int = 32768, dtype=torch.bfloat16,
              list_keys: int = LIST_KEYS, mla: str = MLA, stored: str = STORED, shared: str = SHARED,
-             mla_tile: int = MLA_TILE) -> Model:
+             mla_tile: int | None = None) -> Model:
     """The whole forward of a loaded model as sites (`mla`: the latent attention's row kernel, MLA_KINDS; `stored`:
     the product of a weight read as stored, STORED_KINDS; `shared`: the shared expert's form, SHARED_KINDS;
-    `mla_tile`: with "split", a prompt chunk's rows a program of its query-tiled program, MLA_TILES)."""
+    `mla_tile`: with "split", a prompt chunk's rows a program of its query-tiled program, MLA_TILES; None: MLA_TILE
+    with "split", 0 with "rows")."""
     P = Parts(cfg, loaded, device=device, max_len=max_len, dtype=dtype, list_keys=list_keys, mla=mla,
               stored=stored, shared=shared, mla_tile=mla_tile)
     sites = []
