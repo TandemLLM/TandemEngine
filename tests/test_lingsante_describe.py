@@ -280,7 +280,7 @@ def test_capabilities_and_the_device():
     c = D.CAPS
     assert (c.caches, c.side_slots, c.shadow, c.joint_verify, c.side_lane, c.joint_plain, c.chat_first, c.head_mark,
             c.prompt_rows, c.reread_end) == (True, True, False, False, False, False, False, False, False, False)
-    assert c.conductor == {"notes": False} and c.anchor_grid == model.chunk_rows and D.PREFILL_TOK_S == 170.0
+    assert c.conductor == {"notes": False} and c.anchor_grid == model.chunk_rows and D.PREFILL_TOK_S == 694.0
     fam = B.Family(label="lingsante", model_id="lingsante-3.1-air-vl", caps=c, manifest=lambda: None,
                    load=lambda *a: None, describe=lambda *a: model)
     B.check_caps(fam, rt, arch_side_slots=True)

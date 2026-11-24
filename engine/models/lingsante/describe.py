@@ -102,9 +102,10 @@ GATE_LIMITS = {4.0: 4.0625, 5.0: 5.03125, 7.0: 7.0}
 CAPS = Capabilities(caches=True, side_slots=True, anchor_grid=CHUNK_ROWS, shadow=False, joint_verify=False,
                     side_lane=False, joint_plain=False, conductor={"notes": False}, chat_first=False, head_mark=False,
                     prompt_rows=False, reread_end=False)
-#: the measured prompt rate (WP13, 2026-11-24, the 4.05 pack on the DGX Spark: 8,192 tokens in 2,048-row chunks, one
-#: lane, 48.3 s); what the server prices a cold read at
-PREFILL_TOK_S = 170.0
+#: the measured prompt rate: a warm, cold 32,768-token prompt through the server (ENG-601 WP15 rules R1, 2026-11-24, the
+#: 4.05 pack on the DGX Spark, 2,048-row chunks: 47.15 and 47.26 s; the profiled script path agrees, 46.07 s); what the
+#: server prices a cold read at. WP13's 170 held an extension's first build.
+PREFILL_TOK_S = 694.0
 
 #: the device's kernel groups (path.md Part 2): op -> (rows and blocks, a prompt chunk)
 KERNELS = {
