@@ -252,8 +252,9 @@ GOLDEN_FP4 = {
     # without keys the pass's own, as before), and LingSante's JOINT knob (False: lanes take turns, still the default);
     # round 4 P2: dev_rows_tile sends a call of more than TILE_MAX_K columns to gemv (STORED "gemv" still the default);
     # ENG-607 round 4 D1: mix.gdn's optional capture_commit (a parked commit's records in the row buffers' scratch) and
-    # LingSante's COMMIT_GRAPH knob (False: the commit eager, still the default)
-    "bailing_hybrid": "c4fe95bb97e56e2fd46e18adfe02dfef65a04bc213ee7cdd5c11d50aeb07b431",
+    # LingSante's COMMIT_GRAPH knob (False: the commit eager, still the default);
+    # ENG-595 round 4 V9: the tower's `side_images` and its TF32 guard counted across threads (rows unchanged)
+    "bailing_hybrid": "63c5032ce09f22018180cde1698f8b2e21e078c8f0a428ce943be5e4398dc7bc",
 }
 #: adapters the refactor may move once (the coordinator's OK, 2026-10-22): Flint's knobs leave the shared
 #: table and its kernels take the generic launch option

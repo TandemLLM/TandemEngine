@@ -11,7 +11,8 @@
   tower_tensors    the folder's tensors under the names engine/vision.py's `VisionTower` reads (`NAMES`)
   load_tower       the folder's tower: engine/vision.py's `VisionTower`, its code unchanged, over those tensors,
                    in fp32 by default with TF32 off while it runs (`Tower`; round 4 ruling R4-S3-2), with what the
-                   server asks of a tower that brings its own (round 4 V7): `preprocessor`, `warm`, `context`
+                   server asks of a tower that brings its own (round 4 V7): `preprocessor`, `warm`, `context`;
+                   `side_images`, so the server routes its image requests to side slots too (round 4 V9)
   serve_hooks      the server's `ctx.vision` hooks for a pack directory (the Family record's `vision`): the tower
                    from the pack's `vision/` folder (the bucket's lingsante-exl3/vision/), none without one
 
@@ -45,6 +46,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 
 import torch
 
@@ -223,21 +225,40 @@ class _Fp32Ops:
     the default state, after `allow_tf32 = True` and after a precision of "high" (setting `cuda.matmul.allow_tf32`
     after "high" makes the precision unreadable; the new `fp32_precision` API makes `cudnn.allow_tf32` unreadable).
     The flags are read and set on the calling thread's process; the tower runs on the forward's thread (the prompt
-    chunk's `embed.image_rows`, the server's warm-up), as every other op does."""
+    chunk's `embed.image_rows`, the server's warm-up), as every other op does.
+
+    Round 4 V9: with images on side slots, each slot's prefill encodes on its own thread, so two encodes can overlap.
+    The first one in sets the flags and the last one out gives the caller's back (a count under a lock). Without
+    the count, the first one out gave cuDNN's TF32 back while the other still ran, and its conv3d ran in TF32."""
+
+    _lk = threading.Lock()
+    _inside = 0                                 # encodes running now, on any thread
+    _saved = None                               # the caller's (precision, cudnn) while any runs
 
     def __enter__(self):
-        self.prec, self.cudnn = torch.get_float32_matmul_precision(), torch.backends.cudnn.allow_tf32
-        if self.prec != "highest":
-            torch.set_float32_matmul_precision("highest")
-        if self.cudnn:
-            torch.backends.cudnn.allow_tf32 = False
+        cls = type(self)
+        with cls._lk:
+            if cls._inside == 0:
+                prec, cudnn = torch.get_float32_matmul_precision(), torch.backends.cudnn.allow_tf32
+                if prec != "highest":
+                    torch.set_float32_matmul_precision("highest")
+                if cudnn:
+                    torch.backends.cudnn.allow_tf32 = False
+                cls._saved = (prec, cudnn)
+            cls._inside += 1
         return self
 
     def __exit__(self, *exc):
-        if self.cudnn:
-            torch.backends.cudnn.allow_tf32 = True
-        if self.prec != "highest":
-            torch.set_float32_matmul_precision(self.prec)
+        cls = type(self)
+        with cls._lk:
+            cls._inside -= 1
+            if cls._inside == 0:
+                prec, cudnn = cls._saved
+                cls._saved = None
+                if cudnn:
+                    torch.backends.cudnn.allow_tf32 = True
+                if prec != "highest":
+                    torch.set_float32_matmul_precision(prec)
         return False
 
 
@@ -255,12 +276,18 @@ class Tower(VisionTower):
                                  the prompt with each image's one placeholder expanded to its rows (engine/vision.py
                                  `expand`) and the request's context: engine/methods/mm_layout.py `LayoutMM` with
                                  this family's positions and axes over the language model's rotary (`text_rope`:
-                                 `rotary_dim`, `mrope_section`). A tower with its own context keeps its image
-                                 requests on slot 0 (server/app.py `_mm_keys`), as design V9 has it until V9.
+                                 `rotary_dim`, `mrope_section`). It encodes nothing at its build: the first prompt
+                                 chunk that reads an image encodes it.
+      side_images = True         the server routes this tower's image requests to side slots too, on the
+                                 context's own `key_ids` (server/app.py `_mm_keys`; round 4 V9): the context is the
+                                 request's alone and every slot's serving object reads it from its own state
+                                 (engine/methods/serving/serving.py `mm`). A tower with its own context and without
+                                 it (Super VL's) keeps its image requests on slot 0.
     `text_rope` and `processing` are set by `load_tower` from the folder."""
 
     text_rope = None
     processing = PROCESSING
+    side_images = True
 
     def encode(self, pixel_values: torch.Tensor, grid: tuple[int, int, int]) -> torch.Tensor:
         with _Fp32Ops():

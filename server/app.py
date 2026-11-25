@@ -1563,10 +1563,21 @@ def _mm_keys(ids: list[int], images: list) -> list[int] | None:
     its image's key id (engine/vision.py `key_id`): the prompt as the caches compare it
     (`MMContext.key_ids`), on the host, before any lock and without the tower. None when the
     expansion fails (the handler answers it as a 400 under the lock) or the tower builds its own
-    context (Super VL's RADIO tower: no side slot reads its images yet, they stay on slot 0)."""
+    context without `side_images` (Super VL's RADIO tower: no side slot reads its images yet, they
+    stay on slot 0). A tower with its own context and `side_images` (round 4 V9: its
+    context is the request's alone and every slot's engine reads it) is routed on that context's
+    own `key_ids`, built on the host as `_mm_rows` builds it (the context encodes nothing)."""
     tower = STATE.get("vision")
-    if tower is None or getattr(tower, "context", None) is not None:
+    if tower is None:
         return None
+    own = getattr(tower, "context", None)
+    if own is not None:
+        if not getattr(tower, "side_images", False):
+            return None
+        try:
+            return [int(t) for t in own(list(ids), images)[1].key_ids]
+        except Exception:                                          # noqa: BLE001
+            return None
     from engine.vision import expand, key_id
     try:
         full, spans = expand(list(ids), images, tower.cfg.image_token_id,
@@ -1874,7 +1885,10 @@ def _queue_why(pool, why: dict, side_need, waited: float, me: dict) -> str:
         if why.get("images"):
             if SIDE_IMAGES != "on":
                 return "it has images, which only slot 0 reads; waits for slot 0"
-            # SRV-629: a tower with its own context (Super VL) is read on slot 0 only
+            # SRV-629: a tower with its own context (Super VL) is read on slot 0 only; V9: one whose
+            # side slots read it (`side_images`) is here only when its prompt did not expand (a 400)
+            if getattr(STATE.get("vision"), "side_images", False):
+                return "its images did not expand on the host; waits for slot 0"
             return "this model's images are read on slot 0 only; waits for slot 0"
         if why.get("wait") == "too_long" or why.get("too_long"):
             longest = max((s.max_len for s in pool.side()), default=0)

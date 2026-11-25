@@ -167,7 +167,8 @@ def serve(a, ctx, family: Family) -> dict:
                       arch_side_slots=_arch_side_slots(a.model))
     if family.vision is not None and getattr(ctx, "vision", None) is not None:
         # the server's own loader (`_load_vision`: --vision, the processor, the embedding cache, the warm-up) over
-        # the family's tower; the tower's own `context` keeps its image requests on slot 0
+        # the family's tower; one with its own `context` serves images on slot 0 only, unless it sets
+        # `side_images` (server/app.py `_mm_keys`)
         tower_of, config_of = family.vision(a.model, srv.cfg, info["device"])
         ctx.vision(a.model, tower_of, config_of)
         ctx.mark("vision")
