@@ -181,9 +181,11 @@ JOINT = False
 #: eagerly. It moved to True with MLA "split" in one commit (round 4 R4-Cpp-2: split's verify graphs of two classes on
 #: one row-buffer key need the commit's records fixed); it moves no bit and no plan digest
 COMMIT_GRAPH = True
+#: the caches keep the grid (`grid_only`, ENG-607 round 4 D4a-G): the prompt pass's projections and its latent attention
+#: give other bits for other cuts of a call's rows, so a follow-up resumes only at a 2,048 line a grid read wrote (EQ)
 CAPS = Capabilities(caches=True, side_slots=True, anchor_grid=CHUNK_ROWS, shadow=False, joint_verify=JOINT,
                     side_lane=False, joint_plain=JOINT, conductor={"notes": False}, chat_first=False, head_mark=False,
-                    prompt_rows=False, reread_end=False)
+                    prompt_rows=False, reread_end=False, grid_only=True)
 #: the measured prompt rate: a warm, cold 32,768-token prompt through the server (ENG-601 WP15 rules R1, 2026-11-24, the
 #: 4.05 pack on the DGX Spark, 2,048-row chunks, round 4 P1's grouped experts: 30.81 and 30.88 s; the script path
 #: agrees, 30.42 and 30.69 s); what the server prices a cold read at. Before P1: 694 (47.15 and 47.26 s); WP13's 170

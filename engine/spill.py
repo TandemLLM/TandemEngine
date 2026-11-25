@@ -336,7 +336,7 @@ class Entry:
         return int(self.man.get("bytes") or 0)
 
     def offer(self, keys, max_len: int, glue=frozenset(), replay: bool = False,
-              mm_ok: bool = False, align=None, exact_only: bool = False) -> int:
+              mm_ok: bool = False, align=None, exact_only: bool = False, grid_only: bool = False) -> int:
         """The line a prompt would resume at after a restore of this entry: the end anchor when
         the prompt starts with all of it (the hidden spans put back when `replay`, or, with
         `align`, the copy aligned to the rows as the server's end alignment aligns it), else the
@@ -351,7 +351,9 @@ class Entry:
         offer now asks the same alignment, on the entry's own tokens, end anchor and regions.
 
         `exact_only` (a resident prefix with `end_reread`): an end that is no end read's state (no `exact`
-        in the manifest, written before or by decode steps) is not offered; the anchors are."""
+        in the manifest, written before or by decode steps) is not offered; the anchors are. `grid_only` (a resident
+        prefix whose caches keep the grid): only the anchors at or below the manifest's `taint` (an anchor above it
+        holds a session's rows)."""
         c = _common(keys, self.tokens)
         end = self.man.get("end")
         if end is not None and end.get("mm") and not mm_ok:
@@ -380,7 +382,10 @@ class Entry:
                         return e
                 except Exception:                                  # noqa: BLE001
                     pass
-        return max((b for b in self.man["anchors"] if b <= min(c, max_len)), default=0)
+        lim = min(c, max_len)
+        if grid_only and self.man.get("taint") is not None:
+            lim = min(lim, int(self.man["taint"]))
+        return max((b for b in self.man["anchors"] if b <= lim), default=0)
 
 
 class SessionSpill:
@@ -1335,7 +1340,8 @@ class SessionSpill:
                 continue
             line = e.offer(keys, max_len, res.glue, replay, mm_ok=mm_ok,
                            align=self.offer_align if replay else None,
-                           exact_only=bool(getattr(res, "end_reread", False)))
+                           exact_only=bool(getattr(res, "end_reread", False) or getattr(res, "grid_only", False)),
+                           grid_only=bool(getattr(res, "grid_only", False)))
             if line <= here + self.chunk:
                 note(e, line, _why_not(e, line, mm_ok))
                 continue

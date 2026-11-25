@@ -259,8 +259,9 @@ GOLDEN_FP4 = {
     # ENG-605 round 4 B1 (window C''', R4-Cpp-2): MLA "split" and COMMIT_GRAPH True, and D2's dense split table as the
     # family's data (ops/lingsante-dense-splits.json, describe.TABLES, names.apply_splits);
     # ENG-605 round 4 R4-D-1: the query-tiled MLA program's tiles (1, 2, 3), MLA_TILES (0, 2, 3) (no bit, no plan);
-    # ENG-605 round 4 window D': MLA_TILE 2 (no bit; LingSante's device prompt plan names split_q2)
-    "bailing_hybrid": "2eed05d81f92badddacc058ae3d0a25494a9871a62437f8936adeef88b317722",
+    # ENG-605 round 4 window D': MLA_TILE 2 (no bit; LingSante's device prompt plan names split_q2);
+    # ENG-607 round 4 D4a-G: CAPS grid_only (the caches keep the grid; no bit, no plan)
+    "bailing_hybrid": "6e08e1d1cd9773cb6ef68a01216230cbada9db9bc69ff88e70710b7368ec9019",
 }
 #: adapters the refactor may move once (the coordinator's OK, 2026-10-22): Flint's knobs leave the shared
 #: table and its kernels take the generic launch option
@@ -271,8 +272,10 @@ MAY_MOVE = {"flint"}
 #: ENG-476 adds engine/spec.py's drafted-block cut at the reasoning cap on purpose (its reason there); ENG-569 adds
 #: engine/spec.py's `rewatch` (the supervisor's own close counts) on purpose (its reason there); SRV-911 adds the end
 #: read again (engine/cache.py, engine/spill.py, QWEN38_END_REREAD in engine/settings.py) on purpose: which rows a family
-#: with `Capabilities.reread_end` keeps, no row of any family (its reasons there)
-SAME_ROWS_SHA256 = "cd30861961aa7035788096e66e090048bfa7c815692c47472baf7405a716f84d"   # 38 entries
+#: with `Capabilities.reread_end` keeps, no row of any family (its reasons there); ENG-607 round 4 D4a-G adds the caches
+#: that keep the grid (engine/cache.py, engine/spill.py) on purpose: which states a family with `Capabilities.grid_only`
+#: keeps to resume from, no row of any family (its reasons there)
+SAME_ROWS_SHA256 = "8ecc8e679a8016b30a55fdeb53f8b9b5cc4f91f9d1d84ca89b3092b75a1b1461"   # 40 entries
 
 
 def _manifest(name: str):
@@ -605,7 +608,7 @@ def test_family_knobs_live_in_their_package():
 #: SRV-905, SRV-907: the conversation cache's capabilities (engine/models/adapter.py `Capabilities`) and the
 #: family packages that set them. The shared caching code (engine/cache.py, server/app.py) takes their branches
 #: only for these; every other family's caching is pinned byte for byte (tests/test_resident_pinned.py)
-CACHE_CAPS = {"chat_first": {"hy4_flash"}, "head_mark": {"hy4_flash"}}
+CACHE_CAPS = {"chat_first": {"hy4_flash"}, "head_mark": {"hy4_flash"}, "grid_only": {"lingsante"}}
 
 
 def test_the_cache_capabilities_are_their_families():

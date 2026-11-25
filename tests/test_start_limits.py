@@ -153,9 +153,10 @@ def test_a_fake_engine_names_its_limits_before_it_listens():
     assert {k: got.get(k) for k in want} == want, {k: got.get(k) for k in want}
     for k in ("kv_pool", "MEM_CEILING_GIB", "MEM_PEAK_GIB", "MEM_CEILING_GIB_SET", "think_budget",
               "answer_reserve", "drafter", "round_runner", "family", "queue_timeout_s", "request_timeout_s",
-              "end_reread"):
+              "end_reread", "grid_only"):
         assert k in got, (k, sorted(got))
     assert got["end_reread"] == "-", got["end_reread"]             # the fake engine keeps its end as before
+    assert got["grid_only"] == "-", got["grid_only"]               # and its caches what they kept before
     return f"{len(got)} pairs, the line before the listening one"
 
 
@@ -190,6 +191,35 @@ def test_the_end_read_is_named_in_the_line_and_health():
         app.STATE.clear()
         app.STATE.update(saved)
     return "end_reread: '-' without the capability, on, off with the knob at 0; /health's cache block the same"
+
+
+def test_grid_only_is_named_in_the_line_and_health():
+    """The caches keep the grid (`Capabilities.grid_only`, ENG-607 round 4 D4a-G): the `[limits]` line and
+    `/v1/cache/stats` say `grid_only`: on for a family with the capability, `-` (None) for one without it."""
+    if not _torch():
+        return "skipped: no torch"
+    import contextlib as cl
+    import io as io_
+    from engine.models.adapter import Capabilities
+    from server import app, fake_engine
+    a = app.parser().parse_args(["--fake-engine", "--fake-tps", "200000", "--max-len", "65536"])
+    saved = dict(app.STATE)
+    app.STATE.clear()
+    try:
+        with cl.redirect_stdout(io_.StringIO()):
+            fake_engine.load(app, a)
+        eng = app.STATE["engine"]
+        got = {}
+        for label, caps in (("none", None), ("on", Capabilities(caches=True, side_slots=False, grid_only=True))):
+            if caps is not None:
+                eng.caps = caps
+            line = _pairs(app._limits_line(a))
+            got[label] = (line["grid_only"], app.cache_stats()["grid_only"], line["end_reread"])
+        assert got == {"none": ("-", None, "-"), "on": ("on", True, "-")}, got
+    finally:
+        app.STATE.clear()
+        app.STATE.update(saved)
+    return "grid_only: '-' without the capability, on with it (end_reread '-'); /v1/cache/stats the same"
 
 
 def test_the_response_store_is_off_by_default_everywhere():

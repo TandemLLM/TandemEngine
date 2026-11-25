@@ -296,6 +296,8 @@ def test_capabilities_and_the_device():
     c = D.CAPS
     assert (c.caches, c.side_slots, c.shadow, c.joint_verify, c.side_lane, c.joint_plain, c.chat_first, c.head_mark,
             c.prompt_rows, c.reread_end) == (True, True, False, D.JOINT, False, D.JOINT, False, False, False, False)
+    # ENG-607 round 4 D4a-G: the caches keep the grid, and neither the end read nor the prompt rows (R4-Dp-3)
+    assert c.grid_only is True and not c.reread_end and not c.prompt_rows
     assert c.conductor == {"notes": False} and c.anchor_grid == model.chunk_rows and D.PREFILL_TOK_S == 1062.0
     fam = B.Family(label="lingsante", model_id="lingsante-3.1-air-vl", caps=c, manifest=lambda: None,
                    load=lambda *a: None, describe=lambda *a: model)

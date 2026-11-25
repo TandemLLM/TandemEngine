@@ -57,6 +57,12 @@ class Capabilities:
     # end anchor and the session snapshot are then a cold read's state. Needs `prompt_rows`. False: the end
     # anchor keeps the state decode steps and verify blocks wrote, held to the greedy-token gate, as before
     reread_end: bool = False
+    # the prompt pass's bits depend on how a call's rows are cut, so a resume is exact only at a line of the
+    # prompt's grid from a state a grid read wrote: the caches keep the grid (engine/cache.py
+    # `ResidentPrefix(grid_only=True)`). No end, no prompt end, no session snapshot and no carry is kept; a spilled
+    # end is refused and a spilled anchor counts only at or below its `taint`. Not with `reread_end` or
+    # `prompt_rows`. False: every cache keeps what it kept before
+    grid_only: bool = False
 
 
 @dataclass(frozen=True)

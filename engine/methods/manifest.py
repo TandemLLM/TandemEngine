@@ -196,7 +196,17 @@ SAME_ROWS = {("engine/loader.py", "823f9dd4c230ec45d133b52e0a5edc0343098184526d9
              # SRV-911: QWEN38_END_REREAD, read only for a family with `Capabilities.reread_end` (whether its end read
              # runs); no row of any family moves (the knobs' digest, as `disk_cache._arithmetic_knobs` reads them)
              ("engine/settings.py", "0dd8d02d135e132c6fbddd92cbe49b34faeb007bc89e36ef0f80ad7fd44b846e"):
-             "b473716a6b7540a86fd149045376857882bd9df2f5cb6d3e627b1e8a6c27016e"}
+             "b473716a6b7540a86fd149045376857882bd9df2f5cb6d3e627b1e8a6c27016e",
+             # ENG-607 round 4 D4a-G: the caches keep the grid (`ResidentPrefix(grid_only=True)`, a family's
+             # `Capabilities.grid_only`, `StateStore.session_ok`): which states a family with the flag keeps to resume
+             # from; every family without it runs the lines it ran, no row (mapped, as engine/spec.py's two entries
+             # are, to the bytes the golden v2 read: the fingerprint takes one step)
+             ("engine/cache.py", "878152a9477e27aaff35759cb81bff629dbd6a94df3193bbcaaac8facb6dd0ee"):
+             "b6d30d155f5b79d6e440e9aac934d6ba1d7b74cb01184bbda0f811ca70b40523",
+             # ENG-607 round 4 D4a-G: an entry's offer on such a family refuses its end and bounds its anchors by its
+             # `taint`; the rows it writes and reads are the same
+             ("engine/spill.py", "fdeac27d4037583ea89fe6e01e44d7504ba555262044940aa15f5cc0abbccb35"):
+             "9e3cd7229aa7d241ce50530082656d84a89088cc2575591195dfdc0dd14f7236"}
 
 
 def adoption() -> str:

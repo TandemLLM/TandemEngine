@@ -1612,9 +1612,12 @@ def _resumes_here(res) -> bool:
     """SRV-773's test, "slot 0's conversation resumes here": it keeps an end, or (SRV-947), on a prefix that reads its
     end again (`end_reread`), an exact prompt end its rows start with. That is a turn whose close skipped the read
     (thinking on: the template drops the reasoning) or whose read runs now: the read starts at the prompt end and
-    never writes it, so this holds before, during and after it."""
+    never writes it, so this holds before, during and after it. On a prefix whose caches keep the grid (`grid_only`,
+    which keeps no end): the rows in place still hold the last prompt that became the resident one."""
     if getattr(res, "end", None) is not None:
         return True
+    if getattr(res, "grid_only", False):
+        return 0 < int(getattr(res, "last_n", 0) or 0) <= int(getattr(res, "valid", 0) or 0)
     p = getattr(res, "pend", None)
     if not getattr(res, "end_reread", False) or p is None or not p.get("exact"):
         return False
@@ -4418,6 +4421,11 @@ def _reread_family(eng) -> bool:
     return bool(getattr(getattr(eng, "caps", None), "reread_end", False))
 
 
+def _grid_family(eng) -> bool:
+    """The served family's caches keep the grid (`Capabilities.grid_only`): no session snapshot, no end, no carry."""
+    return bool(getattr(getattr(eng, "caps", None), "grid_only", False))
+
+
 def _turn_close(cid: str | None = None) -> str | None:
     """The close `_remember(defer=True)` left: the end read and what is kept after it (`_close_read`), on the
     request's own thread, slot and GPU turn, after its response is out and before its slot goes back. A close
@@ -4698,7 +4706,12 @@ def _remember_turn(prompt_ids: list[int], out_ids: list[int], conv_id: str | Non
         if learn:
             _suffix_add(prompt_ids, out_ids, mm, delta)
         return
-    if store is not None and STATE.get("session_cache") and eng.kv.length and not own_q:
+    session_ok = bool(getattr(store, "session_ok", True))
+    if store is not None and STATE.get("session_cache") and eng.kv.length and not own_q and not session_ok:
+        # the caches keep the grid (`Capabilities.grid_only`): a turn's end is no snapshot to resume from; refused
+        # before anything is cloned for it, counted as `StateStore.put` counts its own refusal
+        store.stats["session_refused"] = store.stats.get("session_refused", 0) + 1
+    if store is not None and STATE.get("session_cache") and eng.kv.length and not own_q and session_ok:
         # `StateStore.put` declines when the snapshot is longer than the tokens it is given, which
         # is exactly the abandoned-mid-block case above -- and, before phase 9, was also the
         # ordinary case, because the loop advances `pos` by the whole accepted path and appends to
@@ -4995,6 +5008,9 @@ def _side_keep_end(committed, hidden, served_hidden, conv_id) -> str:
         # what this slot's decode steps wrote is never carried on a family that reads its end again: the next
         # turn on slot 0 reads the chat again (a slot with a resident prefix carries its read end, `_side_note_end`)
         return "reread"
+    if _grid_family(STATE.get("engine")):
+        # nor on a family whose caches keep the grid: the next turn on slot 0 resumes at a grid line
+        return "grid"
     eng, drafter = STATE["engine"], STATE["drafter"]
     n_prompt = int(STATE.get("last_prompt_n") or 0)
     e, n_c = int(eng.kv.length), len(committed)
@@ -13293,6 +13309,12 @@ def _end_reread_state() -> bool | None:
     return bool(cache.END_REREAD)
 
 
+def _grid_only_state() -> bool | None:
+    """Whether the served family's caches keep the grid (`Capabilities.grid_only`): True, else None (`-`)."""
+    eng = STATE.get("engine")
+    return True if eng is not None and _grid_family(eng) else None
+
+
 def cache_stats() -> dict:
     """What `/v1/cache/stats` answers: what is held, what it costs, and what it bought.
 
@@ -13313,6 +13335,7 @@ def cache_stats() -> dict:
     res = STATE.get("resident")
     out["resident"] = res.report() if res is not None else None
     out["end_reread"] = _end_reread_state()          # the [limits] line's `end_reread`
+    out["grid_only"] = _grid_only_state()            # the [limits] line's `grid_only`
     al = STATE.get("end_align")
     out["end_align"] = al.report() if al is not None else None
     sp = STATE.get("spill")
@@ -14636,6 +14659,9 @@ def _load_caches(a, eng, tok, drafter, rcache) -> dict:
                              max_entry_bytes=int(a.store_entry_gb * gib),
                              per_prefill=a.store_boundaries) if (budget and
                                                                  (session_on or prefix_on)) else None
+    if store is not None and _grid_family(eng):
+        store.session_ok = False           # the caches keep the grid: no session snapshot (`StateStore.put`)
+        store.stats.setdefault("session_refused", 0)
     # the resident prefix needs the prefill's chunk grid, which only the prefix cache has
     resident = (cache.ResidentPrefix(int(a.resident_gb * gib), a.prefix_chunk,
                                      tail=a.resident_tail,
@@ -14648,7 +14674,9 @@ def _load_caches(a, eng, tok, drafter, rcache) -> dict:
                                      # SRV-905: a guest resumes from the store's heads and keeps the chat's end
                                      guest_store=bool(getattr(getattr(eng, "caps", None), "head_mark", False)),
                                      # the end read again on the prompt pass at a turn's end (`_close_read`)
-                                     end_reread=bool(getattr(getattr(eng, "caps", None), "reread_end", False)))
+                                     end_reread=bool(getattr(getattr(eng, "caps", None), "reread_end", False)),
+                                     # the caches keep the grid (`Capabilities.grid_only`)
+                                     grid_only=_grid_family(eng))
                 if resident_on else None)
     if store is not None:
         mem.register("store", store.shed)
@@ -15006,7 +15034,8 @@ def _side_resident(a, tok):
                                park_bytes=0, mem=mem, end=res0.end_on,
                                chat_first=bool(getattr(res0, "chat_first", False)),     # SRV-907, as slot 0's
                                guest_store=bool(getattr(res0, "guest_store", False)),   # SRV-905, as slot 0's
-                               end_reread=bool(getattr(res0, "end_reread", False)))     # as slot 0's
+                               end_reread=bool(getattr(res0, "end_reread", False)),     # as slot 0's
+                               grid_only=bool(getattr(res0, "grid_only", False)))       # as slot 0's
     res.glue = glue_ids(tok)
     res.keeper = _keep_parent             # ENG-371: a parent's rows to the NVMe before they go
     if mem is not None:
@@ -15303,7 +15332,9 @@ def _limits_line(a) -> str:
             "request_timeout_s": getattr(a, "request_timeout", None), "family": arch.name,
             # the end read again (`Capabilities.reread_end`, QWEN38_END_REREAD): on or off for a family that reads
             # it, `-` for one that keeps its decode-written end as before
-            "end_reread": _end_reread_state()}
+            "end_reread": _end_reread_state(),
+            # the caches keep the grid (`Capabilities.grid_only`): on for such a family, `-` for every other
+            "grid_only": _grid_only_state()}
     tail.update(memlimits.family_knobs(_S.describe(), arch.package or f"models/{arch.name}"))
     return memlimits.start_line(head, STATE, tail)
 

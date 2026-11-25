@@ -1343,6 +1343,10 @@ class StateStore:
     a new prompt are the stored lengths below it, and each one is one dictionary probe.
     """
 
+    #: a turn's end ("session") may be stored; False (a family whose caches keep the grid, `Capabilities.grid_only`,
+    #: set by the server): such a put is refused and counted (`session_refused`)
+    session_ok = True
+
     def __init__(self, budget_bytes: int, chunk: int = 256, max_entry_bytes: int = 0,
                  per_prefill: int = 0):
         self.budget = int(budget_bytes)
@@ -1375,6 +1379,9 @@ class StateStore:
             exact: bool = False) -> None:
         """`exact`: a session snapshot of a state the end read wrote (`ResidentPrefix.reread_end`), a cold
         read's; a resume from it writes no session's rows (`ResidentPrefix.begin`)."""
+        if kind == "session" and not self.session_ok:
+            self.stats["session_refused"] = self.stats.get("session_refused", 0) + 1
+            return
         n = snap.length
         if self.max_entry and snap.nbytes > self.max_entry:
             self.stats["declined_big"] = self.stats.get("declined_big", 0) + 1
@@ -1843,6 +1850,15 @@ class ResidentPrefix:
     back): the end alignment, which serves a copy that differs from the rows, is not asked for it. Without the
     flag, every line below runs as before.
 
+    THE CACHES KEEP THE GRID (`grid_only`, a family's `Capabilities.grid_only`). On a family whose prompt pass gives
+    other bits for other cuts of a call's rows, a resume is exact only at a line of the prompt's grid from a state a
+    grid read wrote. Nothing else is kept to resume from: `keep_end` and `keep_prompt_end` keep nothing ("grid"), a
+    guest is never promoted for an end, an end without `exact` (an NVMe entry, a park or a carry written before) is
+    neither offered nor adopted, and `best` takes no anchor above `taint` (an entry written before the flag). The
+    server refuses the session snapshot (`StateStore.session_ok`) and a side slot's carry. What remains are grid
+    anchors, the store's prefix snapshots, the disk tier and the spill's anchors. Without the flag, every line below
+    runs as before.
+
     THE MEMORY POLICY (`mem`, a `Budget`). Every buffer this allocates after the first is asked for
     first: an anchor that is refused reuses an evicted one, a stash that is refused leaves the
     guest to overwrite the rows (the prompt is cut there), a pin or a park that is refused is not
@@ -1854,12 +1870,16 @@ class ResidentPrefix:
     #: object that never ran it (a view a caller builds over its own rows, as tests/test_memory_wait.py's)
     end_reread = False
     _read = None
+    #: the caches keep the grid (`grid_only`, set by the constructor; a family's `Capabilities.grid_only`): off for an
+    #: object that never set it
+    grid_only = False
 
     def __init__(self, budget_bytes: int, chunk: int, *, tail: int = 4, stash_bytes: int = 0,
                  guest_max: int = 16384, guest_frac: float = 0.25,
                  pin_bytes: int = 0, pin_anchors: int = 8, park_bytes: int = 0,
                  park_anchors: int = 4, mem: "Budget | None" = None, end: bool = False,
-                 chat_first: bool = False, guest_store: bool = False, end_reread: bool = False):
+                 chat_first: bool = False, guest_store: bool = False, end_reread: bool = False,
+                 grid_only: bool = False):
         self.budget = int(budget_bytes)
         self.chunk = int(chunk)
         self.tail = max(1, int(tail))
@@ -1928,6 +1948,10 @@ class ResidentPrefix:
         # ran (its end, the prompt's length, `rows_gen`), for the `keep_end` after it
         self.end_reread = bool(end_reread)
         self._read: dict | None = None
+        # the caches keep the grid (`grid_only`): the prompt pass's bits depend on how a call's rows are cut, so
+        # nothing off the prompt's grid is kept to resume from (no end, no prompt end; `best` stays at or below
+        # `taint`, the end gates read the flag as `end_reread`)
+        self.grid_only = bool(grid_only)
         # the end of the last generation (`keep_end`): its line `at`, the hidden spans below it
         # and the drafter's mark; its state in `_end_bufs`, allocated once and reused
         self.end_on = bool(end)
@@ -1976,6 +2000,8 @@ class ResidentPrefix:
                       "carry_vacated": 0, "park_ends": 0, "park_end_hits": 0,
                       "end_rereserved": 0, "stash_lost": 0, "stash_held": 0,
                       "guests_promoted": 0, "guest_end_unkept": 0}
+        if self.grid_only:
+            self.stats.update(end_grid=0, end_inexact_refused=0)
         # the session spill (engine/spill.py): a long conversation another one
         # replaces is written to the NVMe before its rows are; None without a disk directory
         self.spiller = None
@@ -2008,6 +2034,8 @@ class ResidentPrefix:
         """The largest anchor at or below both `c` and `max_len`; 0 for none. SPD-249: during a
         prefill on a grid (`grid`), only its lines."""
         lim = min(c, max_len)
+        if self.grid_only and self.taint is not None:
+            lim = min(lim, int(self.taint))   # an anchor above a session's row (an entry written before the flag)
         g = getattr(self, "grid", None)
         return max((b for b in self.anchors if b <= lim and (g is None or g.is_line(b))), default=0)
 
@@ -2078,7 +2106,7 @@ class ResidentPrefix:
         rows in place valid up to it. `tokens` is the request's context -- its prompt as it was
         prefilled, then what the engine committed -- and `n_prompt` the prompt's length; `hidden`
         the spans `(position, ids)` of tokens in it the client's copy will not carry. Returns what
-        happened, for the log: kept, off, guest, not_resident, ahead, memory or reread.
+        happened, for the log: kept, off, guest, not_resident, ahead, memory, reread or grid (`grid_only`).
 
         `mm`: the prompt had images (its tokens are their key ids) and `delta` is the
         rotary offset every row after them takes. Such an end is offered only to a request that
@@ -2094,6 +2122,11 @@ class ResidentPrefix:
             return "off"
         if self._stash is not None:
             return "guest"                 # the rows in place are the resident prompt's
+        if self.grid_only:
+            # the caches keep the grid: what decode steps and an off-grid tail wrote is no state to resume from;
+            # the next turn resumes at the anchors in place (nothing kept, `taint` as it was)
+            self.stats["end_grid"] = self.stats.get("end_grid", 0) + 1
+            return "grid"
         n_prompt = int(n_prompt)
         e = int(eng.kv.length)
         if self.end_reread:
@@ -2354,8 +2387,9 @@ class ResidentPrefix:
         """SPD-257: what `keep_end` needs, checked before a guest's promotion cuts the old conversation: the
         end on for a drafter that resumes in place, the engine at or past the prompt and within the committed
         tokens (a pending block past them is cut back now, `trim_pending`, as `keep_end` would), and the end
-        anchor's buffers in hand (reserved, kept from an earlier end, or admitted now)."""
-        if not self.end_on or self.chunk <= 0 or not resident_capable(drafter):
+        anchor's buffers in hand (reserved, kept from an earlier end, or admitted now). Never with `grid_only`: no
+        end is kept there."""
+        if self.grid_only or not self.end_on or self.chunk <= 0 or not resident_capable(drafter):
             return False
         e = int(eng.kv.length)
         if e < int(n_prompt):
@@ -2390,7 +2424,9 @@ class ResidentPrefix:
         """SPD-215: after a prefill that read the prompt to its end `n`: the state there, with the prompt's
         tokens, for the next turn that shares them (`pend_offer`). Not for a guest, a scratch prefill or a
         prompt whose rows are not the resident's; the memory policy may refuse the buffers (an anchor's
-        are not taken for it)."""
+        are not taken for it). With `grid_only`: "grid", nothing kept (a prompt's end is off its grid)."""
+        if self.grid_only:
+            return "grid"
         if not PROMPT_END or not self.end_on or self.chunk <= 0 or not resident_capable(drafter):
             return "off"
         if self._stash is not None or not self.capturing or int(self.valid) != int(n):
@@ -2436,7 +2472,7 @@ class ResidentPrefix:
         images only with `mm_ok` (`keep_end`)."""
         if self.end is not None and self.end.get("mm") and not mm_ok:
             return 0
-        if self.end is not None and self.end_reread and not self.end.get("exact"):
+        if self.end is not None and (self.end_reread or self.grid_only) and not self.end.get("exact"):
             return 0                       # decode-written rows: never resumed from on such a family
         e = self.end["at"] if self.end is not None else 0
         return e if (e and c >= e and e <= max_len and e > self.best(c, max_len)) else 0
@@ -2726,7 +2762,7 @@ class ResidentPrefix:
         `end_reread` an end without `exact` (written before, or by decode steps) is not taken."""
         if not self.end_on or int(end["at"]) != self.valid:
             return None
-        if self.end_reread and not end.get("exact"):
+        if (self.end_reread or self.grid_only) and not end.get("exact"):
             self.stats["end_inexact_refused"] = self.stats.get("end_inexact_refused", 0) + 1
             return None
         if self._end_bufs is None:
@@ -3184,7 +3220,8 @@ class ResidentPrefix:
         if cp <= self.park_base:
             return 0
         bk = max((b for b in self.park_anchors if b <= min(cp, max_len)), default=0)
-        if pe is not None and (not pe.get("mm") or mm_ok) and (not self.end_reread or pe.get("exact")):
+        if pe is not None and (not pe.get("mm") or mm_ok) and (not (self.end_reread or self.grid_only)
+                                                               or pe.get("exact")):
             e = int(pe["at"])
             if cp >= e and e <= max_len:
                 bk = e
@@ -3577,6 +3614,7 @@ class ResidentPrefix:
                 "end_on": self.end_on, "end_at": self.end["at"] if self.end else None,
                 **({"end_reread": bool(END_REREAD),
                     "end_exact": bool(self.end.get("exact")) if self.end else None} if self.end_reread else {}),
+                **({"grid_only": True} if self.grid_only else {}),
                 "end_hidden": sum(len(h) for _, h in self.end["hidden"]) if self.end else 0,
                 "end_bytes": self.end_bytes, "end_reserved": self.end_reserved,
                 "prompt_end_bytes": self.pend_bytes, "anchor_free_buffers": len(self._free),
