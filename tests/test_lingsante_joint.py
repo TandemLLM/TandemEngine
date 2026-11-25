@@ -1,11 +1,11 @@
 """ENG-607 round 4 D4b: LingSante's joint pass on the generic object (engine/methods/serving/serving.py `JointServing`
-over `Runtime.verify_multi`), on the tiny model (tests/families/lingsante.py) and its host kernel group. The knob stays
-off (describe.py JOINT False) until window E's device proof (ling3-serve/round4/D4b/device-todo.txt).
+over `Runtime.verify_multi`), on the tiny model (tests/families/lingsante.py) and its host kernel group, whatever the
+knob (describe.py JOINT; window E's device proof moves it, ling3-serve/round4/D4b/device-todo.txt).
 
-  1  the knob: JOINT False, the record's joint_verify and joint_plain are JOINT; the record builds `Serving` (lanes
-     take turns, no joint verb); flipped (the record's capabilities with both on), the build takes it, the object is
-     `JointServing` with the protocol's joint verbs, its side slots too, the load-time self-check passes and its joint
-     row cap is the widest block                                          test_the_knob
+  1  the knob: the record's joint_verify and joint_plain are JOINT and the record builds what the knob says
+     (`JointServing` or `Serving`); the joint arm named (both on): the build takes it, `JointServing` with the joint
+     verbs, its side slots too, the self-check passes, its row cap the widest block; the off arm named (both off):
+     `Serving`, lanes take turns, no joint verb                           test_the_knob
   2  joint equals lone, today's description (MLA "rows", SHARED "dense", STORED "gemv") and window C's flip (MLA
      "split", SHARED "bank", STORED "tile"; on a host STORED changes no kernel and D2's table is the device's): at 2,
      4 and 8 lanes, tests/test_serving_generic.py's `joint_rounds` (plain steps as one-row blocks, chains with a prefix
@@ -65,17 +65,22 @@ def _run(form: dict, n: int) -> dict:
     s0 = serving_class(fam)(rt, ML, fam, FL.config())
     lanes = [s0] + [s0.side_slot(ML)[0] for _ in range(n - 1)]
     assert all(type(s) is JointServing for s in lanes)
-    lone = FL.family()
+    lone = FL.family(caps=dataclasses.replace(D.CAPS, joint_verify=False, joint_plain=False))  # off, named
     return G.joint_rounds(lanes, lambda: Serving(rt, ML, lone, FL.config()), PROMPTS[:n], rounds=6,
                           deltas=[0, 3] * (n // 2))
 
 
 # ------------------------------------------------------------------ 1
 def test_the_knob():
-    assert D.JOINT is False                     # window E moves it to True after its device proof (D4b/device-todo.txt)
+    assert D.JOINT is False                     # the one line the flip commit moves
     assert D.CAPS.joint_verify is D.JOINT and D.CAPS.joint_plain is D.JOINT and D.FAMILY.caps is D.CAPS
-    assert serving_class(D.FAMILY) is Serving
-    srv, _ = B.build(FL.family(), "/nonexistent", ML, check=False, log=None)
+    want = JointServing if D.JOINT else Serving             # the record builds what the knob says
+    assert serving_class(D.FAMILY) is want
+    rec, _ = B.build(FL.family(), "/nonexistent", ML, check=False, log=None)
+    assert type(rec) is want and not protocol.check(rec)
+    off = FL.family(caps=dataclasses.replace(D.CAPS, joint_verify=False, joint_plain=False))
+    assert serving_class(off) is Serving                    # off, named: lanes take turns
+    srv, _ = B.build(off, "/nonexistent", ML, check=False, log=None)
     assert type(srv) is Serving and not protocol.check(srv)
     assert not any(hasattr(srv, v) for v in protocol.JOINT), "lanes take turns: no joint verb"
     flip = FL.family(caps=joint_caps())
