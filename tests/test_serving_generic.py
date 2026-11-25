@@ -27,6 +27,13 @@ a cold read:
       `_load` on a CPU, one chat answer of a fixed length (no file under server/ edited)
   T13 the two shared tests the object joins: tests/test_modelspec.py's capabilities rule on its Family record, and
       tests/test_lane_contract.py's `LANES` entry (that file needs Triton)
+  T14 the joint pass (ENG-607 round 4 D4b): a family that declares it builds `JointServing` (its side slots too), whose
+      protocol offers the joint verbs; at 2, 4 and 8 lanes, rounds of plain steps (one-row blocks), chains with a
+      prefix kept and trees with a moved path, some rounds every lane plain (`joint_plain`), some with a second
+      group's pass between a group's pass and its commits: every lane's logits, picks, final rows and state equal its
+      lone run's (`forward` for a plain step, `forward_tree` for a block) to the bit; one lane is its lone verify; a
+      pass past the widest block and lanes of two runtimes are refused (`joint_rounds`, which
+      tests/test_lingsante_joint.py runs on LingSante's description)
 
 Run: python tests/test_serving_generic.py
 """
@@ -913,7 +920,7 @@ def test_t11_the_build_refuses_what_the_object_does_not_hold():
     """D55: a declared capability the runtime or the registry contradicts stops the start, naming it."""
     import dataclasses
     rt = _rt()
-    cases = {"joint_verify": dict(joint_verify=True), "joint_plain": dict(joint_plain=True),
+    cases = {"joint_plain": dict(joint_plain=True),
              "side_lane": dict(side_lane=True), "reread_end": dict(reread_end=True),
              "anchor_grid": dict(anchor_grid=Q.CFG.chunk_rows * 2)}
     for word, kw in cases.items():
@@ -925,6 +932,7 @@ def test_t11_the_build_refuses_what_the_object_does_not_hold():
             raise AssertionError(f"{word}: accepted")
     B.check_caps(FAMILY, rt)
     B.check_caps(family(caps=dataclasses.replace(CAPS, prompt_rows=True, reread_end=True)), rt)
+    B.check_caps(family(caps=dataclasses.replace(CAPS, joint_verify=True, joint_plain=True)), rt)    # D4b
     try:
         B.check_caps(FAMILY, rt, arch_side_slots=False)
     except ValueError as e:
@@ -932,11 +940,11 @@ def test_t11_the_build_refuses_what_the_object_does_not_hold():
     else:
         raise AssertionError("a registry spec without side slots: accepted")
     try:
-        B.build(family(caps=dataclasses.replace(CAPS, joint_verify=True)), "/nonexistent", ML, check=False, log=None)
+        B.build(family(caps=dataclasses.replace(CAPS, joint_plain=True)), "/nonexistent", ML, check=False, log=None)
     except ValueError as e:
-        assert "joint_verify" in str(e)
+        assert "joint_plain" in str(e)
     else:
-        raise AssertionError("build accepted joint_verify")
+        raise AssertionError("build accepted joint_plain without joint_verify")
     try:
         B.build(family(load=lambda path, device, log: (NS(vocab_size=V), _W(), {})), "/nonexistent", ML, check=False)
     except ValueError as e:
@@ -1117,6 +1125,152 @@ def test_t13_the_lane_contract_through_its_generic_entry():
            TL.test_contract_a_joint_family_has_its_pass(),
            TL.test_contract_a_round_of_two_lanes_is_each_lanes_lone_verify()]
     return "; ".join(str(x) for x in out)
+
+
+# ------------------------------------------------------------------ T14
+JOINT_CAPS = dataclasses_replace(CAPS, joint_verify=True, joint_plain=True)
+
+
+def _lane_rounds(k: int, rounds: int, cap: int, vocab: int, seed: int = 0) -> list:
+    """Lane k's blocks, fixed in advance (a joint run and the lone run take the same ones): (kind, tokens, parents,
+    path) a round, each block at most `cap` rows. Kinds by (k + r): a plain step, a chain with a prefix kept, a tree
+    with a moved path (4 rows, when `cap` holds it), a chain kept whole; every third round every lane plain."""
+    g = torch.Generator().manual_seed(9100 + 31 * seed + k)
+    out = []
+    for r in range(rounds):
+        kind = "plain" if r % 3 == 2 else ("plain", "chain", "tree", "whole")[(k + r) % 4]
+        if kind == "tree" and cap < 4:
+            kind = "chain"
+        if kind != "plain" and cap < 2:
+            kind = "plain"
+        if kind == "plain":
+            n, parents = 1, [-1]
+        elif kind == "tree":
+            n, parents = 4, [-1, 0, 0, 2]
+        else:
+            n = min(cap, 2 + (k + r) % 3)
+            parents = list(range(-1, n - 1))
+        toks = torch.randint(0, vocab, (n,), generator=g).tolist()
+        path = {"plain": [0], "tree": [0, 2, 3], "whole": list(range(n))}.get(kind, list(range(1 + r % n)))
+        out.append((kind, toks, parents, path))
+    return out
+
+
+def _bits(t: torch.Tensor) -> torch.Tensor:
+    return t.detach().contiguous().view(torch.uint8) if t.is_floating_point() else t.detach()
+
+
+def joint_rounds(lanes: list, lone, prompts: list, rounds: int = 6, seed: int = 0, deltas=None) -> dict:
+    """`lanes` (JointServing objects of one runtime, each at length 0) through `prompts` (one each) and `rounds` joint
+    rounds of `_lane_rounds`' blocks: odd rounds as two groups (the second group's pass runs between the first's pass
+    and its commits, as the slot loop's groups of one round do), even ones as one pass, each committed by
+    `commit_tree_multi`. `lone()`: a fresh object at length 0 on the same runtime, each lane's lone run in turn
+    (`forward` for a plain step, `forward_tree` + `commit_tree` for a block). Every logit, pick and final row and the
+    state rows at the end (each side settled: parked rows walked in) compared as bits; raises AssertionError at the
+    first difference. `deltas`: each lane's `pos_delta` (the rows after an image) from its prompt on, the same on its
+    lone run. -> counts."""
+    from engine.methods.serving.serving import JointServing
+    n = len(lanes)
+    cap = lanes[0].fn.model.block_rows // n
+    V_ = lanes[0].fn.model.vocab
+    plans = [_lane_rounds(k, rounds, cap, V_, seed) for k in range(n)]
+    deltas = [0] * n if deltas is None else list(deltas)
+    got: list = [[] for _ in range(n)]
+    for k, (s, pr) in enumerate(zip(lanes, prompts)):
+        s.pos_delta = deltas[k]
+        got[k].append(s.forward(torch.tensor(pr), start=0)[0, 0].clone())
+    plain_all = 0
+    for r in range(rounds):
+        groups = [list(range(n))] if r % 2 == 0 or n < 2 else [list(range(n // 2)), list(range(n // 2, n))]
+        if all(plans[k][r][0] == "plain" for k in range(n)):
+            plain_all += 1
+        done = []
+        for grp in groups:
+            items = [(lanes[k], torch.tensor(plans[k][r][1]), plans[k][r][2], lanes[k].kv.length) for k in grp]
+            outs = JointServing.forward_tree_multi(items)
+            for k, lg in zip(grp, outs):
+                assert lg.shape == (len(plans[k][r][1]), V_), (k, r, lg.shape)
+            done.append((grp, outs))
+        for grp, outs in done:
+            # read after every group's pass: a lane's rows are in its own buffers
+            for k, lg in zip(grp, outs):
+                s = lanes[k]
+                got[k] += [lg.clone(), s.hidden_post_norm[0].clone()] + \
+                    ([] if plans[k][r][0] == "plain" else [s.picks.clone()])
+                assert s.captured is False
+            JointServing.commit_tree_multi([(lanes[k], plans[k][r][3]) for k in grp])
+    parked = 0
+    for k, s in enumerate(lanes):
+        parked += int(s.fn.parked(s.st))
+        s.settle()                  # a parked commit's rows walked in: the state a decode step leaves
+        got[k] += _state_rows(s.st) + [torch.tensor(s.st.length)]
+    rows = 0
+    for k in range(n):
+        e = lone()
+        e.pos_delta = deltas[k]
+        want = [e.forward(torch.tensor(prompts[k]), start=0)[0, 0].clone()]
+        for kind, toks, parents, path in plans[k]:
+            if kind == "plain":
+                lg = e.forward(torch.tensor(toks), start=e.kv.length)
+                want += [lg[0].clone(), e.hidden_post_norm[0].clone()]
+            else:
+                lg = e.forward_tree(torch.tensor(toks), parents, start=e.kv.length)
+                want += [lg.clone(), e.hidden_post_norm[0].clone(), e.picks.clone()]
+            if kind != "plain":
+                e.commit_tree(path)
+        e.settle()
+        want += _state_rows(e.st) + [torch.tensor(e.st.length)]
+        assert len(got[k]) == len(want), (k, len(got[k]), len(want))
+        for i, (a, b) in enumerate(zip(got[k], want)):
+            assert a.dtype == b.dtype and a.shape == b.shape and torch.equal(_bits(a), _bits(b)), \
+                f"lane {k} of {n}: tensor {i} differs from its lone run"
+        rows += sum(len(p[1]) for p in plans[k])
+    return {"lanes": n, "rounds": rounds, "rows": rows, "all_plain_rounds": plain_all, "cap": cap,
+            "parked_at_end": parked}
+
+
+def _joint_lanes(n: int, max_len: int = ML, rt=None):
+    from engine.methods.serving.serving import serving_class
+    fam = family(caps=JOINT_CAPS)
+    s0 = serving_class(fam)(_rt() if rt is None else rt, max_len, fam, CFG)
+    return [s0] + [s0.side_slot(max_len)[0] for _ in range(n - 1)]
+
+
+def test_t14_the_joint_pass():
+    from engine.methods.serving.serving import JointServing, serving_class
+    fam = family(caps=JOINT_CAPS)
+    srv, _ = B.build(fam, "/nonexistent", ML, check=False, log=None)
+    assert type(srv) is JointServing and not protocol.check(srv) and type(srv.side_slot(64)[0]) is JointServing
+    assert serving_class(FAMILY) is Serving and protocol.check(_srv()) == []
+    assert srv.joint_policy() == {"max_rows": srv.fn.model.block_rows}
+    bad = protocol.check(type("Half", (Serving,), {})(_rt(), ML, fam, CFG))
+    assert bad == ["missing: forward_tree_multi", "missing: commit_tree_multi", "missing: joint_policy"], bad
+    out = []
+    prompts = [PROMPT, PROMPT2, PROMPT[:9], PROMPT2[3:], PROMPT[4:17], PROMPT2[:6], PROMPT[1:], PROMPT2[2:12]]
+    for n in (2, 4, 8):
+        res = joint_rounds(_joint_lanes(n), lambda: _srv(), prompts[:n], rounds=6, deltas=[0, 3] * (n // 2))
+        assert res["all_plain_rounds"] == 2, res
+        out.append(f"{n} lanes {res['rows']} rows")
+    # one lane: its lone verify (with its graphs); a pass past the widest block, two runtimes: refused
+    a, b = _joint_lanes(2)
+    for s in (a, b):
+        s.forward(torch.tensor(PROMPT), start=0)
+    lone = _srv()
+    lone.forward(torch.tensor(PROMPT), start=0)
+    lg = JointServing.forward_tree_multi([(a, torch.tensor([3, 4, 5]), [-1, 0, 1], a.kv.length)])[0]
+    assert torch.equal(lg, lone.forward_tree(torch.tensor([3, 4, 5]), [-1, 0, 1], start=lone.kv.length))
+    Bw = a.fn.model.block_rows
+    for items, word in (([(a, torch.tensor([1] * Bw), list(range(-1, Bw - 1)), a.kv.length),
+                          (b, torch.tensor([2]), [-1], b.kv.length)], "at most"),
+                        ([(a, torch.tensor([1]), [-1], a.kv.length),
+                          (_joint_lanes(1, rt=_rt(fresh=True))[0], torch.tensor([2]), [-1], 0)], "one runtime")):
+        try:
+            JointServing.forward_tree_multi(items)
+        except ValueError as e:
+            assert word in str(e), (word, e)
+        else:
+            raise AssertionError(f"accepted: {word}")
+    return "; ".join(out) + "; each lane its lone run's bits; one lane its lone verify; too wide, two runtimes refused"
 
 
 if __name__ == "__main__":

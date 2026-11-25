@@ -6,6 +6,8 @@ class with default bodies would switch those probes on.
 
     REQUIRED   the loop's verbs and the cold verbs the caches, the memory split and the drafter read
     OFFERED    optional verbs the generic object offers (the server probes for each)
+    JOINT      the joint pass's verbs: offered by an object whose capabilities declare it (`caps.joint_verify`,
+               `JointServing`), absent from every other
     ABSENT     probed names the generic object does not offer; a dotted name is an attribute of an attribute
     check(obj) -> list[str]   what is missing, and what is there but must not be (on the instance or its type)
 """
@@ -30,12 +32,16 @@ OFFERED = (
     "side_slot", "side_slot_bytes",                           # server/app.py `_build_side_slots`
 )
 
+JOINT = (
+    # server/round_runner.py `_verify` and `_tails`, server/app.py `_run_round` and the meeting's row cap
+    "forward_tree_multi", "commit_tree_multi", "joint_policy",
+)
+
 ABSENT = (
     # the joint prefill (server/app.py's burst asks engine/model.py, which says no)
     "prefill_joint_ok", "prefill_joint", "prefill_joint_prepare",
-    # the joint verify (lanes take turns: no meeting, one lane a group, each lane's own commit)
-    "forward_tree_multi", "commit_tree_multi", "joint_capture_ok", "joint_policy", "joint_stats",
-    "joint_graphs_report", "host_blocks", "lane_plain",
+    # the joint verify's other verbs (its graphs, their capture gate and report, host blocks, the lane-plain opt-in)
+    "joint_capture_ok", "joint_stats", "joint_graphs_report", "host_blocks", "lane_plain",
     # the round runner's prefetch, the window prefill, the idle captures, the drafter's capture debt
     "prefetch_rows", "prefill_window", "window_bytes", "replay_taps", "idle_captures", "capture_cost", "last_owed",
     # their defaults (server/slots.py, server/stage.py, server/api/metrics.py)
@@ -53,6 +59,9 @@ def _has(obj, dotted: str) -> bool:
 
 
 def check(obj) -> list[str]:
-    """Each required or offered name `obj` lacks ("missing: name"), each absent name it has ("present: name")."""
-    out = [f"missing: {n}" for n in REQUIRED + OFFERED if not _has(obj, n)]
-    return out + [f"present: {n}" for n in ABSENT if _has(obj, n)]
+    """Each required or offered name `obj` lacks ("missing: name"), each absent name it has ("present: name"); the
+    joint verbs are offered when its capabilities declare the joint pass, absent otherwise."""
+    joint = bool(getattr(getattr(obj, "caps", None), "joint_verify", False))
+    want, never = REQUIRED + OFFERED + (JOINT if joint else ()), ABSENT + (() if joint else JOINT)
+    out = [f"missing: {n}" for n in want if not _has(obj, n)]
+    return out + [f"present: {n}" for n in never if _has(obj, n)]

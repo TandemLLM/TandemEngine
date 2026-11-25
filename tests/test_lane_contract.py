@@ -432,8 +432,23 @@ class _GenericLanes:
         raise AssertionError("the generic object's lanes take turns: no joint pass")
 
 
+class _GenericJointLanes(_GenericLanes):
+    """The generic object of a family that declares the joint pass (ENG-607 round 4 D4b: `JointServing`), over the
+    made-up family."""
+
+    name = "generic-joint"
+
+    def slot0(self, max_len=64):
+        from engine.methods.serving.serving import serving_class
+        fam = self.G.family(caps=self.G.JOINT_CAPS)
+        return serving_class(fam)(self.fn, max_len, fam, self.G.CFG)
+
+    def joint(self, items):
+        return type(items[0][0]).forward_tree_multi(items)
+
+
 #: the families whose lanes this file builds
-LANES = {"flashnext": _FnLanes, "generic": _GenericLanes}
+LANES = {"flashnext": _FnLanes, "generic": _GenericLanes, "generic-joint": _GenericJointLanes}
 
 
 def test_contract_a_side_slot_shares_the_engine_and_owns_its_state():

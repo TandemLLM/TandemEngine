@@ -17,7 +17,8 @@
     weights_bytes(objs)                   the bytes of every tensor `objs` hold, each storage once
 
 Capabilities are declared by the description and checked here against what the runtime derives; a mismatch stops
-the start. A joint pass is refused until the step that builds it (`joint_verify`), as is the side lane.
+the start. A family that declares the joint pass (`joint_verify`, D4b) is served by `JointServing` (its lanes' blocks
+in one `Runtime.verify_multi`), `joint_plain` with it; the side lane is refused.
 """
 
 from __future__ import annotations
@@ -68,8 +69,6 @@ def check_caps(family: Family, rt, arch_side_slots: bool | None = None) -> None:
     c, m, why = family.caps, rt.model, []
     if c.anchor_grid != m.chunk_rows:
         why.append(f"anchor_grid {c.anchor_grid} is not the prompt pass's cut {m.chunk_rows}")
-    if c.joint_verify:
-        why.append("joint_verify: the joint pass is not built on the generic object yet")
     if c.joint_plain and not c.joint_verify:
         why.append("joint_plain needs joint_verify")
     if c.side_lane:
@@ -99,7 +98,7 @@ def build(family: Family, path: str, max_len: int, tok=None, mark=lambda stage: 
     (every chain width from 2 to the widest block, the tree, two lanes, the image). Returns (srv, info)."""
     from engine.methods.passes.runtime import Runtime
     from engine.methods.passes.selfcheck import self_check
-    from engine.methods.serving.serving import Serving
+    from engine.methods.serving import serving as SV
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     cfg, loaded, timing = family.load(path, device, log)
     mark("weights")
@@ -110,7 +109,7 @@ def build(family: Family, path: str, max_len: int, tok=None, mark=lambda stage: 
     rt = Runtime(model, device, max_len)
     if kv_pool is not None:
         kv_pool()                           # the pool before the state that pages through it
-    srv = Serving(rt, max_len, family, cfg)
+    srv = SV.serving_class(family)(rt, max_len, family, cfg)
     srv.loaded = loaded
     check_caps(family, rt, arch_side_slots)
     bad = protocol.check(srv)

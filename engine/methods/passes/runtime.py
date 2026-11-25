@@ -10,10 +10,12 @@
                                               stateful cores a lane at a time; each lane's logits, greedy tokens and
                                               final rows land in its row buffers. `write`: a decode step, whose
                                               stateful ops advance the state in place. The caller moves the length.
-    rt.decode(token, st), rt.verify(tokens, parents, st), rt.verify_multi([(tokens, parents, st)])
+    rt.decode(token, st), rt.verify(tokens, parents, st), rt.verify_multi([(tokens, parents, st)], keys=None)
                                               `inputs` ({name: rows}, a lane's 4th item in verify_multi): rows the
                                               call hands its ops (a draft head's: the main model's final rows),
-                                              read as `part.rb["inputs"]`; a pass with inputs is not captured
+                                              read as `part.rb["inputs"]`; a pass with inputs is not captured;
+                                              `keys`: each lane's row buffers by the key its lone call stages into
+                                              (None: the pass's own, ("joint", j, rows))
     rt.commit(st, path)                       keep a root path of the lane's last block: each op's commit step in the
                                               plan's order (window rows taken from the block, cache rows moved down,
                                               a matrix state walked over the path), then the length moved; captured
@@ -208,9 +210,14 @@ class Runtime:
         return part.rb
 
     @torch.no_grad()
-    def verify_multi(self, items: list, trace=None) -> list:
-        """The blocks of several lanes [(tokens, parents, state)] in one pass: each lane's rows its lone verify's."""
-        parts = [self.stage(it[2], it[0], it[1], ("joint", j, len(it[0])), trace, it[3] if len(it) > 3 else None)
+    def verify_multi(self, items: list, trace=None, keys=None) -> list:
+        """The blocks of several lanes [(tokens, parents, state)] in one pass: each lane's rows its lone verify's.
+        `keys`: a row-buffer key a lane (its lone call's, so what the pass leaves there lives until that lane's next
+        call); None: the pass's own buffers, ("joint", j, rows)."""
+        if keys is not None and len(keys) != len(items):
+            raise ValueError(f"{len(keys)} row-buffer keys for {len(items)} lanes")
+        parts = [self.stage(it[2], it[0], it[1], ("joint", j, len(it[0])) if keys is None else keys[j], trace,
+                            it[3] if len(it) > 3 else None)
                  for j, it in enumerate(items)]
         self.rows(parts, trace=trace)
         self._sync()

@@ -3,6 +3,9 @@ interface. It names no family: what differs between models is the `Family` recor
 (engine/methods/serving/build.py) and the plans the runtime runs.
 
     Serving(rt, max_len, family, cfg, lane=None)
+    JointServing(...)       the same object with the joint pass (D4b): `forward_tree_multi`, `commit_tree_multi` and
+                            `joint_policy`, for a family that declares `caps.joint_verify`
+    serving_class(family)   the class a family's record builds (build.py, a side slot)
 
     fn          the shared `Runtime` (the slots of one model share it and its weights)
     st, state   the slot's `GenericState` (paged through the KV pool when the server opened one)
@@ -189,20 +192,12 @@ class Serving:
     def forward_tree(self, block: torch.Tensor, parents: list, start: int) -> torch.Tensor:
         """A draft block in DFS pre-order (row 0 the anchor at `start`): every row's logits [M, vocab] fp32, the
         greedy picks in `picks`, the final rows in `hidden_post_norm`. Nothing is kept until `commit_tree`."""
-        self._settle_chain()
-        self._at(start)
-        toks = [int(t) for t in block.view(-1).tolist()]
+        toks = self._block_at(block, start)
         M = len(toks)
-        self._ensure(start + M)
-        self.graph_set.used()
         n0 = self._captures()
         rb = self.fn.verify(toks, [int(p) for p in parents], self.st, key=self._key(M), graphs=self.gc)
         self.captured = self._captures() != n0
-        self.picks = rb["next"][:M]
-        self._hidden = rb["hidden"][:M].unsqueeze(0)
-        self.stats["verify_blocks"] += 1
-        self.stats["verify_rows"] += M
-        return rb["logits"][:M]
+        return self._verified(rb, M)
 
     def tree_batchable(self, parents) -> bool:
         return len(parents) <= self.fn.model.block_rows
@@ -336,8 +331,9 @@ class Serving:
     # ------------------------------------------------------------------ lanes
     def side_slot(self, max_len: int, drafter0=None) -> tuple:
         """A side slot over the same runtime: its own state (paged under the owner the server names), graph set and
-        row buffers; with slot 0's drafter, a drafter over slot 0's prices and corpus. Lanes take turns."""
-        e2 = Serving(self.fn, max_len, self.family, self.cfg, lane=f"lane{next(_LANES)}")
+        row buffers; with slot 0's drafter, a drafter over slot 0's prices and corpus. Lanes take turns, or meet in
+        one pass when the family declares it (`JointServing`)."""
+        e2 = serving_class(self.family)(self.fn, max_len, self.family, self.cfg, lane=f"lane{next(_LANES)}")
         e2.loaded = self.loaded
         d2 = None
         if drafter0 is not None and hasattr(drafter0, "cut"):
@@ -362,6 +358,24 @@ class Serving:
     # ------------------------------------------------------------------ internals
     def _key(self, M: int):
         return None if self.lane is None else (self.lane, M)
+
+    def _block_at(self, block, start: int) -> list:
+        """A block's work before its pass: the pending chain landed, the start checked, the pages committed. Its
+        tokens on the host."""
+        self._settle_chain()
+        self._at(start)
+        toks = [int(t) for t in block.view(-1).tolist()]
+        self._ensure(start + len(toks))
+        self.graph_set.used()
+        return toks
+
+    def _verified(self, rb: dict, M: int) -> torch.Tensor:
+        """A block's work after its pass: its picks and final rows from its row buffers. Its logits [M, vocab]."""
+        self.picks = rb["next"][:M]
+        self._hidden = rb["hidden"][:M].unsqueeze(0)
+        self.stats["verify_blocks"] += 1
+        self.stats["verify_rows"] += M
+        return rb["logits"][:M]
 
     def _captures(self) -> int:
         return int(getattr(self.gc, "captures", 0)) if self.gc is not None else 0
@@ -389,3 +403,52 @@ class Serving:
     def _at(self, start: int) -> None:
         if int(start) != self.st.length:
             raise ValueError(f"{self.family.label} forward at {start}, the state holds {self.st.length} rows")
+
+
+class JointServing(Serving):
+    """The object of a family that declares the joint pass (`caps.joint_verify`, D4b): the decoding slots' blocks in
+    one pass over the shared runtime (`Runtime.verify_multi`: the steps that run once read their weights once, each
+    lane's stateful cores on its own state), each lane's rows its lone `forward_tree`'s. With `caps.joint_plain` the
+    server joins a slot's plain step to the round as a one-row block (row 0 its last token), kept by its
+    `commit_tree([0])` as any block. A lane stages into its own row buffers (its lone verify's), so its picks, final
+    rows and the commit read only its block, whatever passes ran between. The joint pass is eager (no graph); one lane
+    alone is its lone `forward_tree`, graphs and all."""
+
+    @staticmethod
+    @torch.no_grad()
+    def forward_tree_multi(items: list) -> list:
+        """[(serving, block, parents, start)] of lanes over one runtime: each lane's logits [M, vocab], picks and
+        final rows as its `forward_tree` leaves them; nothing kept until each lane's `commit_tree`."""
+        if len(items) == 1:
+            s, block, parents, start = items[0]
+            return [s.forward_tree(block, parents, start)]
+        rt = items[0][0].fn
+        if any(s.fn is not rt for s, _, _, _ in items) or len({id(s.st) for s, _, _, _ in items}) != len(items):
+            raise ValueError("a joint pass takes lanes of one runtime, each on its own state")
+        jobs, keys = [], []
+        for s, block, parents, start in items:
+            toks = s._block_at(block, start)
+            jobs.append((toks, [int(p) for p in parents], s.st))
+            keys.append(s._key(len(toks)) or len(toks))
+        rbs = rt.verify_multi(jobs, keys=keys)
+        out = []
+        for (s, _, _, _), (toks, _, _), rb in zip(items, jobs, rbs):
+            s.captured = False
+            out.append(s._verified(rb, len(toks)))
+        return out
+
+    @staticmethod
+    @torch.no_grad()
+    def commit_tree_multi(items: list) -> None:
+        """[(serving, path)]: each lane's `commit_tree(path)`, in the order given."""
+        for s, path in items:
+            s.commit_tree(path)
+
+    def joint_policy(self) -> dict:
+        """The server's joint row cap: the runtime's widest block (a joint pass takes at most that many rows)."""
+        return {"max_rows": int(self.fn.model.block_rows)}
+
+
+def serving_class(family) -> type:
+    """The serving object a family's record builds: `JointServing` when it declares the joint pass, else `Serving`."""
+    return JointServing if family.caps.joint_verify else Serving
