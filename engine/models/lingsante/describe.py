@@ -20,6 +20,11 @@ file, no engine and no serving module.
                                        the registry's builder over it, the fingerprint's modules (MODULES); the
                                        record's `vision` is lingsante/vision.py `serve_hooks` (round 4 V7): the
                                        tower from the pack's vision/ folder, text only without one
+    served(family=FAMILY), check_served(model, caps)
+                                       what `serve` builds from: the record with its description checked at load
+                                       (round 4 R4-Cpp-2): KDA's block records bound by reference (`commit_graph`
+                                       off) are refused with a context class (MLA "split") or the joint pass;
+                                       `describe` and `Parts` take every form
 
 The forward, two sites a layer (the plain pre-norm shape): the embedding (`model.word_embeddings`, as stored), layer
 0's `input_layernorm` as the residual's begin; the attention site closed with the layer's `post_attention_layernorm`;
@@ -83,6 +88,7 @@ Hy4-flash's references for the latent attention (engine/models/hy4_flash/kernels
 
 from __future__ import annotations
 
+import dataclasses
 import types
 
 import torch
@@ -704,5 +710,38 @@ FAMILY = build.Family(label="LingSante-3.1-air-VL", model_id=MODEL_ID, caps=CAPS
                       weights_info={"format": "exl3", "kv_cache": "bf16 latents"})
 
 
+def check_served(model: Model, caps: Capabilities, label: str = "LingSante-3.1-air-VL") -> None:
+    """A description the server may serve (ENG-605 round 4, ruling R4-Cpp-2). KDA's parked commit reads its block's
+    records from the row buffers (`p.rb[("gdn", layer)]`), which a verify binds to its own tensors only when Python
+    runs it (a capture or an eager pass); a replay leaves them. With records by reference (`mix.gdn` capture_commit
+    off) one row-buffer key must hold one verify pass, and two things break that: a context class (the graph key holds
+    it, so MLA "split" keeps a verify graph a class on one key) and the joint pass (an eager pass on slot 0's lone
+    key). Either with records by reference raises; with fixed records (COMMIT_GRAPH, the scratch) both are served."""
+    byref = [op.layer for op in model.ops() if isinstance(op, MixGDN) and op.parks and not op.commit_graph]
+    if not byref:
+        return
+    why = []
+    classed = sorted({op.cls_key for op in model.ops() if hasattr(op, "ctx_class")})
+    if classed:
+        why.append(f"a context class ({', '.join(classed)}: one verify graph a class on one row-buffer key)")
+    if caps.joint_verify:
+        why.append("the joint pass (an eager pass on slot 0's lone key)")
+    if why:
+        raise ValueError(f"{label}: KDA's block records are bound by reference (commit_graph off, {len(byref)} "
+                         f"layers) with {' and '.join(why)}: a replayed verify's commit would park another pass's "
+                         "rows. Serve it with the commit's fixed records (COMMIT_GRAPH True) or without either")
+
+
+def served(family: build.Family | None = None) -> build.Family:
+    """`family` (FAMILY) as `serve` builds it: its description checked by `check_served` at load, before the runtime."""
+    fam = FAMILY if family is None else family
+
+    def describe_served(cfg, loaded, device, max_len):
+        model = fam.describe(cfg, loaded, device, max_len)
+        check_served(model, fam.caps, fam.label)
+        return model
+    return dataclasses.replace(fam, describe=describe_served)
+
+
 def serve(a, ctx):                          # Arch.serve = "engine.models.lingsante.describe:serve"
-    return build.serve(a, ctx, FAMILY)
+    return build.serve(a, ctx, served())

@@ -11,6 +11,10 @@ heads they do not). Projections plain bf16 (the device: Hy4-flash's `gemv`), the
   K1 .. K8     design point 12.2 (parked rows in captures): the fold eager; a decode capture and a verify capture with
                rows parked; the device counts; the capture's loss with b3c4869c's `saved` (K5); drafted rounds equal
                plain with graphs; a prompt pass after a parked commit; one verify graph a row-buffer key
+               (round 4 R4-Cpp-2: K2 records the context class of its two decode steps, the second a replay in one
+               class and exactly one more capture across two; K8 groups the verify graphs by the class too where the
+               description's KDA records are fixed, COMMIT_GRAPH, and leaves it out where they are bound by
+               reference, where a red means the description may not serve)
   K9           the captured commit (ENG-607 round 4 D1, describe.py COMMIT_GRAPH): on a description with the commit
                captured, whatever LINGSANTE_TEST_COMMIT_GRAPH says: each commit's state (sections, held rows and
                counts, latent rows) the eager commit's twin, captured and replayed; a commit replayed after an
@@ -21,6 +25,10 @@ heads they do not). Projections plain bf16 (the device: Hy4-flash's `gemv`), the
                committed: its state and the next step the eager twin's. Run on the env's description (the knob as
                set: off, the commit reads the records the last capture bound) and on K9's (captured). Needs
                LINGSANTE_TEST_MLA=split and LINGSANTE_TEST_ML of at least K10_LONG + 64
+  K10s         K10's three sequences on a side key (the row-buffer key `Serving._key` gives a side lane, (lane, M)) on
+               K9's description (the records fixed): the commit is not captured (Runtime.commit captures a block on its
+               own key only) and runs eagerly on the scratch records; its state and the next step the eager twin's.
+               The same needs as K10 (round 4 R4-Cpp-2)
 
 Every K check is torch.equal on logits rows, sections and counts. Skipped without a CUDA device that builds
 fn_kernels inline. Run: python tests/test_lingsante_device.py
@@ -223,6 +231,11 @@ def _check(cond, what):
     assert cond, what
 
 
+def _cls(rt, st, M: int) -> tuple:
+    """The context classes an M-row call stages at the state's length (Runtime.stage's), as the graph key holds them."""
+    return tuple(sorted((op.cls_key, op.ctx_class(st.length + M, st.cap)) for op in rt.classed))
+
+
 # ------------------------------------------------------------------ the knobs the process runs with
 def test_a_knobs():
     _need()
@@ -322,7 +335,7 @@ def test_k1_k4_the_fold_eager():
 
 
 # ------------------------------------------------------------------ K2, K5
-def _k2(saved=None):
+def _k2(saved=None, info=None):
     cfg, _, rt = models()
     rows, secs = plain()
     gc = G.GraphCache()
@@ -334,6 +347,7 @@ def _k2(saved=None):
         st = fresh(rt)
         _verify_commit(rt, st, 5, 7)
         c0 = gc.captures
+        cls1 = _cls(rt, st, 1)
         r = rt.decode(REST[5], st, graphs=gc)["logits"][0].clone()
         st.length += 1
         if gc.captures != c0 + 1:
@@ -347,12 +361,18 @@ def _k2(saved=None):
             bad.append("sections 1")
         _verify_commit(rt, st, 3, 4)
         c1 = gc.captures
+        cls2 = _cls(rt, st, 1)
         r = rt.decode(REST[9], st, graphs=gc)["logits"][0].clone()
         st.length += 1
-        if gc.captures != c1:
-            bad.append(f"a second capture ({c1} -> {gc.captures})")
+        # one class: a replay, no second capture; two classes (the class is in the graph key): exactly one more
+        more = 0 if cls2 == cls1 else 1
+        if info is not None:
+            info.update(classes=(cls1, cls2), captures=gc.captures - c1, wanted=more)
+        if gc.captures != c1 + more:
+            bad.append(f"a second capture ({c1} -> {gc.captures})" if not more else
+                       f"captures {c1} -> {gc.captures} across classes {cls1} -> {cls2}: exactly one more wanted")
         if not torch.equal(r, rows[9]):
-            bad.append("row 2 (replay)")
+            bad.append("row 2 (replay)" if not more else "row 2 (the second class's capture)")
         rt.flush(st)
         if _diff_secs(_secs(st), secs[10]):
             bad.append("sections 2")
@@ -364,9 +384,15 @@ def _k2(saved=None):
 
 def test_k2_a_decode_capture_with_rows_parked():
     _need()
-    bad = _k2()
+    info: dict = {}
+    bad = _k2(info=info)
+    cls1, cls2 = info.get("classes", ((), ()))
+    k2 = (f"classes {cls1} then {cls2}: {info.get('captures')} more capture(s), {info.get('wanted')} wanted"
+          if info else "not reached")
+    print("    K2", k2)
     assert not bad, bad
-    return "captured once with 5 rows parked, replayed with 3: rows and settled sections plain"
+    second = "replayed with 3" if cls1 == cls2 else "captured again in the next class with 3"
+    return f"captured once with 5 rows parked, {second}: rows and settled sections plain; {k2}"
 
 
 def test_k5_sections_only_is_caught():
@@ -436,13 +462,18 @@ def test_k6_k8_drafted_equals_plain_with_graphs():
         rt.flush(st)
         end = _at(st)
         _check(not _diff_secs(_secs(st), secs[end]), f"settled sections at {end}: {_diff_secs(_secs(st), secs[end])[:3]}")
-        # K8: one verify graph a row-buffer key
+        # K8: one verify graph a row-buffer key; with KDA's records fixed (the commit's scratch, COMMIT_GRAPH) one a key
+        # and context class (a replay reads no record a Python run bound); bound by reference, the class left out (a
+        # red: two passes on one key, and that description may not serve, describe.py `check_served`)
+        fixed = bool(rt.parkers) and all(op.commit_graph for op in rt.parkers)
         by: dict = {}
         for k in gc.graphs:
             if not k[5]:
-                by.setdefault((k[1], k[4], k[6]), []).append(k)
+                by.setdefault((k[1], k[4], k[6]) + ((k[3],) if fixed else ()), []).append(k)
         two = {kk: v for kk, v in by.items() if len(v) > 1}
-        k8 = "one verify graph a row-buffer key" if not two else f"two graphs on a row-buffer key: {two}"
+        form = "records fixed: by key and class" if fixed else "records by reference: by key, the class left out"
+        k8 = (f"one verify graph a row-buffer key ({form})" if not two else
+              f"two graphs on a row-buffer key ({form}): {two}")
         print("    K8", k8)
         assert not two, k8
     finally:
@@ -598,12 +629,15 @@ def test_k9m_records_by_reference_are_caught():
 
 
 # ------------------------------------------------------------------ K10 (round 4 D1, design point 12.2)
-def _k10(rt) -> list:
+def _k10(rt, side=None) -> list:
     """One state through three sequences (reset in place, as the serving object's restart): a short prompt and a
     verify of 5 (its class's graph), a long prompt and a verify of 5 (the long class's graph, the same row-buffer
     key), the short prompt again and a verify of 5 other tokens (the first graph replayed), each kept to 3. The
-    third against an eager twin: its state after the commit and the step after it."""
+    third against an eager twin: its state after the commit and the step after it. `side`: the calls on a side
+    lane's row-buffer keys ((side, M), `Serving._key`), K10s: no commit graph may be captured, and the commit reads
+    the records from the side key's scratch."""
     short, long_ = T[:24], _tokens(K10_LONG, seed=29)
+    vkey, dkey = (None, None) if side is None else ((side, 5), (side, 1))
     gc = G.GraphCache()
     bad = []
     try:
@@ -612,7 +646,7 @@ def _k10(rt) -> list:
         for prompt, toks in ((short, REST[:5]), (long_, REST[5:10]), (short, REST[10:15])):
             b.reset_inplace()
             rt.prompt(b, prompt, head="none")
-            rt.verify(toks, _chain(5), b, graphs=gc)
+            rt.verify(toks, _chain(5), b, key=vkey, graphs=gc)
             cls.append({op.cls_key: op.ctx_class(b.length + 5, b.cap) for op in rt.classed})
             rt.commit(b, [0, 1, 2], graphs=gc)
         a = rt.new_state(ML)
@@ -624,13 +658,23 @@ def _k10(rt) -> list:
             bad.append(f"after the replayed verify's commit: {d[:4]}")
         ra = rt.decode(REST[13], a)["logits"][0].clone()
         a.length += 1
-        rb_ = rt.decode(REST[13], b)["logits"][0].clone()
+        rb_ = rt.decode(REST[13], b, key=dkey)["logits"][0].clone()
         b.length += 1
         if not torch.equal(ra, rb_):
             bad.append("the step after it")
         verify_graphs = [k for k in gc.graphs if k[0] != "commit" and not k[5] and k[2] == 5]
         if len(verify_graphs) < 2:
             bad.append(f"K10 did not reach two verify graphs on one key (classes {cls}, {len(verify_graphs)} graphs)")
+        if side is not None:
+            n_cg = sum(1 for k in gc.graphs if k[0] == "commit")
+            if n_cg:
+                bad.append(f"K10s: {n_cg} commit graph(s) captured on a side key (its commit runs eagerly)")
+            srb = rt._rb.get(vkey)
+            kda = [op for op in rt.parkers]
+            off = [op.layer for op in kda if srb is None or not op.commit_graph or any(
+                srb[("gdn", op.layer)][k].data_ptr() != srb["scratch"][op.rec[k]].data_ptr() for k in op.rec)]
+            if off:
+                bad.append(f"K10s: the side key's records are not its scratch (layers {off[:4]})")
     finally:
         gc.drop()
     return bad
@@ -645,6 +689,19 @@ def test_k10_two_verify_graphs_on_one_key():
     msg = "; ".join(f"{k}: {'equal' if not v else v[0]}" for k, v in got.items())
     print("    K10", msg)
     assert not any(got.values()), msg
+    return msg
+
+
+def test_k10s_side_key_commit_eager_on_the_scratch():
+    _need()
+    if MLA != "split" or ML < K10_LONG + 64:
+        raise unittest.SkipTest(f"K10s needs LINGSANTE_TEST_MLA=split and LINGSANTE_TEST_ML >= {K10_LONG + 64}")
+    rt = captured()
+    _check(rt.commit_graph, "the K10s description has the records fixed (K9's)")
+    bad = _k10(rt, side="lane-k10s")
+    msg = "side key, commit eager on the scratch records: " + ("equal" if not bad else bad[0])
+    print("    K10s", msg)
+    assert not bad, bad
     return msg
 
 
