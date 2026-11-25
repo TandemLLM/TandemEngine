@@ -33,7 +33,11 @@ a cold read:
       group's pass between a group's pass and its commits: every lane's logits, picks, final rows and state equal its
       lone run's (`forward` for a plain step, `forward_tree` for a block) to the bit; one lane is its lone verify; a
       pass past the widest block and lanes of two runtimes are refused (`joint_rounds`, which
-      tests/test_lingsante_joint.py runs on LingSante's description)
+      tests/test_lingsante_joint.py runs on LingSante's description); the harness reads each pass's capture by the
+      flag and the lane's graph count: a joint pass captures nothing, a group of one lane (its lone verify) is flagged
+      exactly when its count moved, and the passes are counted (joint, lone, lone captures); four stand-ins show a
+      joint pass flagged, a joint pass counted and a lone pass flagged without a count each raise, and a lone pass
+      that captured passes
 
 Run: python tests/test_serving_generic.py
 """
@@ -1175,7 +1179,13 @@ def joint_rounds(lanes: list, lone, prompts: list, rounds: int = 6, seed: int = 
     (`forward` for a plain step, `forward_tree` + `commit_tree` for a block). Every logit, pick and final row and the
     state rows at the end (each side settled: parked rows walked in) compared as bits; raises AssertionError at the
     first difference. `deltas`: each lane's `pos_delta` (the rows after an image) from its prompt on, the same on its
-    lone run. -> counts."""
+    lone run.
+
+    Each pass's capture is read from the lane's graph count before and after it (before its commits, which capture
+    too): a pass of two or more lanes is eager, so its flag is False and its count unmoved; a group of one lane is
+    that lane's lone `forward_tree`, graphs and all, so its flag is True exactly when its count moved (a first use
+    captures on a device; on a host there is no graph). -> counts, with `joint_passes` (groups of two or more lanes),
+    `lone_passes` (groups of one) and `lone_captures` (lone passes whose count moved)."""
     from engine.methods.serving.serving import JointServing
     n = len(lanes)
     cap = lanes[0].fn.model.block_rows // n
@@ -1186,7 +1196,7 @@ def joint_rounds(lanes: list, lone, prompts: list, rounds: int = 6, seed: int = 
     for k, (s, pr) in enumerate(zip(lanes, prompts)):
         s.pos_delta = deltas[k]
         got[k].append(s.forward(torch.tensor(pr), start=0)[0, 0].clone())
-    plain_all = 0
+    plain_all = joint_passes = lone_passes = lone_captures = 0
     for r in range(rounds):
         groups = [list(range(n))] if r % 2 == 0 or n < 2 else [list(range(n // 2)), list(range(n // 2, n))]
         if all(plans[k][r][0] == "plain" for k in range(n)):
@@ -1194,9 +1204,23 @@ def joint_rounds(lanes: list, lone, prompts: list, rounds: int = 6, seed: int = 
         done = []
         for grp in groups:
             items = [(lanes[k], torch.tensor(plans[k][r][1]), plans[k][r][2], lanes[k].kv.length) for k in grp]
+            c0 = [lanes[k]._captures() for k in grp]
             outs = JointServing.forward_tree_multi(items)
-            for k, lg in zip(grp, outs):
-                assert lg.shape == (len(plans[k][r][1]), V_), (k, r, lg.shape)
+            moved = [lanes[k]._captures() - c for k, c in zip(grp, c0)]
+            for k, lg, m in zip(grp, outs, moved):
+                at = f"lane {k} of {n}, round {r}"
+                assert lg.shape == (len(plans[k][r][1]), V_), f"{at}: logits {tuple(lg.shape)}"
+                flag = lanes[k].captured
+                if len(grp) == 1:
+                    assert flag is (m != 0), f"{at}: a lone pass left captured={flag} with its capture count moved {m}"
+                else:
+                    assert flag is False and m == 0, \
+                        f"{at}: a joint pass of {len(grp)} lanes captured (flag {flag}, capture count moved {m})"
+            if len(grp) == 1:
+                lone_passes += 1
+                lone_captures += int(moved[0] != 0)
+            else:
+                joint_passes += 1
             done.append((grp, outs))
         for grp, outs in done:
             # read after every group's pass: a lane's rows are in its own buffers
@@ -1204,7 +1228,6 @@ def joint_rounds(lanes: list, lone, prompts: list, rounds: int = 6, seed: int = 
                 s = lanes[k]
                 got[k] += [lg.clone(), s.hidden_post_norm[0].clone()] + \
                     ([] if plans[k][r][0] == "plain" else [s.picks.clone()])
-                assert s.captured is False
             JointServing.commit_tree_multi([(lanes[k], plans[k][r][3]) for k in grp])
     parked = 0
     for k, s in enumerate(lanes):
@@ -1216,24 +1239,29 @@ def joint_rounds(lanes: list, lone, prompts: list, rounds: int = 6, seed: int = 
         e = lone()
         e.pos_delta = deltas[k]
         want = [e.forward(torch.tensor(prompts[k]), start=0)[0, 0].clone()]
-        for kind, toks, parents, path in plans[k]:
+        where = ["the prompt"]
+        for r, (kind, toks, parents, path) in enumerate(plans[k]):
             if kind == "plain":
                 lg = e.forward(torch.tensor(toks), start=e.kv.length)
                 want += [lg[0].clone(), e.hidden_post_norm[0].clone()]
             else:
                 lg = e.forward_tree(torch.tensor(toks), parents, start=e.kv.length)
                 want += [lg.clone(), e.hidden_post_norm[0].clone(), e.picks.clone()]
+            where += [f"round {r}"] * (len(want) - len(where))
             if kind != "plain":
                 e.commit_tree(path)
         e.settle()
         want += _state_rows(e.st) + [torch.tensor(e.st.length)]
-        assert len(got[k]) == len(want), (k, len(got[k]), len(want))
+        where += ["the state at the end"] * (len(want) - len(where))
+        assert len(got[k]) == len(want), \
+            f"lane {k} of {n}, at the end: {len(got[k])} tensors against the lone run's {len(want)}"
         for i, (a, b) in enumerate(zip(got[k], want)):
             assert a.dtype == b.dtype and a.shape == b.shape and torch.equal(_bits(a), _bits(b)), \
-                f"lane {k} of {n}: tensor {i} differs from its lone run"
+                f"lane {k} of {n}: tensor {i} differs from its lone run ({where[i]})"
         rows += sum(len(p[1]) for p in plans[k])
     return {"lanes": n, "rounds": rounds, "rows": rows, "all_plain_rounds": plain_all, "cap": cap,
-            "parked_at_end": parked}
+            "parked_at_end": parked, "joint_passes": joint_passes, "lone_passes": lone_passes,
+            "lone_captures": lone_captures}
 
 
 def _joint_lanes(n: int, max_len: int = ML, rt=None):
@@ -1257,7 +1285,10 @@ def test_t14_the_joint_pass():
     for n in (2, 4, 8):
         res = joint_rounds(_joint_lanes(n), lambda: _srv(), prompts[:n], rounds=6, deltas=[0, 3] * (n // 2))
         assert res["all_plain_rounds"] == 2, res
-        out.append(f"{n} lanes {res['rows']} rows")
+        # even rounds one pass, odd rounds two groups of n // 2 lanes: at 2 lanes each group is one lane
+        want = (6, 3) if n == 2 else (0, 9)
+        assert (res["lone_passes"], res["joint_passes"]) == want and res["lone_captures"] == 0, (n, res)
+        out.append(f"{n} lanes {res['rows']} rows, {res['joint_passes']} joint and {res['lone_passes']} lone passes")
     # one lane: its lone verify (with its graphs); a pass past the widest block, two runtimes: refused
     a, b = _joint_lanes(2)
     for s in (a, b):
@@ -1278,6 +1309,74 @@ def test_t14_the_joint_pass():
         else:
             raise AssertionError(f"accepted: {word}")
     return "; ".join(out) + "; each lane its lone run's bits; one lane its lone verify; too wide, two runtimes refused"
+
+
+def _harness_with(n: int, after) -> dict:
+    """`joint_rounds` at `n` lanes with `JointServing.forward_tree_multi` wrapped: `after(items, count)` runs after
+    each pass (it may set a lane's flag or move its count through `count[id(lane)]`), the original put back in a
+    `finally`. A lane's capture count is read from `count` (the host has no graph to count)."""
+    from engine.methods.serving.serving import JointServing
+    lanes = _joint_lanes(n)
+    count = {id(s): 0 for s in lanes}
+    for s in lanes:
+        s._captures = (lambda i=id(s): count[i])
+    orig = JointServing.__dict__["forward_tree_multi"]
+
+    def wrapped(items):
+        outs = orig.__func__(items)
+        after(items, count)
+        return outs
+    prompts = [PROMPT, PROMPT2, PROMPT[:9], PROMPT2[3:]]
+    JointServing.forward_tree_multi = staticmethod(wrapped)
+    try:
+        return joint_rounds(lanes, lambda: _srv(), prompts[:n], rounds=6, deltas=[0, 3] * (n // 2))
+    finally:
+        JointServing.forward_tree_multi = orig
+        for s in lanes:
+            del s._captures
+
+
+def test_t14_the_harness_reads_the_capture():
+    from engine.methods.serving.serving import JointServing
+    orig = JointServing.__dict__["forward_tree_multi"]
+
+    def flag_joint(items, count):           # a joint pass that says it captured
+        if len(items) > 1:
+            items[1][0].captured = True
+
+    def count_joint(items, count):          # a joint pass whose lane's count moved, the flag left False
+        if len(items) > 1:
+            count[id(items[0][0])] += 1
+
+    def flag_lone(items, count):            # a lone pass that says it captured, its count unmoved
+        if len(items) == 1:
+            items[0][0].captured = True
+
+    def capture_lone(items, count):         # a lone pass that captured: count moved, flag True (the device's case)
+        if len(items) == 1:
+            count[id(items[0][0])] += 1
+            items[0][0].captured = True
+    out = []
+    for name, n, after, words in (("joint flag", 4, flag_joint, "a joint pass of 4 lanes captured (flag True, "
+                                                                 "capture count moved 0)"),
+                                  ("joint count", 4, count_joint, "a joint pass of 4 lanes captured (flag False, "
+                                                                  "capture count moved 1)"),
+                                  ("lone flag", 2, flag_lone, "a lone pass left captured=True with its capture "
+                                                              "count moved 0")):
+        try:
+            _harness_with(n, after)
+        except AssertionError as e:
+            assert str(e).startswith("lane ") and f" of {n}, round " in str(e) and words in str(e), (name, str(e))
+            out.append(f"{name}: raised ({e})")
+        else:
+            raise AssertionError(f"{name}: joint_rounds passed")
+        assert JointServing.__dict__["forward_tree_multi"] is orig, name
+    res = _harness_with(2, capture_lone)
+    assert JointServing.__dict__["forward_tree_multi"] is orig
+    assert (res["lone_passes"], res["joint_passes"]) == (6, 3) and res["lone_captures"] >= 1, res
+    out.append(f"lone capture: passed, {res['lone_captures']} of {res['lone_passes']} lone passes captured "
+               "(a stand-in; the device's T1 is the proof)")
+    return "; ".join(out)
 
 
 if __name__ == "__main__":
