@@ -1,0 +1,49 @@
+{
+ "_about": "LingSante-3.1-air-VL 4.05's splits for tools/fn_kernels.dense (ENG-605 round 4 D2, B1 in window C), applied by engine/models/lingsante/names.py apply_splits on a CUDA device. Measured on the DGX Spark (GB10): window B's sweep (2026-11-24, every dense-split key of one eager decode token, the key's whole group, one row, CUDA graph, median of 3 x 20 replays) and window C's re-time of the two borderline keys (2026-11-25, 5 alternating rounds; 12288x2560x6 gained 1.9 % and stays on the rule, 768x2560x6 gained 3.9 %). An entry is a split that beat the device's rule by more than 3 %; every other shape takes the rule. 2560x6144x5 holds Flash-Next's split (fn-dense-splits.json) too.",
+ "4096x2560x6": {
+  "S": 1,
+  "warps": 8,
+  "ms_group": 2.5654,
+  "ms_rule": 3.0605,
+  "rule": "S4 w4",
+  "gain_pct": 16.2,
+  "blocks_a_token": 70
+ },
+ "2560x4096x6": {
+  "S": 1,
+  "warps": 8,
+  "ms_group": 1.6075,
+  "ms_rule": 2.1234,
+  "rule": "S8 w4",
+  "gain_pct": 24.3,
+  "blocks_a_token": 42
+ },
+ "2560x768x6": {
+  "S": 1,
+  "warps": 8,
+  "ms_group": 0.3718,
+  "ms_rule": 0.4172,
+  "rule": "S2 w4",
+  "gain_pct": 10.9,
+  "blocks_a_token": 40
+ },
+ "2560x6144x5": {
+  "S": 2,
+  "warps": 8,
+  "ms_group": 0.0468,
+  "ms_rule": 0.0738,
+  "rule": "S8 w4",
+  "gain_pct": 36.6,
+  "blocks_a_token": 2
+ },
+ "768x2560x6": {
+  "S": 2,
+  "warps": 8,
+  "ms_group": 0.9651,
+  "ms_rule": 1.0038,
+  "rule": "S4 w4",
+  "gain_pct": 3.86,
+  "blocks_a_token": 80,
+  "retimed": "window C, median of 5 rounds"
+ }
+}

@@ -26,6 +26,7 @@ The release (the BF16 VL checkpoint) stores KDA's q, k and v projections and its
 
 from __future__ import annotations
 
+import os
 import re
 
 from engine.methods.serving import loader
@@ -157,6 +158,25 @@ LAYOUT = loader.Layout(config=config_from_dict, canonical=canonical, kind_of=kin
                        plain=plain_names, experts=experts, reader=reader, holder=ExpertsEXL3, fp32_out=FP32_OUT)
 
 
+#: LingSante's own splits of tools/fn_kernels.dense for its EXL3 shapes (ENG-605 round 4 D2, B1 in window C: measured
+#: on the 4.05 pack's decode token, a shape not in the file takes the kernel's rule): a split is a summation order, so
+#: the file is in the fingerprint (describe.TABLES). A shape another family's table also names holds the same split
+#: there (tests/test_lingsante_splits.py), so applying it moves no other family's bits.
+DENSE_SPLITS = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+                            "ops", "lingsante-dense-splits.json")
+
+
+def apply_splits(path: str = DENSE_SPLITS) -> int:
+    """The file's splits into tools/fn_kernels.DENSE_SPLIT (LFM2.5's `apply_splits`, as Flint's); the entries applied."""
+    from engine.models.lfm2_moe.load import apply_splits as _apply
+    return _apply(path)
+
+
 def load(path: str, device="cuda", log=print):
-    """(cfg, loaded, timing) of the pack at `path` (engine/methods/serving/loader.py `load`)."""
-    return loader.load(path, LAYOUT, device=device, log=log)
+    """(cfg, loaded, timing) of the pack at `path` (engine/methods/serving/loader.py `load`); on a CUDA device the
+    family's dense splits first."""
+    n = apply_splits() if str(device).startswith("cuda") else None
+    cfg, loaded, timing = loader.load(path, LAYOUT, device=device, log=log)
+    if n is not None:
+        timing["dense_splits"] = n
+    return cfg, loaded, timing

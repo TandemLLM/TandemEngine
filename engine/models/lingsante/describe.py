@@ -123,8 +123,8 @@ CHUNK_ROWS = 2048
 LIST_KEYS = 128
 #: the latent attention's row kernel: "rows" (Hy4-flash's serial `mla_rows`, a tree's rows by a list of LIST_KEYS) or
 #: "split" (tools/k_mla_full, ENG-605 D3: up to 512 keys `mla_rows`' bits, past them within WP12's P3 rule; no list).
-#: B1 moves it to "split" once, in round 4's window C, after its device proof (ling3-serve/round4/D3/device-todo.txt)
-MLA = "rows"
+#: B1 moved it to "split" once, in round 4's window C''', with COMMIT_GRAPH (R4-Cpp-2, round4/window-Cppp.md)
+MLA = "split"
 MLA_KINDS = ("rows", "split")
 #: the latent attention's prompt program with MLA "split" (ENG-605 round 4 P4): 0 (the row program, one row a program,
 #: D3's) or the rows a program of tools/k_mla_full's query-tiled program (a chunk's keys loaded once for the program's
@@ -177,9 +177,9 @@ JOINT = False
 #: the commit captured (ENG-607 round 4 D1): KDA's parked commit and the latent attention's row moves replayed from one
 #: graph a (block rows, path length, moved) on the slot's graph cache (passes/runtime.py `commit`), its block's records
 #: copied into the row buffers' scratch (`mix.gdn` capture_commit); the eager commit's bits (EQ). False: the commit runs
-#: eagerly, as before. It moves to True only after window D's device proof (ling3-serve/round4/D1/device-todo.txt); it
-#: moves no bit and no plan digest
-COMMIT_GRAPH = False
+#: eagerly. It moved to True with MLA "split" in one commit (round 4 R4-Cpp-2: split's verify graphs of two classes on
+#: one row-buffer key need the commit's records fixed); it moves no bit and no plan digest
+COMMIT_GRAPH = True
 CAPS = Capabilities(caches=True, side_slots=True, anchor_grid=CHUNK_ROWS, shadow=False, joint_verify=JOINT,
                     side_lane=False, joint_plain=JOINT, conductor={"notes": False}, chat_first=False, head_mark=False,
                     prompt_rows=False, reread_end=False)
@@ -701,8 +701,12 @@ def describe(cfg, loaded, device="cpu", max_len: int = 32768, dtype=torch.bfloat
 
 
 # ------------------------------------------------------------------ what the server reads
+#: the tables that set its arithmetic (by content in the fingerprint): its dense splits (names.apply_splits)
+TABLES = ("ops/lingsante-dense-splits.json",)
+
+
 def manifest() -> Manifest:
-    return Manifest(arch="bailing_hybrid", modules=MODULES)
+    return Manifest(arch="bailing_hybrid", modules=MODULES, data=TABLES)
 
 
 FAMILY = build.Family(label="LingSante-3.1-air-VL", model_id=MODEL_ID, caps=CAPS, manifest=manifest, load=N.load,

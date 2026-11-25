@@ -165,7 +165,7 @@ def test_the_forward_as_sites():
         digests[regime] = pl.digest()
     _, _, again, _ = build()
     assert {r: P.compile(again, r).digest() for r in digests} == digests, "the plans' digests reproduce"
-    assert rt.parkers and not rt.commit_graph, "KDA's parked commit, run eagerly"
+    assert rt.parkers and rt.commit_graph, "KDA's parked commit, captured on its fixed records (COMMIT_GRAPH)"
     clamps = [s.op.experts.clamp for s in model.sites if type(s.op).__name__ == "MoE"]
     assert clamps == [None, (4.0625, 4.0), (4.0625, 4.0)], clamps
     return f"{len(model.sites)} sites; digests {', '.join(f'{r} {d[:8]}' for r, d in digests.items())}"
@@ -359,7 +359,7 @@ def test_the_device_binds_a_chunk_of_experts_in_one_grouped_call():
 def test_the_split_latent_attention():
     """ENG-605 D3 on the host: the description with `mla="split"` (B1 moves the default once, in window C)."""
     from tools import k_mla_full as KF
-    assert D.MLA == "rows" and D.MLA_KINDS == ("rows", "split")
+    assert D.MLA == "split" and D.MLA_KINDS == ("rows", "split")
     cfg = config_from_dict(TINY)
     loaded = D.host_loaded(cfg, release_tensors(cfg, 0, 3.0))
     rows = D.describe(cfg, loaded, "cpu", MAX_LEN, list_keys=64, mla="rows")

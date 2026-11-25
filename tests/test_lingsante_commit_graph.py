@@ -122,8 +122,8 @@ class Keys(StandIn):
 
 # ------------------------------------------------------------------ C1
 def test_c1_the_knob():
-    assert D.COMMIT_GRAPH is False, "the commit stays eager until window D's proof"
-    assert not L.runtime().commit_graph, "the tiny family's served description: eager commit"
+    assert D.COMMIT_GRAPH is True, "the commit's records fixed and the commit captured, with MLA split (R4-Cpp-2)"
+    assert L.runtime().commit_graph, "the tiny family's served description: the commit captured"
     out = []
     for mla, shared in FORMS:
         off, on = rt(mla, shared, False), rt(mla, shared, True)
@@ -132,7 +132,7 @@ def test_c1_the_knob():
         d_on = {g: P.compile(on.model, g).digest() for g in ("row", "block", "chunk")}
         assert d_on == d_off, f"{mla}/{shared}: the knob moved a plan digest"
         out.append(f"{mla}/{shared} {d_off['block'][:8]}")
-    return "off by default; on: commit_graph; plan digests equal on and off: " + ", ".join(out)
+    return "on by default; off and on: commit_graph; plan digests equal on and off: " + ", ".join(out)
 
 
 # ------------------------------------------------------------------ C2

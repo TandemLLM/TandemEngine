@@ -19,7 +19,9 @@ heads they do not). Projections plain bf16 (the device: Hy4-flash's `gemv`), the
                captured, whatever LINGSANTE_TEST_COMMIT_GRAPH says: each commit's state (sections, held rows and
                counts, latent rows) the eager commit's twin, captured and replayed; a commit replayed after an
                eager verify of its key; drafted rounds equal plain with every commit captured; and its mutation
-               (K9m: the records by the pass's own tensors, as with the knob off) is caught
+               (K9m: the records by the pass's own tensors, as with the knob off) is caught. The captures counted by
+               kind, each exactly (R4-Cppp-2: a verify across a context class exactly one more, a commit replay none);
+               K9n: every commit graph forgotten before the replays is caught by the commit count alone
   K10          design point 12.2's K8 follow-up, live with MLA "split" (a context class a verify graph): one state, two
                verify graphs on one row-buffer key (a short prompt's class, then a long one's), the older replayed and
                committed: its state and the next step the eager twin's. Run on the env's description (the knob as
@@ -519,14 +521,23 @@ K9_COMMITS = [(list(range(7)), _chain(7), list(range(5))), (list(range(32)), _ch
               (list(range(6)), _chain(6), list(range(6)))]
 
 
-def _k9_twins(rt, gc, eager_verify_first=False) -> list:
+def _k9_twins(rt, gc, eager_verify_first=False, forget_commits=False, info=None) -> list:
     """Two states of one history; each K9 commit after the same block, eagerly on one, through `gc` on the other
     (each shape twice: captured, then replayed at a later position). `eager_verify_first`: the captured side's block
-    verified eagerly (the records written outside any graph) before its commit's replay."""
+    verified eagerly (the records written outside any graph) before its commit's replay. `forget_commits` (K9n):
+    every commit graph forgotten before the replays. The captures are counted by kind, each exactly (R4-Cppp-2): the
+    verify's (0 when eager or when its shape was captured in this context class, else exactly 1: a class is in a
+    verify graph's key, `graphs.key`), the commit's (exactly 1 at its first run, 0 at its replay; no class in its key,
+    Runtime.commit), and the commit graphs at the end (one a shape). Every count entry starts with "captures:".
+    `info` takes the counts: verify and commit captures by rep, and rep 1's verify shapes in a new class."""
     cfg = _M["cfg"]
     a, b = fresh(rt), fresh(rt)
-    bad = []
+    bad, seen = [], set()
+    n = {"verify": [0, 0], "commit": [0, 0], "new_class": 0}
     for rep in (0, 1):
+        if rep and forget_commits:
+            for k in [k for k in gc.graphs if k[0] == "commit"]:
+                getattr(gc.graphs.pop(k), "reset", lambda: None)()
         for i, (offs, par, path) in enumerate(K9_COMMITS):
             at = _at(a)
             # offset 9 in a short block: a side token (the next one's successor), off the plain path
@@ -534,12 +545,24 @@ def _k9_twins(rt, gc, eager_verify_first=False) -> list:
                     for o in offs]
             rt.verify(toks, par, a)
             rt.commit(a, path)
+            eager_v = bool(eager_verify_first and rep)
+            vk = (i, _cls(rt, b, len(toks)))
             c0 = gc.captures
-            rt.verify(toks, par, b, graphs=None if (eager_verify_first and rep) else gc)
+            rt.verify(toks, par, b, graphs=None if eager_v else gc)
+            c1 = gc.captures
             rt.commit(b, path, graphs=gc)
-            keyed = [k for k in gc.graphs if k[0] == "commit"]
-            if rep and gc.captures != c0:
-                bad.append(f"{rep}/{i}: a replay captured again ({c0} -> {gc.captures})")
+            c2 = gc.captures
+            want_v = 0 if (eager_v or vk in seen) else 1
+            if not eager_v:
+                n["new_class"] += int(bool(rep) and vk not in seen)
+                seen.add(vk)
+            n["verify"][rep] += c1 - c0
+            n["commit"][rep] += c2 - c1
+            if c1 - c0 != want_v:
+                bad.append(f"captures: {rep}/{i}: the verify captured {c1 - c0}, {want_v} wanted (class {vk[1]})")
+            if c2 - c1 != (0 if rep else 1):
+                bad.append(f"captures: {rep}/{i}: " + ("a commit replay captured again" if rep else
+                           "the commit's first run did not capture once") + f" ({c1} -> {c2})")
             d = _diff_secs(_whole(a), _whole(b))
             if d:
                 bad.append(f"{rep}/{i} path {path} of {len(offs)}: {d[:4]}")
@@ -552,9 +575,17 @@ def _k9_twins(rt, gc, eager_verify_first=False) -> list:
             b.length += 1
             if not torch.equal(ra, rb_) or _diff_secs(_whole(a), _whole(b)):
                 bad.append(f"{rep}/{i}: the step after the commit")
-    if not keyed:
-        bad.append("no commit graph")
+    keyed = [k for k in gc.graphs if k[0] == "commit"]
+    if len(keyed) != len(K9_COMMITS):
+        bad.append(f"captures: {len(keyed)} commit graphs, {len(K9_COMMITS)} wanted")
+    if info is not None:
+        info.update(n)
     return bad
+
+
+def _k9_counts(n: dict) -> str:
+    return (f"verify captures {n['verify'][0]} + {n['verify'][1]} ({n['new_class']} in a new class), "
+            f"commit captures {n['commit'][0]} + {n['commit'][1]}")
 
 
 def test_k9_the_captured_commit():
@@ -565,18 +596,22 @@ def test_k9_the_captured_commit():
     out = []
     gc = G.GraphCache()
     try:
-        bad = _k9_twins(rt, gc)
+        cnt: dict = {}
+        bad = _k9_twins(rt, gc, info=cnt)
+        print("    K9a", _k9_counts(cnt))
         _check(not bad, f"K9a twins: {bad[:3]}")
         n_cg = sum(1 for k in gc.graphs if k[0] == "commit")
         out.append(f"K9a {len(K9_COMMITS)} commit shapes captured, replayed: state the eager twin's ({n_cg} commit "
-                   f"graphs)")
+                   f"graphs; {_k9_counts(cnt)})")
     finally:
         gc.drop()
     gc = G.GraphCache()
     try:
-        bad = _k9_twins(rt, gc, eager_verify_first=True)
+        cnt = {}
+        bad = _k9_twins(rt, gc, eager_verify_first=True, info=cnt)
+        print("    K9b", _k9_counts(cnt))
         _check(not bad, f"K9b eager verify, replayed commit: {bad[:3]}")
-        out.append("K9b a replayed commit after an eager verify: the eager twin's")
+        out.append(f"K9b a replayed commit after an eager verify: the eager twin's ({_k9_counts(cnt)})")
     finally:
         gc.drop()
     # K9c: K6's rounds with every commit captured
@@ -611,7 +646,8 @@ def test_k9_the_captured_commit():
 
 def test_k9m_records_by_reference_are_caught():
     """K9b with the records bound to the pass's own tensors (the knob off's records, under a captured commit): a
-    replay after an eager verify reads the captured verify's rows, so the twins must differ."""
+    replay after an eager verify reads the captured verify's rows, so the twins must differ. Caught by a state or
+    step entry only, never by a count (R4-Cppp-2)."""
     _need()
     rt = captured()
     kda = [op for op in rt.model.ops() if getattr(op, "parks", False)]
@@ -624,8 +660,28 @@ def test_k9m_records_by_reference_are_caught():
         gc.drop()
         for op in kda:
             del op._records
-    assert bad, "K9m: records by reference under a captured commit were not caught"
-    return f"K9m caught: {bad[0]}"
+    caught = [e for e in bad if not e.startswith("captures:")]
+    assert caught, f"K9m: records by reference under a captured commit were not caught (count entries: {bad[:3]})"
+    return f"K9m caught: {caught[0]}"
+
+
+def test_k9n_a_commit_captured_again_is_caught():
+    """K9a with every commit graph forgotten before the replays (R4-Cppp-2): each of rep 1's commits captures again,
+    so K9's count check gives exactly one entry a commit, "a commit replay captured again", and no state or step
+    entry: the catch is the commit count's alone."""
+    _need()
+    rt = captured()
+    gc = G.GraphCache()
+    try:
+        bad = _k9_twins(rt, gc, forget_commits=True)
+    finally:
+        gc.drop()
+    want = [f"captures: 1/{i}: a commit replay captured again" for i in range(len(K9_COMMITS))]
+    ok = len(bad) == len(want) and all(e.startswith(w) for e, w in zip(bad, want))
+    msg = f"{len(bad)} entries, {len(want)} wanted" + ("" if ok else f": {bad[:6]}")
+    print("    K9n", msg)
+    assert ok, f"K9n: {msg}"
+    return f"K9n caught: {msg}, each a commit replay captured again"
 
 
 # ------------------------------------------------------------------ K10 (round 4 D1, design point 12.2)

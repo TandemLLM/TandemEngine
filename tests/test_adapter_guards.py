@@ -255,8 +255,10 @@ GOLDEN_FP4 = {
     # LingSante's COMMIT_GRAPH knob (False: the commit eager, still the default);
     # ENG-595 round 4 V9: the tower's `side_images` and its TF32 guard counted across threads (rows unchanged);
     # ENG-605 round 4 R4-Cpp-2 (prep G): LingSante's `serve` refuses KDA's records by reference with a context class or
-    # the joint pass (describe.py `served`, `check_served`; the description and its rows unchanged)
-    "bailing_hybrid": "f36aa1ee643889915f2850ee68415ce34b987de9e09e4d72837f4221180c851c",
+    # the joint pass (describe.py `served`, `check_served`; the description and its rows unchanged);
+    # ENG-605 round 4 B1 (window C''', R4-Cpp-2): MLA "split" and COMMIT_GRAPH True, and D2's dense split table as the
+    # family's data (ops/lingsante-dense-splits.json, describe.TABLES, names.apply_splits)
+    "bailing_hybrid": "d2aa82f47a04465d702c1ea9d183820f48f795021b2bfd968e862e22ecb481f8",
 }
 #: adapters the refactor may move once (the coordinator's OK, 2026-10-22): Flint's knobs leave the shared
 #: table and its kernels take the generic launch option
