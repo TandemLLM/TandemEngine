@@ -132,7 +132,7 @@ MLA_KINDS = ("rows", "split")
 #: (ling3-serve/round4/P4/device-todo.txt); decode steps and blocks never take it. `mla_tile` None (the default) is
 #: MLA_TILE with "split" and 0 with "rows", so an explicit "rows" description never meets a tile
 MLA_TILE = 0
-MLA_TILES = (0, 2, 3, 4)
+MLA_TILES = (0, 2, 3)
 #: the product of a weight read as stored (the routers, KDA's b gate, MLA's head gate): "gemv" (Hy4-flash's, one
 #: program an element, at every row count) or "tile" (ENG-605 round 4 P2: a call of at least TILE_MIN_ROWS rows and at
 #: most TILE_MAX_K columns on tools/k_gemv_tile.gemv, a tile of outputs a program, each element `gemv`'s own sum;

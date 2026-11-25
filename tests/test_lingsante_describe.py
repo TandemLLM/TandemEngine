@@ -468,7 +468,7 @@ def test_the_query_tiled_prompt_program():
     """ENG-605 round 4 P4 on the host: the description with `mla="split", mla_tile=t` against `mla="split"` (whatever
     describe.MLA is: the option names the split kernel's prompt program)."""
     from tools import k_mla_full as KF
-    assert D.MLA_TILE == 0 and D.MLA_TILES == (0, 2, 3, 4)
+    assert D.MLA_TILE == 0 and D.MLA_TILES == (0, 2, 3)
     cfg = config_from_dict(TINY)
     loaded = D.host_loaded(cfg, release_tensors(cfg, 0, 3.0))
     base = D.describe(cfg, loaded, "cpu", MAX_LEN, mla="split", mla_tile=0)
@@ -478,7 +478,7 @@ def test_the_query_tiled_prompt_program():
     want = rb.prompt(st_b, long, head="all").float()
     _, dec_b = _decode(rb, long[:20])
     out = []
-    for t in (2, 3, 4):
+    for t in (2, 3):
         m = D.describe(cfg, loaded, "cpu", MAX_LEN, mla="split", mla_tile=t)
         mla = [s.op for s in m.sites if type(s.op).__name__ == "AttnMLA"]
         assert mla and all(isinstance(op.G.split, KF._Host) and op.G.split.tile == t
@@ -498,7 +498,8 @@ def test_the_query_tiled_prompt_program():
         _, dec = _decode(rt, long[:20])
         assert torch.equal(dec.view(torch.int32), dec_b.view(torch.int32)), f"tile {t}: decode"
         out.append(t)
-    for bad in ({"mla": "rows", "mla_tile": 4}, {"mla": "split", "mla_tile": 1}, {"mla": "split", "mla_tile": 5}):
+    for bad in ({"mla": "rows", "mla_tile": 3}, {"mla": "split", "mla_tile": 1}, {"mla": "split", "mla_tile": 4},
+                {"mla": "split", "mla_tile": 5}):
         try:
             D.describe(cfg, loaded, "cpu", MAX_LEN, **bad)
         except ValueError as e:

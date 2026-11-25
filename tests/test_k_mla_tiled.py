@@ -104,7 +104,7 @@ def _to(dev, *ts):
 
 # ------------------------------------------------------------------ 1
 def test_the_tiles_and_the_group():
-    assert KF.TILES == (1, 2, 3, 4), KF.TILES
+    assert KF.TILES == (1, 2, 3), KF.TILES
     g0 = KF.group()
     assert not hasattr(g0, "chunk_launch") and g0.split.tile == 0 and g0.split.__qualname__ == "k_mla_full.split.512"
     for t in KF.TILES:
@@ -114,7 +114,7 @@ def test_the_tiles_and_the_group():
         h = KF.group(device=False, tile=t)
         assert h.split.tile == t and h.split.__qualname__ == f"k_mla_full.split_reference.512.32.t{t}"
     assert KF.group(device=False).split.__qualname__ == "k_mla_full.split_reference.512.32"
-    for bad in (5, -1, 8):
+    for bad in (4, 5, -1, 8):
         try:
             KF.group(tile=bad)
         except ValueError as e:
@@ -160,7 +160,7 @@ def test_the_tiled_schedule_is_split_reference():
             s_ = sink if sk == "learned" else torch.full((h,), -1e30)
             if sk == "finite":
                 want = KF.split_reference(qa, qr, lat, ctl, None, s_, SCALE, chunk, bn)
-            for t in KF.TILES if len(ns_list) < 2048 else (2, 4):
+            for t in KF.TILES if len(ns_list) < 2048 else (2, 3):
                 got = KF.split_tiled_reference(qa, qr, lat, ctl, s_, SCALE, t, chunk, bn)
                 _bits(got, want, f"{name}, {sk} sink, tile {t}")
         out.append(name)
@@ -208,14 +208,14 @@ def test_the_kernel_tiled_on_any_rows_buffers_groups_and_paths():
         _bits(KF.split(qa, qr, lat, ctl, None, ns, sink, SCALE, bufs=bufs, tile=t).clone(), want,
               f"any rows, the call site's buffers, tile {t}")
         assert sorted(bufs) == [("mla", ns, len(ODD))], sorted(bufs)
-    # row groups: partials for 5 rows a group (not a whole number of tiles of 2, 3 or 4)
+    # row groups: partials for 5 rows a group (not a whole number of tiles of 2 or 3)
     old = KF.PARTIAL_BYTES
     try:
         KF.PARTIAL_BYTES = 5 * (h * ns * (R + 2) * 4)
         for t in KF.TILES:
             _bits(KF.split(qa, qr, lat, ctl, None, ns, sink, SCALE, tile=t), want, f"rows in groups of 5, tile {t}")
         KF.PARTIAL_BYTES = 1
-        _bits(KF.split(qa, qr, lat, ctl, None, ns, sink, SCALE, tile=4), want, "one row a group, tile 4")
+        _bits(KF.split(qa, qr, lat, ctl, None, ns, sink, SCALE, tile=3), want, "one row a group, tile 3")
     finally:
         KF.PARTIAL_BYTES = old
     # rows through anc (a block's chain at a chunk border): the tile is not taken, the bits are tile 0's

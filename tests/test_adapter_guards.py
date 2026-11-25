@@ -257,8 +257,9 @@ GOLDEN_FP4 = {
     # ENG-605 round 4 R4-Cpp-2 (prep G): LingSante's `serve` refuses KDA's records by reference with a context class or
     # the joint pass (describe.py `served`, `check_served`; the description and its rows unchanged);
     # ENG-605 round 4 B1 (window C''', R4-Cpp-2): MLA "split" and COMMIT_GRAPH True, and D2's dense split table as the
-    # family's data (ops/lingsante-dense-splits.json, describe.TABLES, names.apply_splits)
-    "bailing_hybrid": "d2aa82f47a04465d702c1ea9d183820f48f795021b2bfd968e862e22ecb481f8",
+    # family's data (ops/lingsante-dense-splits.json, describe.TABLES, names.apply_splits);
+    # ENG-605 round 4 R4-D-1: the query-tiled MLA program's tiles (1, 2, 3), MLA_TILES (0, 2, 3) (no bit, no plan)
+    "bailing_hybrid": "387326a80a0a0b37d05bc7fa51d8ea62c1a8971410c24dd31beea3729da979b6",
 }
 #: adapters the refactor may move once (the coordinator's OK, 2026-10-22): Flint's knobs leave the shared
 #: table and its kernels take the generic launch option

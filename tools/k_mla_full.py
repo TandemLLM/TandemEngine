@@ -78,8 +78,10 @@ RB = 64
 ANC = 33
 #: a prompt chunk's partials at most (its rows in groups past it)
 PARTIAL_BYTES = 1 << 28
-#: the query-tiled program's rows a program (`tile`): each row its own query tile, accumulator and running softmax
-TILES = (1, 2, 3, 4)
+#: the query-tiled program's rows a program (`tile`): each row its own query tile, accumulator and running softmax.
+#: 4 is not one: at this launch shape (HB 16, BN 32, 8 warps, 2 stages) `_split_q` needs 111,616 B of shared memory a
+#: program against the GB10's 101,376 B (18,432 B a row of the tile; round 4 R4-D-1)
+TILES = (1, 2, 3)
 
 
 def classes(max_len: int, chunk: int = CHUNK) -> list[int]:
