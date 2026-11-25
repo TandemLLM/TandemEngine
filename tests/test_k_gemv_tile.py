@@ -9,12 +9,18 @@ Any host (no Triton):
      element is `_gemv`'s, line for line
   2  the torch twin (`reference`): a row of an M-row call is its one-row call's
 The kernel (the Triton interpreter: TRITON_INTERPRET=1 on a CPU; compiled on a CUDA device; skipped without Triton):
-  3  every element equals `gemv`'s to the bit: K of one step, a step's tail and several steps; M and N not multiples
-     of the tile; the weight in fp16, bf16 and fp32; tiles 1x1, 8x8, 4x8, 16x4 and 3x5; zero rows (+0.0), negative
-     zeros, large values; on a CUDA device also the release's shapes (2,048 rows x 512 router outputs and x 32 head
-     gates, K 2,560)
+  3  every element equals `gemv`'s to the bit on K of at most one step of the K loop (K_ONE_STEP: 7, 100, 2,560 and
+     4,096; LingSante's describe.TILE_MAX_K sends a wider call to `gemv`): a step's tail and a full step; M and N not
+     multiples of the tile; the weight in fp16, bf16 and fp32; tiles 1x1, 8x8, 4x8, 16x4 and 3x5; zero rows (+0.0),
+     negative zeros, large values; on a CUDA device also the release's shapes (2,048 rows x 512 router outputs and x 32
+     head gates, K 2,560). Every case is compared and every differing one listed (round 4 rulings after window C,
+     R4-C-3: T1')
   4  twins: an element does not depend on M, N or the tile: row i of an M-row call is its one-row call's (tile and
      `gemv`), a slice of the weight's outputs is the same slice of the whole call's
+  5  collect-all (R4-C-3: T1 first): test 3's cases on K_ALL (window C's K 7, 100, 2,560, 4,097, 5,000 and K 4,096) and
+     the release shapes, every case compared and recorded (env GEMV_TILE_COLLECT=PATH: every case to that JSON file;
+     every differing one printed). Passes when no differing case has K of at most KB_MAX (where the K loop takes one
+     step); a differing case past it is recorded, not a failure (those calls are `gemv`'s in the family)
 
 Run: python tests/test_k_gemv_tile.py (1, 2); TRITON_INTERPRET=1 python tests/test_k_gemv_tile.py (all, the interpreter);
 python tests/test_k_gemv_tile.py on a CUDA device (all, compiled).
@@ -39,6 +45,12 @@ from tools import k_gemv_tile as KT  # noqa: E402
 INTERP = os.environ.get("TRITON_INTERPRET") == "1"
 TILES = ((1, 1), (8, 8), (4, 8), (16, 4), (3, 5))
 DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+SHAPES = ((1, 1), (3, 5), (33, 17), (64, 32), (65, 33), (130, 9))
+#: K of one step of the K loop (test 3), and test 5's: window C's K list with 4,096 added
+K_ONE_STEP = (7, 100, 2560, 4096)
+K_ALL = (7, 100, 2560, 4096, 4097, 5000)
+RELEASE = ((2048, 512, torch.float16), (2048, 32, torch.float16), (2047, 512, torch.float16),
+           (2048, 512, torch.bfloat16), (2048, 512, torch.float32))
 
 
 def _skip(why):
@@ -124,31 +136,55 @@ def test_2_the_reference_is_row_invariant():
     return "the twin's rows are its one-row calls'"
 
 
-def test_3_the_kernel_equals_gemv_to_the_bit():
-    dev = _dev()
-    shapes = [(1, 1), (3, 5), (33, 17), (64, 32), (65, 33), (130, 9)]
-    ks = (7, 100, 2560, 4097, 5000)
-    n = 0
+def _case(kind, Kc, wdt, M, N, tile, got, want) -> dict:
+    """One compared case: its shape and, when it differs, how many elements, the first and the widest gap in ulps
+    (the fp32 words as int32)."""
+    c = {"kind": kind, "K": Kc, "dtype": str(wdt).replace("torch.", ""), "M": M, "N": N, "tile": list(tile),
+         "elements": got.numel(), "steps": -(-Kc // KT.kb_of(Kc))}
+    if got.shape != want.shape or got.dtype != want.dtype:
+        c.update(equal=False, differ=got.numel(), first=f"shape/dtype {tuple(got.shape)} {got.dtype}")
+        return c
+    d = got.view(torch.int32).long() - want.view(torch.int32).long()
+    nd = int((d != 0).sum())
+    c.update(equal=nd == 0, differ=nd)
+    if nd:
+        c.update(first=list(_first(got, want)[:4]), max_ulps=int(d.abs().max()))
+    return c
+
+
+def _sweep(dev, ks) -> list[dict]:
+    """Every case of test 3's set on K `ks` (and the release shapes on a CUDA device), each compared, none skipped."""
+    cases = []
     for Kc in ks:
         for wdt in DTYPES:
-            for M, N in shapes:
+            for M, N in SHAPES:
                 x, w = _data(M, N, Kc, wdt, seed=Kc + M, dev=dev)
                 want = K.gemv(x, w)
-                for tm, tn in TILES:
-                    got = KT.gemv(x, w, tm, tn)
-                    assert _bits_equal(got, want), (Kc, wdt, M, N, (tm, tn), _first(got, want))
-                    n += got.numel()
-    big = 0
+                for tile in TILES:
+                    cases.append(_case("random", Kc, wdt, M, N, tile, KT.gemv(x, w, *tile), want))
     if dev == "cuda":
-        for M, N, wdt in ((2048, 512, torch.float16), (2048, 32, torch.float16), (2047, 512, torch.float16),
-                          (2048, 512, torch.bfloat16), (2048, 512, torch.float32)):
+        for M, N, wdt in RELEASE:
             x, w = _data(M, N, 2560, wdt, seed=M + N, dev=dev)
             want = K.gemv(x, w)
-            for tm, tn in TILES:
-                got = KT.gemv(x, w, tm, tn)
-                assert _bits_equal(got, want), ("release", M, N, wdt, (tm, tn), _first(got, want))
-                big += got.numel()
-    return f"{n} elements equal ({dev}); release shapes {big} elements" + ("" if big else " (CUDA only)")
+            for tile in TILES:
+                cases.append(_case("release", 2560, wdt, M, N, tile, KT.gemv(x, w, *tile), want))
+    return cases
+
+
+def _line(c) -> str:
+    return (f"{c['kind']} K {c['K']} ({c['steps']} steps) {c['dtype']} M {c['M']} N {c['N']} tile {c['tile']}: "
+            f"{c['differ']} of {c['elements']} differ, first {c.get('first')}, max {c.get('max_ulps')} ulps")
+
+
+def test_3_the_kernel_equals_gemv_to_the_bit():
+    dev = _dev()
+    cases = _sweep(dev, K_ONE_STEP)
+    bad = [c for c in cases if not c["equal"]]
+    assert not bad, f"{len(bad)} of {len(cases)} cases differ: " + "; ".join(_line(c) for c in bad)
+    n = sum(c["elements"] for c in cases if c["kind"] == "random")
+    big = sum(c["elements"] for c in cases if c["kind"] == "release")
+    return (f"{len(cases)} cases, K {K_ONE_STEP}: {n} elements equal ({dev}); release shapes {big} elements"
+            + ("" if big else " (CUDA only)"))
 
 
 def test_4_twins():
@@ -165,6 +201,30 @@ def test_4_twins():
         assert _bits_equal(whole[5:68], KT.gemv(x[5:68].contiguous(), w, 16, 4)), wdt
     assert KT.gemv(x[:0], w).shape == (0, 40)
     return "an element is its one-row call's and its slice's, at every tile"
+
+
+def test_5_collect_all():
+    dev = _dev()
+    cases = _sweep(dev, K_ALL)
+    bad = [c for c in cases if not c["equal"]]
+    inside = [c for c in bad if c["K"] <= KT.KB_MAX]
+    for c in bad:
+        print("  differs:", _line(c))
+    path = os.environ.get("GEMV_TILE_COLLECT")
+    if path:
+        import json
+        rec = {"kind": "k_gemv_tile_collect", "device": dev,
+               "name": torch.cuda.get_device_name() if dev == "cuda" else "interpreter", "torch": torch.__version__,
+               "triton": getattr(__import__("triton"), "__version__", "?"), "K": list(K_ALL), "kb_max": KT.KB_MAX,
+               "cases": len(cases), "differing": len(bad), "differing_k_le_kb_max": len(inside),
+               "differing_k": sorted({c["K"] for c in bad}), "all": cases}
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(rec, f, indent=1)
+    assert not inside, (f"{len(inside)} differing cases at K <= {KT.KB_MAX}: "
+                        + "; ".join(_line(c) for c in inside))
+    ks = sorted({c["K"] for c in bad})
+    return (f"{len(cases)} cases ({dev}), " + (f"{len(bad)} differ, all past K {KT.KB_MAX} (K {ks})" if bad else
+                                                 "none differ") + (f"; recorded in {path}" if path else ""))
 
 
 if __name__ == "__main__":
