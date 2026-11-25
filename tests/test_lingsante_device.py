@@ -11,6 +11,11 @@ heads they do not). Projections plain bf16 (the device: Hy4-flash's `gemv`), the
   K1 .. K8     design point 12.2 (parked rows in captures): the fold eager; a decode capture and a verify capture with
                rows parked; the device counts; the capture's loss with b3c4869c's `saved` (K5); drafted rounds equal
                plain with graphs; a prompt pass after a parked commit; one verify graph a row-buffer key
+  K9           the captured commit (ENG-607 round 4 D1, describe.py COMMIT_GRAPH): on a description with the commit
+               captured, whatever LINGSANTE_TEST_COMMIT_GRAPH says: each commit's state (sections, held rows and
+               counts, latent rows) the eager commit's twin, captured and replayed; a commit replayed after an
+               eager verify of its key; drafted rounds equal plain with every commit captured; and its mutation
+               (K9m: the records by the pass's own tensors, as with the knob off) is caught
 
 Every K check is torch.equal on logits rows, sections and counts. Skipped without a CUDA device that builds
 fn_kernels inline. Run: python tests/test_lingsante_device.py
@@ -27,6 +32,10 @@ and its dequantised bf16 matrices on the host; otherwise plain bf16 as before.
 LINGSANTE_TEST_MLA_TILE (describe.py MLA_TILES; unset: describe's default, MLA_TILE with "split", 0 with "rows";
 round 4 P4, a tile with LINGSANTE_TEST_MLA=split only): a prompt chunk's latent attention on k_mla_full's query-tiled program, on the device and on the host (its
 schedule's reference).
+LINGSANTE_TEST_COMMIT_GRAPH ("1" or "0"; default describe.COMMIT_GRAPH; round 4 D1): the commit captured on the
+description every other check runs (the self-check, K3 and K6 then capture their commits).
+The kernels' programmatic dependent launch is the process's QWEN38_FN_PDL (engine/settings.py, default "1": on where the
+device has it); `test_a_knobs` prints what the process runs with.
 """
 
 from __future__ import annotations
@@ -57,6 +66,8 @@ STORED = os.environ.get("LINGSANTE_TEST_STORED", D.STORED)
 SHARED = os.environ.get("LINGSANTE_TEST_SHARED", D.SHARED)
 MLA_TILE = int(os.environ["LINGSANTE_TEST_MLA_TILE"]) if os.environ.get("LINGSANTE_TEST_MLA_TILE") else None
 SHARED_EXL3 = SHARED == "bank" or os.environ.get("LINGSANTE_TEST_SHARED_EXL3") == "1"
+COMMIT = (os.environ["LINGSANTE_TEST_COMMIT_GRAPH"] == "1") if os.environ.get("LINGSANTE_TEST_COMMIT_GRAPH") else \
+    D.COMMIT_GRAPH
 ML = int(os.environ.get("LINGSANTE_TEST_ML", "512"))
 PROMPT_N = int(os.environ.get("LINGSANTE_TEST_PROMPT", "24"))
 STEPS = 32
@@ -114,11 +125,21 @@ def models():
                     hw[s + w + ".weight"] = one.block(0, j).dequant().to(torch.bfloat16).cpu()
         host = Loaded(idx=None, W=hw, cuts={}, experts={li: _plain_bank(b, cfg.num_experts) for li, b in banks.items()})
         dl = Loaded(idx=None, W=dw, cuts={}, experts=banks)
-        _M.update(cfg=cfg, host=Runtime(D.describe(cfg, host, "cpu", ML, mla=MLA, shared=SHARED, mla_tile=MLA_TILE),
-                                        "cpu", ML),
+        _M.update(cfg=cfg, dl=dl,
+                  host=Runtime(D.describe(cfg, host, "cpu", ML, mla=MLA, shared=SHARED, mla_tile=MLA_TILE,
+                                          commit_graph=COMMIT), "cpu", ML),
                   dev=Runtime(D.describe(cfg, dl, "cuda", ML, mla=MLA, stored=STORED, shared=SHARED,
-                                         mla_tile=MLA_TILE), "cuda", ML))
+                                         mla_tile=MLA_TILE, commit_graph=COMMIT), "cuda", ML))
     return _M["cfg"], _M["host"], _M["dev"]
+
+
+def captured():
+    """The device description with the commit captured (K9), on the same weights, made once."""
+    if "cap" not in _M:
+        cfg, _, _ = models()
+        _M["cap"] = Runtime(D.describe(cfg, _M["dl"], "cuda", ML, mla=MLA, stored=STORED, shared=SHARED,
+                                       mla_tile=MLA_TILE, commit_graph=True), "cuda", ML)
+    return _M["cap"]
 
 
 def _tokens(n, seed=11):
@@ -193,6 +214,20 @@ def _verify_commit(rt, st, n, w=None, graphs=None, wrong=0):
 
 def _check(cond, what):
     assert cond, what
+
+
+# ------------------------------------------------------------------ the knobs the process runs with
+def test_a_knobs():
+    _need()
+    from engine.settings import SETTINGS
+    from tools import gpu as _gpu
+    pdl = SETTINGS.get("FN_PDL")
+    eff = pdl == "1" and _gpu.profile(torch.device("cuda")).pdl()
+    msg = (f"MLA {MLA}, STORED {STORED}, SHARED {SHARED}{' (EXL3)' if SHARED_EXL3 else ''}, MLA_TILE {MLA_TILE}, "
+           f"COMMIT_GRAPH {COMMIT}, ML {ML}, PROMPT {PROMPT_N}; QWEN38_FN_PDL {pdl!r} "
+           f"({'set' if SETTINGS.is_set('FN_PDL') else 'default'}), PDL {'on' if eff else 'off'}")
+    print("    knobs", msg)
+    return msg
 
 
 # ------------------------------------------------------------------ the self-check
@@ -422,6 +457,130 @@ def test_k7_a_prompt_pass_after_a_parked_commit():
     _check(all(torch.equal(lg[j], rows[6 + j]) for j in range(k)), "the prompt pass's rows")
     _check(not _diff_secs(_secs(st), secs[6 + k]), f"sections {_diff_secs(_secs(st), secs[6 + k])[:3]}")
     return f"commit 6 parked, then a prompt pass of {k}: rows and sections are {k} decode steps'"
+
+
+# ------------------------------------------------------------------ K9 (round 4 D1)
+def _whole(st) -> dict:
+    """Every tensor of the state: sections, held buffers (parked rows, counts), views (latents) whole."""
+    out = {f"s:{k}": t.clone() for k, t in st.sections().items()}
+    out.update({f"h:{k}": t.clone() for k, t in st.held().items()})
+    out.update({f"v:{k}": t.clone() for k, t, _ in st.views()})
+    return out
+
+
+#: K9's commits: (tokens' offsets, parents, path); a chain kept whole, a prefix, one row, a tree's moved path
+K9_COMMITS = [(list(range(7)), _chain(7), list(range(5))), (list(range(32)), _chain(32), list(range(32))),
+              ([0, 1, 9], [-1, 0, 1], [0]), ([0, 9, 1, 2], [-1, 0, 0, 2], [0, 2, 3]),
+              (list(range(6)), _chain(6), list(range(6)))]
+
+
+def _k9_twins(rt, gc, eager_verify_first=False) -> list:
+    """Two states of one history; each K9 commit after the same block, eagerly on one, through `gc` on the other
+    (each shape twice: captured, then replayed at a later position). `eager_verify_first`: the captured side's block
+    verified eagerly (the records written outside any graph) before its commit's replay."""
+    cfg = _M["cfg"]
+    a, b = fresh(rt), fresh(rt)
+    bad = []
+    for rep in (0, 1):
+        for i, (offs, par, path) in enumerate(K9_COMMITS):
+            at = _at(a)
+            # offset 9 in a short block: a side token (the next one's successor), off the plain path
+            toks = [(REST[at + 1] + 1) % DEV_CFG["vocab_size"] if o == 9 and len(offs) < 9 else REST[at + o]
+                    for o in offs]
+            rt.verify(toks, par, a)
+            rt.commit(a, path)
+            c0 = gc.captures
+            rt.verify(toks, par, b, graphs=None if (eager_verify_first and rep) else gc)
+            rt.commit(b, path, graphs=gc)
+            keyed = [k for k in gc.graphs if k[0] == "commit"]
+            if rep and gc.captures != c0:
+                bad.append(f"{rep}/{i}: a replay captured again ({c0} -> {gc.captures})")
+            d = _diff_secs(_whole(a), _whole(b))
+            if d:
+                bad.append(f"{rep}/{i} path {path} of {len(offs)}: {d[:4]}")
+            if counts(rt, a) != counts(rt, b) or counts(rt, b) != (len(path), [len(path)] * len(_kda(cfg))):
+                bad.append(f"{rep}/{i}: counts {counts(rt, a)} / {counts(rt, b)}")
+            # the next round reads the parked rows in: a plain step on both, its rows equal
+            ra = rt.decode(REST[_at(a)], a)["logits"][0].clone()
+            a.length += 1
+            rb_ = rt.decode(REST[_at(b)], b, graphs=gc)["logits"][0].clone()
+            b.length += 1
+            if not torch.equal(ra, rb_) or _diff_secs(_whole(a), _whole(b)):
+                bad.append(f"{rep}/{i}: the step after the commit")
+    if not keyed:
+        bad.append("no commit graph")
+    return bad
+
+
+def test_k9_the_captured_commit():
+    _need()
+    rt = captured()
+    _check(rt.commit_graph, "the K9 description captures its commits")
+    rows, secs = plain()
+    out = []
+    gc = G.GraphCache()
+    try:
+        bad = _k9_twins(rt, gc)
+        _check(not bad, f"K9a twins: {bad[:3]}")
+        n_cg = sum(1 for k in gc.graphs if k[0] == "commit")
+        out.append(f"K9a {len(K9_COMMITS)} commit shapes captured, replayed: state the eager twin's ({n_cg} commit "
+                   f"graphs)")
+    finally:
+        gc.drop()
+    gc = G.GraphCache()
+    try:
+        bad = _k9_twins(rt, gc, eager_verify_first=True)
+        _check(not bad, f"K9b eager verify, replayed commit: {bad[:3]}")
+        out.append("K9b a replayed commit after an eager verify: the eager twin's")
+    finally:
+        gc.drop()
+    # K9c: K6's rounds with every commit captured
+    gc = G.GraphCache()
+    try:
+        st = fresh(rt)
+        n_commit = 0
+        for i, n in enumerate(K6_PATHS):
+            a = _at(st)
+            if n == 0:
+                r = rt.decode(REST[a], st, graphs=gc)["logits"][0]
+                st.length += 1
+                _check(torch.equal(r, rows[a]), f"K9c round {i}: decode row at {a}")
+            else:
+                w = min(32, n + (i % 3))
+                got, _ = _verify_commit(rt, st, n, w, graphs=gc, wrong=w - n)
+                n_commit += 1
+                _check(all(torch.equal(got[j], rows[a + j]) for j in range(n)), f"K9c round {i}: path {n} of {w}")
+        rt.flush(st)
+        end = _at(st)
+        _check(not _diff_secs(_secs(st), secs[end]), f"K9c settled sections at {end}")
+        n_cg = sum(1 for k in gc.graphs if k[0] == "commit")
+        _check(n_cg > 0, "K9c: no commit was captured")
+        out.append(f"K9c {len(K6_PATHS)} rounds, {n_commit} commits ({n_cg} commit graphs): kept rows and settled "
+                   "sections plain")
+    finally:
+        gc.drop()
+    msg = "; ".join(out)
+    print("    K9", msg)
+    return msg
+
+
+def test_k9m_records_by_reference_are_caught():
+    """K9b with the records bound to the pass's own tensors (the knob off's records, under a captured commit): a
+    replay after an eager verify reads the captured verify's rows, so the twins must differ."""
+    _need()
+    rt = captured()
+    kda = [op for op in rt.model.ops() if getattr(op, "parks", False)]
+    for op in kda:
+        op._records = lambda rb, **got: got
+    gc = G.GraphCache()
+    try:
+        bad = _k9_twins(rt, gc, eager_verify_first=True)
+    finally:
+        gc.drop()
+        for op in kda:
+            del op._records
+    assert bad, "K9m: records by reference under a captured commit were not caught"
+    return f"K9m caught: {bad[0]}"
 
 
 def test_drop_parked_then_a_capture():

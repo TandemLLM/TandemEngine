@@ -250,8 +250,10 @@ GOLDEN_FP4 = {
     # lingsante/vision.py and engine/methods/mm_layout.py into its modules (the tower and the image context's layout);
     # ENG-607 round 4 D4b: `Runtime.verify_multi` stages each lane into a row-buffer key handed in (its lone call's;
     # without keys the pass's own, as before), and LingSante's JOINT knob (False: lanes take turns, still the default);
-    # round 4 P2: dev_rows_tile sends a call of more than TILE_MAX_K columns to gemv (STORED "gemv" still the default)
-    "bailing_hybrid": "f3206c070dbd45dece86a326768efb5d8681eeafae08f24005b9bfa0a98d4043",
+    # round 4 P2: dev_rows_tile sends a call of more than TILE_MAX_K columns to gemv (STORED "gemv" still the default);
+    # ENG-607 round 4 D1: mix.gdn's optional capture_commit (a parked commit's records in the row buffers' scratch) and
+    # LingSante's COMMIT_GRAPH knob (False: the commit eager, still the default)
+    "bailing_hybrid": "c4fe95bb97e56e2fd46e18adfe02dfef65a04bc213ee7cdd5c11d50aeb07b431",
 }
 #: adapters the refactor may move once (the coordinator's OK, 2026-10-22): Flint's knobs leave the shared
 #: table and its kernels take the generic launch option

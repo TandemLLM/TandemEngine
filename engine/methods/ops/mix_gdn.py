@@ -2,7 +2,7 @@
 
     MixGDN(layer, qkvz, ab, out, conv_weight, a_log, dt_bias, norm, key_heads, value_heads, key_dim, value_dim, eps,
            sigmoid_gate=False, chunk=None, dtype=bf16, decay="head", gate="softplus", lower=None,
-           beta_dtype=fp32, commit="walk", norm_rows=None, kernels=None)
+           beta_dtype=fp32, commit="walk", norm_rows=None, kernels=None, capture_commit=False)
 
 The rows' q | k | v | z projection and their a | b gates once over every lane's rows (two `linear`s), then a lane at
 a time: the short conv over each row's last inputs on its own path (`csrc`, the staged window of distances 3, 2, 1)
@@ -21,7 +21,9 @@ handed in (`chunk(ctx, qkvz, ab) -> (y [T, C], o [T, H, Dv])`), with its landing
 State: sections "gdn.S.<layer>" [1, value heads, key dim, value dim] fp32 and "gdn.conv.<layer>" [1, conv channels,
 taps - 1], the window oldest first; scratch "gdn.tiles.<layer>" [slots, value heads, key dim, value dim] fp32, one
 tile a row whose state a later row other than the next one loads (SLOTS: a chain's block holds one tile). A block's
-conv outputs and gates are kept on the lane's row buffers for its commit.
+conv outputs and gates are kept on the lane's row buffers for its commit (with `capture_commit`: copied into the
+scratch "gdn.rec.{y,g,beta,x}.<layer>" [rows, ...], made with the buffers, so a captured commit reads the tensors it
+was captured with whichever pass, captured or eager, wrote the block).
 
 The options, each today's form at its default (and in the plan digest only when set):
 
@@ -42,6 +44,15 @@ The options, each today's form at its default (and in the plan digest only when 
                       tools/fn_seq_kernels' arguments plus the options above, as tools/k_gdn_kc's): the parked rows
                       handed to the row kernel (`pre=`), which folds them in and zeroes their count in the pass; a
                       flush is its call over no rows; a prompt chunk the same rows as a chain. None: as below
+    capture_commit    commit="parked" only: the commit may run inside a captured graph (`commit_graph`). A parked
+                      commit is device copies by the path's staged rows ("idx") and a count of the path's length,
+                      which the commit's graph key holds (passes/runtime.py), so a replay writes what the eager
+                      commit writes; what a capture's warm-ups write (the window, the held rows and their count) is
+                      put back by passes/graphs.py `saved`. The block's records it reads are the row buffers'
+                      scratch (mix.conv's `bx` form), each a copy of the pass's own tensor: a pass rebinds its
+                      outputs at every Python run, which a graph never sees. Not an arithmetic option (copies):
+                      not in the plan digest. False: the commit runs eagerly on the pass's own tensors, as today.
+                      The walk's commit reads the path on the host: never captured
 
 fp32 gate rows are an `ab` linear with fp32 out (`Linear(f32=True)`), read as they come. On a device the shared row
 kernels take today's form only: every option above, and fp32 gate rows, bind on a host or on kernels handed in.
@@ -52,7 +63,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from engine.methods.ops.base import SLOTS, Op, Props, Section, StateDecl, Step, check_regime, composite
+from engine.methods.ops.base import ROWS, SLOTS, Op, Props, Section, StateDecl, Step, check_regime, composite
 from engine.methods.ops.norm_gated import NormGated
 from engine.methods.ops.registry import register
 
@@ -161,13 +172,14 @@ class MixGDN(Op):
     name = "mix.gdn"
     stateful = True
     #: its commit walks the path on the host (`idx.tolist()`, the decode step's arithmetic a row at a time): the pass
-    #: runs it eagerly, never inside a captured graph, until a device commit kernel is handed in
+    #: runs it eagerly, never inside a captured graph, until a device commit kernel is handed in; a parked commit is
+    #: captured when `capture_commit` asks for it (the instance's own attribute)
     commit_graph = False
 
     def __init__(self, layer: int, qkvz, ab, out, conv_weight, a_log, dt_bias, norm, key_heads: int, value_heads: int,
                  key_dim: int, value_dim: int, eps: float, sigmoid_gate: bool = False, chunk=None, dtype=torch.bfloat16,
                  decay: str = "head", gate: str = "softplus", lower: float | None = None, beta_dtype=torch.float32,
-                 commit: str = "walk", norm_rows=None, kernels=None):
+                 commit: str = "walk", norm_rows=None, kernels=None, capture_commit: bool = False):
         if value_heads % key_heads:
             raise ValueError(f"{value_heads} value heads over {key_heads} key heads")
         if decay not in DECAYS or gate not in GATES or commit not in COMMITS:
@@ -194,6 +206,12 @@ class MixGDN(Op):
         li = self.layer
         self.S, self.conv, self.tiles = f"gdn.S.{li}", f"gdn.conv.{li}", f"gdn.tiles.{li}"
         self.park = tuple(f"gdn.park.{k}.{li}" for k in ("y", "g", "beta", "n"))
+        self.rec = {k: f"gdn.rec.{k}.{li}" for k in ("y", "g", "beta", "x")}
+        if capture_commit and not self.parks:
+            raise ValueError(f"capture_commit with commit {commit!r}: the walk reads the path on the host "
+                             "(idx.tolist()); only a parked commit is captured")
+        #: the runtime captures a commit only when every committing op's can be (passes/runtime.py)
+        self.commit_graph = bool(capture_commit)
 
     @property
     def parks(self) -> bool:
@@ -228,9 +246,30 @@ class MixGDN(Op):
             y, g, beta, n = self.park
             held = ((y, (PARK_ROWS, self.C), self.dtype), (g, (PARK_ROWS,) + self._g_shape(), torch.float32),
                     (beta, (PARK_ROWS, self.Hv), torch.float32), (n, (1,), torch.int32))
+        scratch = ((self.tiles, (SLOTS, self.Hv, self.Dk, self.Dv), torch.float32),)
+        if self.commit_graph:
+            r = self.rec
+            # g and beta in fp32, the parked rows' own dtype (a bf16 or fp16 value is exact in it)
+            scratch += ((r["y"], (ROWS, self.C), self.dtype), (r["g"], (ROWS,) + self._g_shape(), torch.float32),
+                        (r["beta"], (ROWS, self.Hv), torch.float32), (r["x"], (ROWS, self.C), self.dtype))
         return StateDecl(sections=(Section(self.S, (1, self.Hv, self.Dk, self.Dv), torch.float32),
                                    Section(self.conv, (1, self.C, self.taps - 1), self.dtype)),
-                         scratch=((self.tiles, (SLOTS, self.Hv, self.Dk, self.Dv), torch.float32),), held=held)
+                         scratch=scratch, held=held)
+
+    def _records(self, rb: dict, **got) -> dict:
+        """`capture_commit`: the block's records copied into the row buffers' scratch (fixed tensors), which the
+        commit reads; each the pass's shape, its dtype (y, x) or fp32 for the gates (where the parked rows keep them:
+        a widening, no rounding)."""
+        sc, out = rb["scratch"], {}
+        for k, t in got.items():
+            dst = sc[self.rec[k]]
+            exact = dst.dtype == t.dtype or (dst.dtype == torch.float32 and k in ("g", "beta")
+                                             and t.dtype in (torch.bfloat16, torch.float16))
+            if not exact or dst.shape != t.shape:
+                raise ValueError(f"mix.gdn layer {self.layer}: the commit's {k} rows {tuple(t.shape)} {t.dtype}, kept "
+                                 f"in {tuple(dst.shape)} {dst.dtype}")
+            out[k] = dst.copy_(t)
+        return out
 
     def columns(self) -> tuple:
         return ("csrc", "gctl")
@@ -402,7 +441,10 @@ class MixGDN(Op):
         def one(ctx, p, qkvz, ab):
             y, g, beta, o = lane(ctx, p, qkvz, ab)
             if not ctx.write and regime != "chunk":
-                p.rb.setdefault(("gdn", self.layer), {}).update(y=y, g=g, beta=beta, x=qkvz[:, :C])
+                rec = {"y": y, "g": g, "beta": beta, "x": qkvz[:, :C]}
+                if self.commit_graph:
+                    rec = self._records(p.rb, **rec)
+                p.rb.setdefault(("gdn", self.layer), {}).update(rec)
             return norm_s(ctx, o.reshape(-1, Dv), qkvz[:, C:].reshape(-1, Dv)).view(o.shape[0], -1)
 
         def core_fn(ctx, qkvz, ab):

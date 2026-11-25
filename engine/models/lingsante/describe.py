@@ -3,7 +3,7 @@ whole forward as sites. Run on the host, the description is the model's torch re
 file, no engine and no serving module.
 
     describe(cfg, loaded, device="cpu", max_len=32768, dtype=bf16, list_keys=LIST_KEYS, mla=MLA, stored=STORED,
-             shared=SHARED, mla_tile=None) -> Model
+             shared=SHARED, mla_tile=None, commit_graph=COMMIT_GRAPH) -> Model
     Parts(cfg, loaded, ...)            the ops of one loaded model: a layer's `mixer`, `mlp`, the norms (`norm`,
                                        `post_norm`), `embed`, `head`, `residual`
     host_loaded(cfg, tensors, dtype=None) -> Loaded
@@ -13,6 +13,8 @@ file, no engine and no serving module.
                                        first, `w2` [E, H, I]); `dtype`: every floating tensor cast to it (fp32: exact)
     CAPS, PREFILL_TOK_S                what the generic serving object reads (path.md Part 2); JOINT: the joint pass
                                        declared (round 4 D4b), off until its device proof
+    COMMIT_GRAPH                       KDA's parked commit captured with the block's graphs (round 4 D1), off until
+                                       its device proof
     KERNELS                            the device's kernel groups, by op
     FAMILY, serve(a, ctx), manifest()  the record the generic serving object takes (engine/methods/serving/build.py),
                                        the registry's builder over it, the fingerprint's modules (MODULES); the
@@ -166,6 +168,12 @@ GATE_LIMITS = {4.0: 4.0625, 5.0: 5.03125, 7.0: 7.0}
 #: (`joint_plain`); each lane's rows its lone call's (EQ). False: lanes take turns. It moves to True only after window
 #: E's device proof (ling3-serve/round4/D4b/device-todo.txt); it moves no bit
 JOINT = False
+#: the commit captured (ENG-607 round 4 D1): KDA's parked commit and the latent attention's row moves replayed from one
+#: graph a (block rows, path length, moved) on the slot's graph cache (passes/runtime.py `commit`), its block's records
+#: copied into the row buffers' scratch (`mix.gdn` capture_commit); the eager commit's bits (EQ). False: the commit runs
+#: eagerly, as before. It moves to True only after window D's device proof (ling3-serve/round4/D1/device-todo.txt); it
+#: moves no bit and no plan digest
+COMMIT_GRAPH = False
 CAPS = Capabilities(caches=True, side_slots=True, anchor_grid=CHUNK_ROWS, shadow=False, joint_verify=JOINT,
                     side_lane=False, joint_plain=JOINT, conductor={"notes": False}, chat_first=False, head_mark=False,
                     prompt_rows=False, reread_end=False)
@@ -478,7 +486,7 @@ class Parts:
 
     def __init__(self, cfg, loaded, device="cpu", max_len: int = 32768, dtype=torch.bfloat16,
                  list_keys: int = LIST_KEYS, mla: str = MLA, stored: str = STORED, shared: str = SHARED,
-                 mla_tile: int | None = None):
+                 mla_tile: int | None = None, commit_graph: bool = COMMIT_GRAPH):
         if mla not in MLA_KINDS:
             raise ValueError(f"mla {mla!r}: one of {MLA_KINDS}")
         if mla_tile is None:
@@ -515,6 +523,7 @@ class Parts:
                                                rows=K.mla_rows_reference)
             self.add_rms = add_rms
         self.mla_kind, self.stored, self.shared, self.mla_tile = mla, stored, shared, int(mla_tile)
+        self.commit_graph = bool(commit_graph)
         if shared == "bank":
             # the shared slot's constant columns, made here (never inside a capture): id E, weight 1
             self.slot = (torch.full((SLOT_ROWS, 1), cfg.num_experts, dtype=torch.int32, device=self.device),
@@ -564,7 +573,8 @@ class Parts:
                       self.linear(a + "o_proj"), W[a + "conv1d.weight"], W[a + "A_log"], W[a + "dt_bias"],
                       W[a + "o_norm.weight"], H, H, D, D, c.rms_norm_eps, sigmoid_gate=True, dtype=self.dtype,
                       decay="channel", gate="bounded", lower=c.kda_lower_bound, beta_dtype=self.dtype,
-                      commit="parked", norm_rows=gated_rows if fp32 else None, kernels=kernels)
+                      commit="parked", norm_rows=gated_rows if fp32 else None, kernels=kernels,
+                      capture_commit=self.commit_graph)
 
     def mla(self, li: int) -> AttnMLA:
         c, a = self.cfg, self.pre(li) + "attention."
@@ -667,13 +677,13 @@ class Parts:
 
 def describe(cfg, loaded, device="cpu", max_len: int = 32768, dtype=torch.bfloat16,
              list_keys: int = LIST_KEYS, mla: str = MLA, stored: str = STORED, shared: str = SHARED,
-             mla_tile: int | None = None) -> Model:
+             mla_tile: int | None = None, commit_graph: bool = COMMIT_GRAPH) -> Model:
     """The whole forward of a loaded model as sites (`mla`: the latent attention's row kernel, MLA_KINDS; `stored`:
     the product of a weight read as stored, STORED_KINDS; `shared`: the shared expert's form, SHARED_KINDS;
     `mla_tile`: with "split", a prompt chunk's rows a program of its query-tiled program, MLA_TILES; None: MLA_TILE
-    with "split", 0 with "rows")."""
+    with "split", 0 with "rows"; `commit_graph`: the commit captured, COMMIT_GRAPH)."""
     P = Parts(cfg, loaded, device=device, max_len=max_len, dtype=dtype, list_keys=list_keys, mla=mla,
-              stored=stored, shared=shared, mla_tile=mla_tile)
+              stored=stored, shared=shared, mla_tile=mla_tile, commit_graph=commit_graph)
     sites = []
     for li in range(cfg.num_hidden_layers):
         pre = {"pre": (P.image_rows(),), "pre_seam": {"norm": P.norm(0)}} if li == 0 else {}
