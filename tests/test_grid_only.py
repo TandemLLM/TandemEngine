@@ -9,7 +9,10 @@ adds `STEP` times its row count to the logits, to the rows it wrote and to the r
 and an off-grid tail then differ from the cold read's rows, as on the device.
 
   G1  flag off: after decode steps the next turn resumes at the end and differs from a cold read (the red, on the
-      Mac); its digest is the one recorded on b2125419 before the package (DIGEST_OFF)
+      Mac); its forward calls are the list recorded on b2125419 before the package (CALLS_OFF), and its logits, rows
+      and state equal a replay of that list on a fresh object in the same process; a replay that cuts turn 2 elsewhere
+      differs. Host-free: the bits are a value of one host's CPU build, so the old lines across a diff are an A/B on one
+      host (`_off_rows`' digest and calls on the base and on the sha under test), never a constant in this file
                                                      test_flag_off_resumes_at_the_end_and_differs_from_cold
   G2  flag on: `keep_end` and `keep_prompt_end` keep nothing ("grid"); no end, no prompt end, no taint; the server's
       session snapshot is refused and counted; the next turn resumes in place at the last grid line, its logits, every
@@ -50,8 +53,12 @@ from engine.models.adapter import Capabilities  # noqa: E402
 CH = 16
 BIG = 1 << 30
 V = G.V
-#: G1's digest on b2125419, before the package (the flag-off sequence, `_off_rows`)
-DIGEST_OFF = "3bcbbb1b821b9a2860fac26c0a2082efec763fcfcc762946584871b3e0252951"
+#: G1's flag-off forward calls (start, rows, prompt flag) on b2125419, before the package (`_off_rows`): turn 1 cut at
+#: the grid from 0, five decode steps, turn 2 from the kept end. The bits are pinned against a replay of this list in
+#: the same process (`_replay`), not as a digest: a digest of them is a value of one host's CPU build
+CALLS_OFF = ((0, 16, False), (16, 16, False), (32, 13, False),
+             (45, 1, False), (46, 1, False), (47, 1, False), (48, 1, False), (49, 1, False),
+             (50, 8, False))
 
 
 def _caps(grid: bool) -> Capabilities:
@@ -73,6 +80,7 @@ class Cut(Serving):
 
     def forward(self, ids, start: int, last_only: bool = True, prompt: bool = False) -> torch.Tensor:
         n = int((ids if torch.is_tensor(ids) else torch.tensor(ids)).numel())
+        self.__dict__.setdefault("calls", []).append((int(start), n, bool(prompt)))     # G1's call log
         lg = super().forward(ids, start, last_only, prompt)
         m = self.STEP * n
         st = self.cache_state()
@@ -162,7 +170,7 @@ NEW = tokens(7, 2)
 def _off_rows() -> tuple:
     """G1's sequence on a prefix without the flag (the call every other family makes): turn 1 read through the caches,
     5 decode steps, the turn remembered (its end kept), turn 2 resumed. (the rows the digest covers, the resume's
-    kind and rows, turn 2's ids)."""
+    kind and rows, turn 2's ids, the engine's forward calls, the prefix)."""
     with _pend():
         eng, res = Cut(), cache.ResidentPrefix(BIG, CH, stash_bytes=BIG, end=True)
         lg, _, _ = cache.prefill(eng, None, P1, "cpu", chunk=CH, resident=res, conv_id="A")
@@ -170,19 +178,45 @@ def _off_rows() -> tuple:
         _remember(eng, res, ctx, len(P1))
         p2 = ctx + NEW
         lg2, kind, reused, _ = _next(eng, res, p2)
-    return [lg2.float()] + _rows(eng, len(p2)), kind, reused, p2
+    return [lg2.float()] + _rows(eng, len(p2)), kind, reused, p2, tuple(eng.calls), res
+
+
+def _replay(ids, calls) -> tuple:
+    """`calls` on a fresh `Cut` with no cache object, each on `ids[start:start + rows]`: (its last logits and its rows
+    as `_off_rows` gives them, its forward calls)."""
+    eng = Cut()
+    for s, n, prompt in calls:
+        lg = eng.forward(torch.tensor(ids[s:s + n], dtype=torch.long), start=s, last_only=True, prompt=prompt)
+    return [lg.float()] + _rows(eng, len(ids)), tuple(eng.calls)
 
 
 # ------------------------------------------------------------------ G1
 def test_flag_off_resumes_at_the_end_and_differs_from_cold():
-    rows, kind, reused, p2 = _off_rows()
+    rows, kind, reused, p2, calls, res = _off_rows()
     e = len(P1) + 5
     assert kind == "end" and reused == e, (kind, reused)
+    assert res.end is not None and res.end["at"] == e, res.end
+    assert res.taint == len(P1) and res.stats["end_kept"] == 1, (res.taint, res.stats)
     ref, ref_lg = _cold(p2)
     assert not torch.equal(rows[0], ref_lg.float()), "the stand-in's end resume equals the cold read"
-    d = G.digest(rows)
-    assert d == DIGEST_OFF, f"the flag-off sequence moved: {d}"
-    return f"resumed at the end ({reused} rows), unequal to cold; digest {d[:16]}"
+    # the cuts: grid from 0, the decode steps, turn 2 from the end
+    assert calls == CALLS_OFF, f"the flag-off calls moved: {calls}"
+    # the bits: the same calls on a fresh object, same process; the kept end, its restore and the remember step put
+    # nothing between the calls
+    again, again_calls = _replay(p2, CALLS_OFF)
+    assert again_calls == CALLS_OFF, again_calls
+    assert _equal(rows, again), "the flag-off logits, rows or state differ from a replay of its calls"
+    # the negatives: a flag-off path that takes turn 2 at the grid line 48, reads the end again or adds a call makes
+    # another list; turn 2 in another cut gives other bits (a plain object holds 50 rows and takes no call at 48
+    # without a restore, so the replay cuts turn 2 at 50 and 51)
+    pr = CALLS_OFF[-1][2]
+    assert CALLS_OFF[:-1] + ((48, 10, pr),) != CALLS_OFF
+    split = CALLS_OFF[:-1] + ((50, 1, pr), (51, 7, pr))
+    other, other_calls = _replay(p2, split)
+    assert other_calls == split and other_calls != CALLS_OFF, other_calls
+    assert not _equal(rows, other), "a replay that cuts turn 2 elsewhere equals the end resume"
+    return (f"resumed at the end ({reused} rows), unequal to cold; {len(calls)} calls as CALLS_OFF, equal to their "
+            f"replay, unequal to a replay in another cut; digest {G.digest(rows)[:16]}")
 
 
 # ------------------------------------------------------------------ G2
