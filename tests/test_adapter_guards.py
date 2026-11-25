@@ -258,8 +258,9 @@ GOLDEN_FP4 = {
     # the joint pass (describe.py `served`, `check_served`; the description and its rows unchanged);
     # ENG-605 round 4 B1 (window C''', R4-Cpp-2): MLA "split" and COMMIT_GRAPH True, and D2's dense split table as the
     # family's data (ops/lingsante-dense-splits.json, describe.TABLES, names.apply_splits);
-    # ENG-605 round 4 R4-D-1: the query-tiled MLA program's tiles (1, 2, 3), MLA_TILES (0, 2, 3) (no bit, no plan)
-    "bailing_hybrid": "387326a80a0a0b37d05bc7fa51d8ea62c1a8971410c24dd31beea3729da979b6",
+    # ENG-605 round 4 R4-D-1: the query-tiled MLA program's tiles (1, 2, 3), MLA_TILES (0, 2, 3) (no bit, no plan);
+    # ENG-605 round 4 window D': MLA_TILE 2 (no bit; LingSante's device prompt plan names split_q2)
+    "bailing_hybrid": "2eed05d81f92badddacc058ae3d0a25494a9871a62437f8936adeef88b317722",
 }
 #: adapters the refactor may move once (the coordinator's OK, 2026-10-22): Flint's knobs leave the shared
 #: table and its kernels take the generic launch option

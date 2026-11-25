@@ -468,7 +468,7 @@ def test_the_query_tiled_prompt_program():
     """ENG-605 round 4 P4 on the host: the description with `mla="split", mla_tile=t` against `mla="split"` (whatever
     describe.MLA is: the option names the split kernel's prompt program)."""
     from tools import k_mla_full as KF
-    assert D.MLA_TILE == 0 and D.MLA_TILES == (0, 2, 3)
+    assert D.MLA_TILE == 2 and D.MLA_TILES == (0, 2, 3)
     cfg = config_from_dict(TINY)
     loaded = D.host_loaded(cfg, release_tensors(cfg, 0, 3.0))
     base = D.describe(cfg, loaded, "cpu", MAX_LEN, mla="split", mla_tile=0)

@@ -130,8 +130,9 @@ MLA_KINDS = ("rows", "split")
 #: D3's) or the rows a program of tools/k_mla_full's query-tiled program (a chunk's keys loaded once for the program's
 #: rows, each row's own sums in the row program's order: its bits, EQ). It moves off 0 only after its device proof
 #: (ling3-serve/round4/P4/device-todo.txt); decode steps and blocks never take it. `mla_tile` None (the default) is
-#: MLA_TILE with "split" and 0 with "rows", so an explicit "rows" description never meets a tile
-MLA_TILE = 0
+#: MLA_TILE with "split" and 0 with "rows", so an explicit "rows" description never meets a tile. Tile 2 since round
+#: 4 window D' (T1 to T3 equal to the bit on the device; flip rule: 0.941x at 32k, 0.986x at 8k)
+MLA_TILE = 2
 MLA_TILES = (0, 2, 3)
 #: the product of a weight read as stored (the routers, KDA's b gate, MLA's head gate): "gemv" (Hy4-flash's, one
 #: program an element, at every row count) or "tile" (ENG-605 round 4 P2: a call of at least TILE_MIN_ROWS rows and at
