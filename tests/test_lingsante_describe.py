@@ -26,7 +26,8 @@ layer kinds (KDA, gated MLA, a dense MLP, MoE layers with and without SwiGLU lim
      same answers as "rows" within bf16 rounding; an unknown kind refused
                                                        test_the_split_latent_attention
   9  ENG-605 round 4 P2: `stored="tile"`: a call of at least TILE_MIN_ROWS rows on tools/k_gemv_tile.gemv with
-     STORED_TILE, fewer on Hy4-flash's `gemv`, the same roundings after; the plan digest names the kernel; the default
+     STORED_TILE, fewer on Hy4-flash's `gemv`, the same roundings after; a call of more than TILE_MAX_K (the kernel's
+     KB_MAX, one step of its K loop) columns on `gemv` at any row count; the plan digest names the kernel; the default
      still "gemv"; the host's description unchanged by it; an unknown kind refused (the kernel's bits:
      tests/test_k_gemv_tile.py, on the device)                 test_the_stored_products_of_a_chunk_in_tiles
  10  ENG-605 round 4 P4: `mla_tile` (with "split" only): a prompt chunk's rows on k_mla_full's query-tiled program
@@ -404,6 +405,7 @@ def test_the_stored_products_of_a_chunk_in_tiles():
     from tools import k_gemv_tile as KT
     assert D.STORED == "gemv" and D.STORED_KINDS == ("gemv", "tile")
     assert 33 < D.TILE_MIN_ROWS <= D.CHUNK_ROWS and len(D.STORED_TILE) == 2
+    assert D.TILE_MAX_K == KT.KB_MAX == 4096
     calls = []
     real = HK.gemv, KT.gemv
 
@@ -428,6 +430,19 @@ def test_the_stored_products_of_a_chunk_in_tiles():
                     tiled = M >= D.TILE_MIN_ROWS
                     assert calls == ([("tile", M, D.STORED_TILE)] if tiled else [("gemv", M)]), (M, calls)
                     assert y.dtype == want.dtype and torch.equal(y, want) and (out is None or y is out), (M, f32)
+        # the guard: past one step of the K loop every call is gemv's, whatever its rows
+        for Kc in (D.TILE_MAX_K - 1, D.TILE_MAX_K, D.TILE_MAX_K + 1, 5000):
+            wk = (torch.randn(8, Kc) * 0.05).half()
+            for M in (1, 33, D.TILE_MIN_ROWS, 130):
+                x = torch.randn(M, Kc).to(torch.bfloat16)
+                for f32 in (False, True):
+                    want = KT.reference(x, wk)
+                    want = want if f32 else want.to(x.dtype)
+                    calls.clear()
+                    y = D.dev_rows_tile(x, wk, f32=f32)
+                    tiled = M >= D.TILE_MIN_ROWS and Kc <= D.TILE_MAX_K
+                    assert calls == ([("tile", M, D.STORED_TILE)] if tiled else [("gemv", M)]), (Kc, M, calls)
+                    assert y.dtype == want.dtype and torch.equal(y, want), (Kc, M, f32)
     finally:
         HK.gemv, KT.gemv = real
     kern = {f.__qualname__: Plain(rows=f, rows_max=D.ANY_ROWS).bind(w, "chunk").scalars["rows_kernel"]
@@ -445,8 +460,8 @@ def test_the_stored_products_of_a_chunk_in_tiles():
         assert "tiled" in str(e)
     else:
         raise AssertionError("an unknown stored kind was taken")
-    return (f"from {D.TILE_MIN_ROWS} rows on the tile {D.STORED_TILE}, fewer on gemv; the digest names the kernel; "
-            "the host unchanged")
+    return (f"from {D.TILE_MIN_ROWS} rows on the tile {D.STORED_TILE}, fewer on gemv; past K {D.TILE_MAX_K} on gemv; "
+            "the digest names the kernel; the host unchanged")
 
 
 def test_the_query_tiled_prompt_program():

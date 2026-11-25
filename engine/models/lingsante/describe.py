@@ -57,8 +57,9 @@ Hy4-flash's references for the latent attention (engine/models/hy4_flash/kernels
   - EXL3 projections on tools/fn_kernels.dense to BLOCK_ROWS rows (the rates LFM2.5's rule names, DENSE_K), past them
     tools/exl3_linear.exl3_matmul; a projection read as stored (fp16 or bf16) on Hy4-flash's `gemv` at any row count
     (`dev_rows`: one program an output element, so a row's bits are its one-row call's); with `stored="tile"` (ENG-605
-    round 4 P2) a call of at least TILE_MIN_ROWS rows (a prompt chunk's) on tools/k_gemv_tile.gemv instead: a tile of
-    outputs a program, each element `gemv`'s own sum (`dev_rows_tile`); the f gate rows come out of their EXL3 block
+    round 4 P2) a call of at least TILE_MIN_ROWS rows (a prompt chunk's) and at most TILE_MAX_K columns on
+    tools/k_gemv_tile.gemv instead: a tile of outputs a program, each element `gemv`'s own sum (`dev_rows_tile`); the f
+    gate rows come out of their EXL3 block
     in fp32 (names.LAYOUT's fp32_out), as `Linear(f32=True)` keeps them on the host
   - KDA on tools/k_gdn_kc (the parked rows handed to the row kernel, their count read and zeroed on the device); its
     output norm on tools/fn_kernels.gated_norm
@@ -125,9 +126,10 @@ MLA_KINDS = ("rows", "split")
 MLA_TILE = 0
 MLA_TILES = (0, 2, 3, 4)
 #: the product of a weight read as stored (the routers, KDA's b gate, MLA's head gate): "gemv" (Hy4-flash's, one
-#: program an element, at every row count) or "tile" (ENG-605 round 4 P2: a call of at least TILE_MIN_ROWS rows on
-#: tools/k_gemv_tile.gemv, a tile of outputs a program, each element `gemv`'s own sum; decode and blocks stay on
-#: `gemv`). It moves to "tile" only after its device proof equals `gemv` to the bit (ling3-serve/round4/P2/device-todo.txt)
+#: program an element, at every row count) or "tile" (ENG-605 round 4 P2: a call of at least TILE_MIN_ROWS rows and at
+#: most TILE_MAX_K columns on tools/k_gemv_tile.gemv, a tile of outputs a program, each element `gemv`'s own sum;
+#: decode and blocks stay on `gemv`). It moves to "tile" only after its device proof equals `gemv` to the bit
+#: (ling3-serve/round4/P2/device-todo.txt, device-todo-2.txt)
 STORED = "gemv"
 STORED_KINDS = ("gemv", "tile")
 #: the shared expert: "dense" (its own `mlp.dense` beside the routed ones: the gate and up products, the activation,
@@ -146,6 +148,10 @@ SLOT_ROWS = CHUNK_ROWS
 TILE_MIN_ROWS = 64
 #: rows and outputs a tile program takes (tools/k_gemv_tile TM, TN; no part of the bits)
 STORED_TILE = (8, 8)
+#: the most columns a call takes on the tile: one step of the row kernel's K loop (tools/k_gemv_tile KB_MAX); a wider
+#: call goes to `gemv` (round 4 P2's device twin differed at K 4,097 only, where the loop takes a second step; the
+#: release's stored products all have K 2,560)
+TILE_MAX_K = 4096
 #: host products, norms and the router take any row count
 ANY_ROWS = 1 << 30
 #: the EXL3 rates tools/fn_kernels.dense takes (LFM2.5's rule, engine/models/lfm2_moe/engine.py DENSE_K: the same
@@ -237,10 +243,11 @@ def dev_rows(x, w, out=None, f32=False):
 
 
 def dev_rows_tile(x, w, out=None, f32=False):
-    """`dev_rows` with a prompt chunk's calls tiled (ENG-605 round 4 P2): at least TILE_MIN_ROWS rows on
-    tools/k_gemv_tile.gemv (a tile of STORED_TILE rows and outputs a program, each element `gemv`'s own sum, the same
-    roundings after), fewer on `gemv` as `dev_rows` (decode and blocks: the same kernel and graphs)."""
-    if x.shape[0] < TILE_MIN_ROWS:
+    """`dev_rows` with a prompt chunk's calls tiled (ENG-605 round 4 P2): at least TILE_MIN_ROWS rows of at most
+    TILE_MAX_K columns on tools/k_gemv_tile.gemv (a tile of STORED_TILE rows and outputs a program, each element
+    `gemv`'s own sum, the same roundings after); fewer rows or more columns on `gemv` as `dev_rows` (decode and blocks:
+    the same kernel and graphs)."""
+    if x.shape[0] < TILE_MIN_ROWS or x.shape[1] > TILE_MAX_K:
         return dev_rows(x, w, out=out, f32=f32)
     from tools import k_gemv_tile as KT
     y = KT.gemv(x.contiguous(), w, *STORED_TILE)
