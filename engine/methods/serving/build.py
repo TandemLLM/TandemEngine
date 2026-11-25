@@ -14,6 +14,12 @@
     lookup_drafter(srv, family, path, corpus, log)
                                           the lookup cut by StairCut over the shared tree drafter, its prices from
                                           ops/prices/<model_id>/<profile>.<device>.json (none: learnt online)
+    price_path(family, path, device)      that file's path, for the reader and the builder alike
+    prices(family, path, max_len, text, contexts, ...)
+                                          the file measured on this device as served (`build`, its self-check
+                                          passed, engine/methods/staircut.py `measure_prices` and `price_doc`)
+    corpus_text(store, n)                 a corpus store's first n tokens without its document marks (the text
+                                          `prices` reads); `python -m engine.methods.serving.build prices` runs both
     weights_bytes(objs)                   the bytes of every tensor `objs` hold, each storage once
 
 Capabilities are declared by the description and checked here against what the runtime derives; a mismatch stops
@@ -201,15 +207,124 @@ def lookup_drafter(srv, family: Family, path: str, corpus: str | None, log=print
     from engine.tokfp import fingerprint
     ng = NgramDrafter(corpus_path=corpus or "", tokenizer_sha=fingerprint(path), min_order=3, max_depth=16,
                       min_corpus_order=8)
-    prof = family.profile_of(path) if family.profile_of is not None else \
-        f"{family.model_id}-{os.path.basename(os.path.normpath(path))}"
-    prices = PriceModel.load(os.path.join(ROOT, "ops", "prices", family.model_id, f"{prof}.{device_id()}.json"),
-                             log=log)
+    prices = PriceModel.load(price_path(family, path, device_id()), log=log)
     name, head = family.head(srv) if family.head is not None else (None, NoHead())
     if name is not None:
         srv.heads[name] = head
     log(f"[server] {family.label} lookup drafter: corpus {(corpus or 'none') if ng.corpus is not None else 'none'}")
     return MTPTreeDrafter(srv, head, StairCut(prices, siblings=False), ng)
+
+
+def price_path(family: Family, path: str, device: str) -> str:
+    """The price file the lookup's cut reads for the checkpoint at `path` on `device` (engine/methods/device.py
+    `device_id`): ops/prices/<model_id>/<profile>.<device>.json, the profile the family's (`profile_of`) or
+    <model_id>-<the checkpoint folder's name>."""
+    prof = family.profile_of(path) if family.profile_of is not None else \
+        f"{family.model_id}-{os.path.basename(os.path.normpath(path))}"
+    return os.path.join(ROOT, "ops", "prices", family.model_id, f"{prof}.{device}.json")
+
+
+def corpus_text(store: str, n: int) -> list:
+    """The first `n` tokens of a lookup corpus store (tools/build_corpus.py), its document marks (meta.json
+    `doc_sep`) left out: a long real text in the store's tokenizer, which `prices` reads its contexts and blocks
+    from; fewer when the store holds fewer."""
+    import json
+    import numpy as np
+    with open(os.path.join(store, "meta.json")) as f:
+        sep = int(json.load(f).get("doc_sep", 1 << 30))
+    toks = np.load(os.path.join(store, "tokens.npy"), mmap_mode="r")
+    out, i, step = [], 0, 1 << 20
+    while len(out) < n and i < len(toks):
+        chunk = np.asarray(toks[i:i + step])
+        out += chunk[chunk < sep].tolist()
+        i += step
+    return out[:n]
+
+
+def prices(family: Family, path: str, max_len: int, text: list, contexts: list, rows: int | None = None,
+           reps: int = 9, skip: int = 2, note: str = "", out: str | None = None, log=print, device=None,
+           tok=None) -> tuple:
+    """The family's price file for the checkpoint at `path`, measured on this device as it is served: `build` (its
+    load-time self-check must pass: a block that fails it is never drafted, so it is never priced), then
+    engine/methods/staircut.py `measure_prices` on slot 0's object at `contexts` (rows 1 .. the widest block
+    unless `rows`), then `price_doc`. Written to `out`, else to `price_path` (what `lookup_drafter` reads).
+    Returns (doc, records, info)."""
+    import json
+    from engine.methods.device import device_id
+    from engine.methods.staircut import measure_prices, price_doc
+    srv, info = build(family, path, max_len, tok, log=log, device=device)
+    if not (info["self_check"] and info["self_check"]["ok"]):
+        raise RuntimeError(f"{family.label}: the load-time self-check did not pass; nothing is priced")
+    dev = info["device"]
+    sync = torch.cuda.synchronize if str(dev).startswith("cuda") else (lambda: None)
+    rows = int(rows or srv.fn.model.block_rows)
+    recs = measure_prices(srv, text, contexts, rows, reps=reps, skip=skip, sync=sync, log=log)
+    doc = price_doc(recs, note)
+    dest = out or price_path(family, path, device_id() if str(dev).startswith("cuda") else "cpu")
+    os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
+    with open(dest, "w") as f:
+        json.dump(doc, f, indent=1)
+        f.write("\n")
+    log(f"[prices] {family.label}: {dest}, classes {[k for k in doc if k.lstrip('-').isdigit()]}")
+    return doc, recs, {**info, "out": dest, "rows": rows, "reps": reps, "skip": skip, "max_len": max_len,
+                       "block_rows": srv.fn.model.block_rows, "chunk_rows": srv.fn.model.chunk_rows,
+                       "graphs": srv.gc is not None}
+
+
+def main(argv=None) -> int:
+    """python -m engine.methods.serving.build prices --family MOD:ATTR --model DIR --max-len N --text STORE
+    --at C1,C2,.. [--rows R] [--reps 9] [--skip 2] [--out FILE] [--record FILE] [--note TEXT]
+
+    MOD:ATTR names the family's record (a description's FAMILY); STORE is a lookup corpus store in the model's
+    tokenizer (its fingerprint is checked); --record writes the raw measurements, the knobs and the self-check."""
+    import argparse
+    import importlib
+    import json
+    ap = argparse.ArgumentParser(prog="python -m engine.methods.serving.build")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("prices", help="measure and write the family's price file")
+    p.add_argument("--family", required=True)
+    p.add_argument("--model", required=True)
+    p.add_argument("--max-len", type=int, required=True)
+    p.add_argument("--text", required=True)
+    p.add_argument("--at", required=True)
+    p.add_argument("--rows", type=int, default=None)
+    p.add_argument("--reps", type=int, default=9)
+    p.add_argument("--skip", type=int, default=2)
+    p.add_argument("--out", default=None)
+    p.add_argument("--record", default=None)
+    p.add_argument("--note", default="")
+    a = ap.parse_args(argv)
+    mod, _, attr = a.family.partition(":")
+    family = getattr(importlib.import_module(mod), attr or "FAMILY")
+    from engine.tokfp import check_store, fingerprint
+    with open(os.path.join(a.text, "meta.json")) as f:
+        check_store(json.load(f), fingerprint(a.model), a.text)
+    if family.tokenizer is not None:
+        tok = family.tokenizer(a.model)
+    else:
+        from transformers import AutoTokenizer
+        tok = AutoTokenizer.from_pretrained(a.model)
+    contexts = [int(x) for x in a.at.split(",")]
+    # what `measure_prices` reads: the last context, its blocks and plain steps (rows up to 64 unless given)
+    need = max(contexts) + (a.rows or 64) * (a.reps + 1) + a.reps
+    doc, recs, info = prices(family, a.model, a.max_len, corpus_text(a.text, need), contexts, rows=a.rows,
+                             reps=a.reps, skip=a.skip, note=a.note, out=a.out, tok=tok)
+    if a.record:
+        with open(a.record, "w") as f:
+            json.dump({"args": vars(a), "out": info["out"], "device": info["device"],
+                       "knobs": {k: info[k] for k in ("rows", "reps", "skip", "max_len", "block_rows", "chunk_rows",
+                                                      "graphs")},
+                       "self_check": info["self_check"], "load": info["load"], "formats": info.get("formats"),
+                       "doc": doc, "records": recs},
+                      f, indent=1, default=str)
+            f.write("\n")
+    print(json.dumps(doc, indent=1))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
 
 
 #: what the walk never enters: code, not weights

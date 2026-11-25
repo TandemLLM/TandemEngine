@@ -77,12 +77,18 @@ class PriceModel:
             return cls()
         with open(path) as f:
             doc = json.load(f)
+        return cls.from_doc(doc, path)
+
+    @classmethod
+    def from_doc(cls, doc: dict, where: str = "a price document") -> "PriceModel":
+        """The model of a price file's contents (`load` reads the file); a count that is not a row count and ms is
+        refused."""
         table = {k: v for k, v in doc.items() if k.lstrip("-").isdigit()}
         for c, kinds in table.items():
             for kind, rows in kinds.items():
                 for r, ms in rows.items():
                     if int(r) < 1 or not 0.0 < float(ms) < 10_000.0:
-                        raise ValueError(f"price file {path}: [{c}][{kind}][{r}] = {ms!r} is not a row count and ms")
+                        raise ValueError(f"price file {where}: [{c}][{kind}][{r}] = {ms!r} is not a row count and ms")
         return cls(table, doc.get("step_ms"))
 
     def _rows(self, kind: str, ctx_class: int) -> dict | None:
@@ -141,6 +147,100 @@ class PriceModel:
     def learned(self, kind: str = "chain", ctx_class: int = 0) -> tuple[dict, float]:
         """(learned ms by row count, learned offset) of one kind and class, for reports."""
         return dict(self.V.get((kind, ctx_class), {})), self.delta.get((kind, ctx_class), 0.0)
+
+
+def _median(ts: list) -> float:
+    s = sorted(ts)
+    return s[len(s) // 2]
+
+
+def measure_prices(srv, text: list, contexts: list, rows: int, reps: int = 9, skip: int = 2,
+                   sync=lambda: None, log=None) -> list:
+    """A price file's measurements, through a serving object's own verbs as the served round runs them (its graphs
+    included): at each context length C, reached by prompt passes over `text` from a fresh state, a chain block of
+    the text's next M tokens (M = 1..rows) verified (`forward_tree`) and its anchor committed (`commit_tree([0])`),
+    `reps` times a count, each rep one row further; then `reps` plain steps (`forward` of one row). Each figure is
+    the median of its reps after the first `skip` (a capture, a first replay), host wall time with `sync` around
+    every call. The class is `srv.price_class(C)`; a context whose last block would end in another class is
+    refused, as are contexts that do not rise. Returns one record a context: its context, class and end, and
+    `verify_ms`, `commit_ms`, `chain_ms` (their sum, the round's verify and commit) by M, and `plain_ms`."""
+    import time
+    import torch
+    contexts = [int(c) for c in contexts]
+    if not contexts or any(b <= a for a, b in zip(contexts, contexts[1:])) or contexts[0] < 1:
+        raise ValueError(f"contexts {contexts}: at least one, each above the one before")
+    if rows < 1 or reps <= skip:
+        raise ValueError(f"rows {rows}, reps {reps}, skip {skip}: at least one row, more reps than skipped")
+    grow = rows * reps + reps
+    for i, C in enumerate(contexts):
+        nxt = contexts[i + 1] if i + 1 < len(contexts) else None
+        if nxt is not None and C + grow > nxt:
+            raise ValueError(f"context {C} grows {grow} rows past the next one, {nxt}")
+    if len(text) < contexts[-1] + grow + rows:
+        raise ValueError(f"the text has {len(text)} tokens; {contexts[-1] + grow + rows} are read")
+
+    def timed(fn) -> float:
+        sync()
+        t0 = time.perf_counter()
+        fn()
+        sync()
+        return (time.perf_counter() - t0) * 1e3
+
+    srv.restart()
+    out, at = [], 0
+    for C in contexts:
+        if C > at:
+            srv.forward(torch.tensor(text[at:C]), start=at, prompt=True)
+        at = C
+        cls = int(srv.price_class(C))
+        if int(srv.price_class(C + grow + rows)) != cls:
+            raise ValueError(f"context {C}: class {cls}, its last block ends in class "
+                             f"{srv.price_class(C + grow + rows)}; pick a context further from the border")
+        ver, com = {}, {}
+        for M in range(1, rows + 1):
+            tv, tc = [], []
+            for _ in range(reps):
+                blk = torch.tensor(text[at:at + M])
+                tv.append(timed(lambda: srv.forward_tree(blk, list(range(-1, M - 1)), start=at)))
+                tc.append(timed(lambda: srv.commit_tree([0])))
+                at += 1
+            ver[M], com[M] = _median(tv[skip:]), _median(tc[skip:])
+        tp = []
+        for _ in range(reps):
+            tp.append(timed(lambda: srv.forward(torch.tensor(text[at:at + 1]), start=at)))
+            at += 1
+        rec = {"context": C, "class": cls, "end": at, "verify_ms": ver, "commit_ms": com,
+               "chain_ms": {M: ver[M] + com[M] for M in ver}, "plain_ms": _median(tp[skip:])}
+        if log is not None:
+            log(f"[prices] context {C:,} class {cls}: chain 1 {rec['chain_ms'][1]:.2f} ms, {rows} "
+                f"{rec['chain_ms'][rows]:.2f} ms; plain {rec['plain_ms']:.2f} ms")
+        out.append(rec)
+    return out
+
+
+def price_doc(measured: list, note: str) -> dict:
+    """The price file (`PriceModel`'s format) from `measure_prices`' records: a class its lowest context's chain
+    prices, never falling with more rows, and its plain step; `step_ms` the lowest class's last row; `measured` the
+    note. A later context of a class already priced stays in the records only."""
+    doc: dict = {}
+    for rec in measured:
+        key = str(int(rec["class"]))
+        if key in doc:
+            continue
+        chain, last = {}, 0.0
+        for M in sorted(int(m) for m in rec["chain_ms"]):
+            last = max(last, float(rec["chain_ms"][M]))
+            chain[str(M)] = round(last, 3)
+        doc[key] = {"chain": chain, "plain": {"1": round(float(rec["plain_ms"]), 3)}}
+    if not doc:
+        raise ValueError("no measured context")
+    lo = doc[min(doc, key=int)]["chain"]
+    ks = sorted(int(k) for k in lo)
+    if len(ks) > 1:
+        doc["step_ms"] = round(max(0.1, lo[str(ks[-1])] - lo[str(ks[-2])]), 3)
+    doc["measured"] = note
+    PriceModel.from_doc(doc)
+    return doc
 
 
 class ProbDeciles:
