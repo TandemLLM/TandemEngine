@@ -10,7 +10,10 @@
   vision_config    the tower's engine/vision.py `VisionConfig` from the vision folder's vl-config.json
   tower_tensors    the folder's tensors under the names engine/vision.py's `VisionTower` reads (`NAMES`)
   load_tower       the folder's tower: engine/vision.py's `VisionTower`, its code unchanged, over those tensors,
-                   in fp32 by default with TF32 off while it runs (`Tower`; round 4 ruling R4-S3-2)
+                   in fp32 by default with TF32 off while it runs (`Tower`; round 4 ruling R4-S3-2), with what the
+                   server asks of a tower that brings its own (round 4 V7): `preprocessor`, `warm`, `context`
+  serve_hooks      the server's `ctx.vision` hooks for a pack directory (the Family record's `vision`): the tower
+                   from the pack's `vision/` folder (the bucket's lingsante-exl3/vision/), none without one
 
 The vendor is inclusionAI/LingSante-3.1-air-VL at 1f398c93: image_processing_bailingmm2.py and
 modeling_bailing_moe_v3_vl.py, read as data. Its image processor is Qwen2-VL's: one smart resize to a multiple of
@@ -45,7 +48,7 @@ import os
 
 import torch
 
-from engine.vision import Image, Span, VisionConfig, VisionTower, digest_of
+from engine.vision import EmbedCache, Image, Span, VisionConfig, VisionTower, digest_of, expand
 
 #: The vendor's preprocessor_config.json (BailingMM2ImageProcessor) at 1f398c93, the values that set the patches.
 #: Not in the pack (its repo holds no processor config); the vision folder carries the same file beside the tower.
@@ -158,6 +161,9 @@ def rope_axes(rotary_dim: int, section: list[int]) -> list[int]:
 # ------------------------------------------------------------------ the tower (round 4 V2)
 #: the vision folder's files (the bucket's lingsante-exl3/vision/: kit/vision_extract.py's output)
 TOWER_FILE, CONFIG_FILE, PREPROCESSOR_FILE = "vision.safetensors", "vl-config.json", "preprocessor_config.json"
+#: the folder's place in a served pack directory: as in the bucket, beside the pack's own files (whose SHA256SUMS
+#: does not list it)
+VISION_DIR = "vision"
 #: the folder's names -> VisionTower's: the tower under `model.visual.` (block, patch embedding, position table and
 #: merger norm names as the 27B's), the projector's two linears as the merger's
 NAMES = (("model.visual.", ""), ("linear_proj.0.", "merger.linear_fc1."), ("linear_proj.2.", "merger.linear_fc2."))
@@ -239,19 +245,109 @@ class Tower(VisionTower):
     """engine/vision.py's `VisionTower`, its code unchanged, whose `encode` runs with TF32 off (`_Fp32Ops`). The
     served tower computes in fp32 (round 4 ruling R4-S3-2); TF32 keeps 10 mantissa bits, and a TF32 conv3d is the
     kind of rounding that moved the vendor's own bf16 tower's worst row by 0.076 to 0.590 (round 4 VR2's A/B). The
-    flags are the tower's alone: set on entry, given back on exit, so no other family's ops see them."""
+    flags are the tower's alone: set on entry, given back on exit, so no other family's ops see them.
+
+    What the server asks of a tower that brings its own (server/app.py `_load_vision`, `_vision_context`; round 4 V7):
+      preprocessor(max_pixels)   this family's `Preprocessor` on the folder's processing values, patches in the
+                                 tower's dtype
+      warm()                     the server's own warm-up image (4 x 4 patches), its first launches at load
+      context(ids, images, cache, on_encode) -> (ids, mm)
+                                 the prompt with each image's one placeholder expanded to its rows (engine/vision.py
+                                 `expand`) and the request's context: engine/methods/mm_layout.py `LayoutMM` with
+                                 this family's positions and axes over the language model's rotary (`text_rope`:
+                                 `rotary_dim`, `mrope_section`). A tower with its own context keeps its image
+                                 requests on slot 0 (server/app.py `_mm_keys`), as design V9 has it until V9.
+    `text_rope` and `processing` are set by `load_tower` from the folder."""
+
+    text_rope = None
+    processing = PROCESSING
 
     def encode(self, pixel_values: torch.Tensor, grid: tuple[int, int, int]) -> torch.Tensor:
         with _Fp32Ops():
             return super().encode(pixel_values, grid)
 
+    def preprocessor(self, max_pixels: int = 0) -> "Preprocessor":
+        return Preprocessor(max_pixels, dtype=self.dtype, processing=self.processing)
+
+    def warm(self) -> None:
+        m = self.cfg.spatial_merge_size * 2
+        self.encode(torch.zeros(m * m, self.cfg.patch_dim), (1, m, m))
+
+    def context(self, ids: list[int], images: list[Image], cache: EmbedCache | None = None, on_encode=None):
+        from engine.methods.mm_layout import LayoutMM
+        if self.text_rope is None:
+            raise ValueError("the tower has no language model rotary (text_rope): load it with load_tower")
+        full, spans = expand(list(ids), images, self.cfg.image_token_id, self.cfg.spatial_merge_size)
+        return full, LayoutMM(full, spans, images, self, self.text_rope, positions=rope_positions, axes=rope_axes,
+                              cache=cache, on_encode=on_encode)
+
+
+def text_rope(conf: dict):
+    """The language model's rotary as the image context reads it (`rotary_dim`, `mrope_section`), from the vendor's
+    VL config.json: the latent attention's rotary width (qk_rope_head_dim) and the three-axis split, which must
+    cover its pairs."""
+    import types
+    dim, section = int(conf["text_config"]["qk_rope_head_dim"]), conf.get("mrope_section")
+    if not section:
+        raise ValueError("the VL config has no mrope_section: no image rotary")
+    rope_axes(dim, list(section))                    # refuses a split that does not cover the pairs
+    return types.SimpleNamespace(rotary_dim=dim, mrope_section=[int(x) for x in section])
+
 
 def load_tower(folder: str, device="cuda", dtype=torch.float32) -> Tower:
     """The vision folder's tower and projector as engine/vision.py's `VisionTower` (its code unchanged; it refuses a
     missing tensor), in `dtype`: fp32 by default, the served tower (round 4 ruling R4-S3-2: the bf16 weights cast
-    once, 1,736,995,776 B), whose `encode` runs with TF32 off (`Tower`); bf16 by argument."""
+    once, 1,736,995,776 B), whose `encode` runs with TF32 off (`Tower`); bf16 by argument. The folder's processor
+    values (preprocessor_config.json, the vendor's; `PROCESSING` without one) and the language model's rotary
+    (`text_rope`) go on the tower for the server (`preprocessor`, `context`)."""
     from safetensors.torch import load_file
     with open(os.path.join(folder, CONFIG_FILE)) as f:
-        cfg = vision_config(json.load(f))
-    return Tower(cfg, tower_tensors(load_file(os.path.join(folder, TOWER_FILE), device="cpu")), device=device,
-                 dtype=dtype)
+        conf = json.load(f)
+    cfg = vision_config(conf)
+    tower = Tower(cfg, tower_tensors(load_file(os.path.join(folder, TOWER_FILE), device="cpu")), device=device,
+                  dtype=dtype)
+    if "qk_rope_head_dim" in conf.get("text_config", {}):
+        tower.text_rope = text_rope(conf)     # else none: `context` refuses, `serve_hooks` refuses the folder
+    p = os.path.join(folder, PREPROCESSOR_FILE)
+    if os.path.isfile(p):
+        with open(p) as f:
+            tower.processing = processing_from(json.load(f))
+    return tower
+
+
+def folder_of(path: str) -> str | None:
+    """The pack directory's vision folder (`VISION_DIR` with the tower and its config), or None."""
+    d = os.path.join(path, VISION_DIR)
+    ok = all(os.path.isfile(os.path.join(d, f)) for f in (TOWER_FILE, CONFIG_FILE))
+    return d if ok else None
+
+
+def serve_hooks(path: str, cfg, device):
+    """The server's `ctx.vision` hooks for the pack directory `path` (the Family record's `vision`; `cfg` the served
+    language model's config): `(tower_of, config_of)`. `config_of(path)` is the folder's `VisionConfig`, None without
+    a folder (the server serves text then); it refuses a folder whose rows or rotary are not this language model's
+    (the projector's width, the rotary width, the image placeholder inside the vocabulary). `tower_of(vcfg)` loads
+    the tower in fp32 on `device`."""
+    folder = folder_of(path)
+
+    def config_of(p):
+        if folder is None:
+            return None
+        with open(os.path.join(folder, CONFIG_FILE)) as f:
+            conf = json.load(f)
+        vcfg = vision_config(conf)
+        rope = text_rope(conf)
+        why = []
+        if vcfg.out_hidden_size != int(cfg.hidden_size):
+            why.append(f"rows {vcfg.out_hidden_size} wide for a {cfg.hidden_size}-wide stream")
+        if rope.rotary_dim != int(cfg.qk_rope_head_dim):
+            why.append(f"rotary {rope.rotary_dim} for qk_rope_head_dim {cfg.qk_rope_head_dim}")
+        if not 0 <= vcfg.image_token_id < int(cfg.vocab_size):
+            why.append(f"image placeholder {vcfg.image_token_id} outside the vocabulary")
+        if why:
+            raise ValueError(f"{folder}: not this language model's tower: " + "; ".join(why))
+        return vcfg
+
+    def tower_of(vcfg):
+        return load_tower(folder, device=device)
+    return tower_of, config_of

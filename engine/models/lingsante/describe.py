@@ -14,7 +14,9 @@ file, no engine and no serving module.
     CAPS, PREFILL_TOK_S                what the generic serving object reads (path.md Part 2)
     KERNELS                            the device's kernel groups, by op
     FAMILY, serve(a, ctx), manifest()  the record the generic serving object takes (engine/methods/serving/build.py),
-                                       the registry's builder over it, the fingerprint's modules (MODULES)
+                                       the registry's builder over it, the fingerprint's modules (MODULES); the
+                                       record's `vision` is lingsante/vision.py `serve_hooks` (round 4 V7): the
+                                       tower from the pack's vision/ folder, text only without one
 
 The forward, two sites a layer (the plain pre-norm shape): the embedding (`model.word_embeddings`, as stored), layer
 0's `input_layernorm` as the residual's begin; the attention site closed with the layer's `post_attention_layernorm`;
@@ -101,6 +103,7 @@ from engine.methods.serving import build
 from engine.methods.serving.loader import Loaded
 from engine.models.adapter import Capabilities
 from engine.models.lingsante import names as N
+from engine.models.lingsante import vision as LV
 
 #: the most rows a block takes (the row kernels' own limit, ANC = 33; the cut's default)
 BLOCK_ROWS = 32
@@ -188,6 +191,7 @@ MODEL_ID = "lingsante-3.1-air-vl"
 #: kernels it takes from other packages; tests/test_family_lingsante.py holds the list to the import closure
 MODULES = ("engine/models/lingsante/__init__.py", "engine/models/lingsante/config.py",
            "engine/models/lingsante/describe.py", "engine/models/lingsante/names.py",
+           "engine/models/lingsante/vision.py", "engine/methods/mm_layout.py",
            "engine/methods/ops/attn_mla.py", "engine/methods/ops/base.py", "engine/methods/ops/embed.py",
            "engine/methods/formats/exl3.py", "engine/models/lfm2_moe/kernels.py",
            "engine/methods/ops/head.py", "engine/methods/ops/image_rows.py", "engine/methods/ops/linear.py",
@@ -673,7 +677,7 @@ def manifest() -> Manifest:
 
 
 FAMILY = build.Family(label="LingSante-3.1-air-VL", model_id=MODEL_ID, caps=CAPS, manifest=manifest, load=N.load,
-                      describe=describe, prefill_tok_s=PREFILL_TOK_S,
+                      describe=describe, prefill_tok_s=PREFILL_TOK_S, vision=LV.serve_hooks,
                       weights_info={"format": "exl3", "kv_cache": "bf16 latents"})
 
 

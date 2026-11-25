@@ -246,8 +246,9 @@ GOLDEN_FP4 = {
     # plain stream's pre-site seam (ops/image_rows.py, ops/residual_add.py, passes/plan.py's pre_seam, engine/vision.py's
     # mrope_cos_sin), its latent attention reading staged rotary rows (a text sequence's bits unchanged); round 4 P4:
     # k_mla_full's query-tiled prompt program beside its row program and attn.mla's optional `chunk_launch` (MLA_TILE 0
-    # still the default), unreleased, every other family's holds
-    "bailing_hybrid": "28c42ef4fa3c58d38a3587a231acf381532c6649075be2e3f4de4aaa57636315",
+    # still the default), unreleased, every other family's holds; round 4 V7: the Family record's vision hooks bring
+    # lingsante/vision.py and engine/methods/mm_layout.py into its modules (the tower and the image context's layout)
+    "bailing_hybrid": "c54590c3e5620249cb00f8968644fa48deb93f2d486695269ab9bdbc7b08edd5",
 }
 #: adapters the refactor may move once (the coordinator's OK, 2026-10-22): Flint's knobs leave the shared
 #: table and its kernels take the generic launch option

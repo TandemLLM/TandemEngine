@@ -9,6 +9,14 @@ interface. It names no family: what differs between models is the `Family` recor
     kv          the length (a pending chain counted, nothing committed by a read), the window, the pages
     lane        None for slot 0, a side slot's tag: its row buffers are keyed (tag, rows), slot 0's by rows
 
+A request's images (`mm`, set by the server: engine/vision.py `MMContext` or a tower's own context with its `n`,
+`spans`, `embeds`, `pos3`, `axes`) go onto the state, where a description's image op reads them
+(engine/methods/ops/image_rows.py, `part.state.mm`). A pass at or past the prompt's rows gets none (its rows are
+text at index + `pos_delta`); a pass that starts inside the prompt and runs past it gets the context with those rows
+added as text at index + `pos_delta` (`_Covered`), so every prompt chunk of the request, a hidden forward after it
+and a later turn's rows included, lies inside the context it reads. A one-row pass inside the prompt is a prompt
+chunk, never a decode step (decode rows are text). A description without an image op refuses a pass with images.
+
 Pending work has two levels: a chain block whose commit waits (`forward_block`, landed by `rollback_to`,
 `trim_pending`, `settle` or the next pass) and the rows a parking op's commit left for the state's next pass
 (`Runtime.parked`; every pass takes them in). `settle()` lands both, so the sections a tier copies are the
@@ -26,6 +34,7 @@ import time
 
 import torch
 
+from engine.methods.ops.image_rows import ImageRows
 from engine.methods.passes.graphs import CAPTURE_ROWS, GraphCache
 from engine.methods.passes.stage import scratch_bytes
 from engine.methods.side_slot import ensure_rows, lane_drafter, side_slot_bytes
@@ -72,6 +81,20 @@ class _KV:
         return self._s.max_len
 
 
+class _Covered:
+    """A request's image context over rows [0, n), n past its prompt's `mm.n`: the prompt's rows as the context has
+    them, every row after them text at index + `delta` (the rotary a row after the prompt takes). The interface the
+    image op reads (`n`, `spans`, `embeds`, `pos3`, `axes`); the images are the context's own (encoded once)."""
+
+    def __init__(self, mm, n: int, delta: int):
+        self.base, self.n, self.spans, self.axes = mm, int(n), mm.spans, mm.axes
+        tail = torch.arange(int(mm.n), self.n, dtype=mm.pos3.dtype) + int(delta)
+        self.pos3 = torch.cat([mm.pos3, tail.view(1, -1).expand(3, -1)], dim=1)
+
+    def embeds(self, j: int) -> torch.Tensor:
+        return self.base.embeds(j)
+
+
 class Serving:
     """A description's runtime with one state, in the server's engine interface."""
 
@@ -87,7 +110,8 @@ class Serving:
         self.loaded = None                  # what the family's loader returned (the memory split's weights)
         self.picks = None
         self.tap = None
-        self.mm = None                      # text only: a forward with an image raises
+        self._mm = None                     # the request's images (`mm`), onto the state a pass at a time
+        self._images = any(isinstance(op, ImageRows) for op in rt.model.ops())   # the description reads them
         self.commit_ms = 0.0
         self.captured = False
         self.plain_captured = False
@@ -104,6 +128,16 @@ class Serving:
                              "in its Family record: the draft prices need one class a round")
 
     # ------------------------------------------------------------------ the loop's verbs
+    @property
+    def mm(self):
+        """The request's images as the server set them (None: text)."""
+        return self._mm
+
+    @mm.setter
+    def mm(self, mm) -> None:
+        self._mm = mm
+        self.st.mm = mm
+
     @property
     def pos_delta(self) -> int:
         return int(getattr(self.st, "delta", 0))
@@ -124,8 +158,8 @@ class Serving:
     def forward(self, ids, start: int, last_only: bool = True, prompt: bool = False) -> torch.Tensor:
         """Rows `ids` at positions start..: one row past the start a decode step, anything else the prompt pass
         (in the model's chunks from the call's first row); `prompt`: the rows are a prompt's, so one row is a
-        one-row chunk. The last row's logits [1, 1, vocab] fp32."""
-        if self.mm is not None:
+        one-row chunk, as is one row inside a prompt with images. The last row's logits [1, 1, vocab] fp32."""
+        if self._mm is not None and not self._images:
             raise ValueError(f"{self.family.label} is served text only: no image rows")
         self._settle_chain()
         ids = (ids if torch.is_tensor(ids) else torch.tensor(ids)).view(-1)
@@ -133,6 +167,8 @@ class Serving:
         T = ids.numel()
         self._ensure(start + T)
         self.graph_set.used()
+        if self._cover(int(start), T) is not None:
+            prompt = True
         if T == 1 and start > 0 and not prompt:
             n0 = self._captures()
             rb = self.fn.decode(int(ids[0]), self.st, key=self._key(1), graphs=self.gc)
@@ -337,6 +373,18 @@ class Serving:
 
     def _ensure(self, rows: int) -> None:
         ensure_rows(self.st.pages, int(rows) + CAPTURE_ROWS, self.max_len, floor=self._floor)
+
+    def _cover(self, start: int, T: int):
+        """The image context of a pass over rows [start, start + T) onto the state: None at or past the prompt (text
+        rows), the context itself inside it, `_Covered` when the pass runs past it. Returns what the state holds."""
+        mm = self._mm
+        if mm is None or start >= int(mm.n):
+            self.st.mm = None
+        elif start + T <= int(mm.n):
+            self.st.mm = mm
+        else:
+            self.st.mm = _Covered(mm, start + T, self.pos_delta)
+        return self.st.mm
 
     def _at(self, start: int) -> None:
         if int(start) != self.st.length:

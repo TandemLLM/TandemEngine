@@ -7,8 +7,10 @@
     Family(...)                           the family's data: its name, capabilities, manifest, loader, description
     build(family, path, max_len, ...)     the weights, the runtime, slot 0's `Serving`, the load-time self-check at
                                           every width -> (srv, info)
-    serve(a, ctx, family)                 the server's builder: tokenizer, `build`, the state store's entry cap, the
-                                          lookup drafter when the self-check passed -> the dict `_load` reads
+    serve(a, ctx, family)                 the server's builder: tokenizer, `build`, the family's vision tower through
+                                          the server's `ctx.vision` (when its record names one), the state store's
+                                          entry cap, the lookup drafter when the self-check passed -> the dict `_load`
+                                          reads
     lookup_drafter(srv, family, path, corpus, log)
                                           the lookup cut by StairCut over the shared tree drafter, its prices from
                                           ops/prices/<model_id>/<profile>.<device>.json (none: learnt online)
@@ -56,6 +58,8 @@ class Family:
     lane_graph_bytes: int = 0               # a side slot's graph pools, an estimate until measured
     price_class: Callable | None = None     # (n, cap) -> class; None: from the ops' context classes
     head: Callable | None = None            # (srv) -> (name, draft head); None: no draft head (the lookup alone)
+    vision: Callable | None = None          # (path, cfg, device) -> (tower_of, config_of), the server's `ctx.vision`
+                                            # hooks (config_of(path) None: no tower); None: text only
     weights_info: dict = field(default_factory=dict)   # format and KV cache words for /health
 
 
@@ -156,6 +160,12 @@ def serve(a, ctx, family: Family) -> dict:
         tok = AutoTokenizer.from_pretrained(a.model)
     srv, info = build(family, a.model, a.max_len, tok, mark=ctx.mark, log=ctx.log, kv_pool=open_pool(a, ctx),
                       arch_side_slots=_arch_side_slots(a.model))
+    if family.vision is not None and getattr(ctx, "vision", None) is not None:
+        # the server's own loader (`_load_vision`: --vision, the processor, the embedding cache, the warm-up) over
+        # the family's tower; the tower's own `context` keeps its image requests on slot 0
+        tower_of, config_of = family.vision(a.model, srv.cfg, info["device"])
+        ctx.vision(a.model, tower_of, config_of)
+        ctx.mark("vision")
     if family.store_entry_gb is not None and getattr(a, "store_entry_gb", None) == SERVER_STORE_ENTRY_GB:
         a.store_entry_gb = float(family.store_entry_gb)
         ctx.log(f"[server] {family.label}: state store entries up to {a.store_entry_gb:g} GiB")
