@@ -16,6 +16,11 @@ heads they do not). Projections plain bf16 (the device: Hy4-flash's `gemv`), the
                counts, latent rows) the eager commit's twin, captured and replayed; a commit replayed after an
                eager verify of its key; drafted rounds equal plain with every commit captured; and its mutation
                (K9m: the records by the pass's own tensors, as with the knob off) is caught
+  K10          design point 12.2's K8 follow-up, live with MLA "split" (a context class a verify graph): one state, two
+               verify graphs on one row-buffer key (a short prompt's class, then a long one's), the older replayed and
+               committed: its state and the next step the eager twin's. Run on the env's description (the knob as
+               set: off, the commit reads the records the last capture bound) and on K9's (captured). Needs
+               LINGSANTE_TEST_MLA=split and LINGSANTE_TEST_ML of at least K10_LONG + 64
 
 Every K check is torch.equal on logits rows, sections and counts. Skipped without a CUDA device that builds
 fn_kernels inline. Run: python tests/test_lingsante_device.py
@@ -73,6 +78,8 @@ PROMPT_N = int(os.environ.get("LINGSANTE_TEST_PROMPT", "24"))
 STEPS = 32
 #: written before the first device run (ling3-serve/wp12/rules.md)
 RULES = {"p3_worst": 5e-2, "p3_median": 1e-2, "p3_state": 5e-2}
+#: K10's long prompt: past 4 x 512 keys, the split kernel's second class (tools/k_mla_full `classes`)
+K10_LONG = 2100
 #: K6's path lengths (the longest a block holds is BLOCK_ROWS); a decode step where 0
 K6_PATHS = [1, 32, 3, 0, 5, 8, 2, 16, 1, 0, 4, 7, 32, 1, 2, 3, 6, 9, 12, 0, 1, 5, 2]
 
@@ -468,6 +475,13 @@ def _whole(st) -> dict:
     return out
 
 
+def _live(st) -> dict:
+    """`_whole` with the views' rows below the length only (rows past it are never read; a reset leaves them)."""
+    out = {k: v for k, v in _whole(st).items() if not k.startswith("v:")}
+    out.update({f"v:{k}": t.narrow(ax, 0, st.length).clone() for k, t, ax in st.views()})
+    return out
+
+
 #: K9's commits: (tokens' offsets, parents, path); a chain kept whole, a prefix, one row, a tree's moved path
 K9_COMMITS = [(list(range(7)), _chain(7), list(range(5))), (list(range(32)), _chain(32), list(range(32))),
               ([0, 1, 9], [-1, 0, 1], [0]), ([0, 9, 1, 2], [-1, 0, 0, 2], [0, 2, 3]),
@@ -581,6 +595,57 @@ def test_k9m_records_by_reference_are_caught():
             del op._records
     assert bad, "K9m: records by reference under a captured commit were not caught"
     return f"K9m caught: {bad[0]}"
+
+
+# ------------------------------------------------------------------ K10 (round 4 D1, design point 12.2)
+def _k10(rt) -> list:
+    """One state through three sequences (reset in place, as the serving object's restart): a short prompt and a
+    verify of 5 (its class's graph), a long prompt and a verify of 5 (the long class's graph, the same row-buffer
+    key), the short prompt again and a verify of 5 other tokens (the first graph replayed), each kept to 3. The
+    third against an eager twin: its state after the commit and the step after it."""
+    short, long_ = T[:24], _tokens(K10_LONG, seed=29)
+    gc = G.GraphCache()
+    bad = []
+    try:
+        b = rt.new_state(ML)
+        cls = []
+        for prompt, toks in ((short, REST[:5]), (long_, REST[5:10]), (short, REST[10:15])):
+            b.reset_inplace()
+            rt.prompt(b, prompt, head="none")
+            rt.verify(toks, _chain(5), b, graphs=gc)
+            cls.append({op.cls_key: op.ctx_class(b.length + 5, b.cap) for op in rt.classed})
+            rt.commit(b, [0, 1, 2], graphs=gc)
+        a = rt.new_state(ML)
+        rt.prompt(a, short, head="none")
+        rt.verify(REST[10:15], _chain(5), a)
+        rt.commit(a, [0, 1, 2])
+        d = _diff_secs(_live(a), _live(b))
+        if d:
+            bad.append(f"after the replayed verify's commit: {d[:4]}")
+        ra = rt.decode(REST[13], a)["logits"][0].clone()
+        a.length += 1
+        rb_ = rt.decode(REST[13], b)["logits"][0].clone()
+        b.length += 1
+        if not torch.equal(ra, rb_):
+            bad.append("the step after it")
+        verify_graphs = [k for k in gc.graphs if k[0] != "commit" and not k[5] and k[2] == 5]
+        if len(verify_graphs) < 2:
+            bad.append(f"K10 did not reach two verify graphs on one key (classes {cls}, {len(verify_graphs)} graphs)")
+    finally:
+        gc.drop()
+    return bad
+
+
+def test_k10_two_verify_graphs_on_one_key():
+    _need()
+    if MLA != "split" or ML < K10_LONG + 64:
+        raise unittest.SkipTest(f"K10 needs LINGSANTE_TEST_MLA=split and LINGSANTE_TEST_ML >= {K10_LONG + 64}")
+    _, _, rt = models()
+    got = {"env (COMMIT_GRAPH %s)" % COMMIT: _k10(rt), "captured (K9's)": _k10(captured())}
+    msg = "; ".join(f"{k}: {'equal' if not v else v[0]}" for k, v in got.items())
+    print("    K10", msg)
+    assert not any(got.values()), msg
+    return msg
 
 
 def test_drop_parked_then_a_capture():
