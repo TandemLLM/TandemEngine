@@ -249,8 +249,8 @@ GOLDEN_FP4 = {
     # still the default), unreleased, every other family's holds; round 4 V7: the Family record's vision hooks bring
     # lingsante/vision.py and engine/methods/mm_layout.py into its modules (the tower and the image context's layout);
     # ENG-607 round 4 D4b: `Runtime.verify_multi` stages each lane into a row-buffer key handed in (its lone call's;
-    # without keys the pass's own, as before)
-    "bailing_hybrid": "c897a60194b2744cf6c6e67d29577c818498d7b84f3502b49918e2a4447c48fe",
+    # without keys the pass's own, as before), and LingSante's JOINT knob (False: lanes take turns, still the default)
+    "bailing_hybrid": "51f64b946f931c975916583cd84067f1bbcc27f43f3d1034e5b4a34d06a7eff1",
 }
 #: adapters the refactor may move once (the coordinator's OK, 2026-10-22): Flint's knobs leave the shared
 #: table and its kernels take the generic launch option

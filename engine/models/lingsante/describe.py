@@ -11,7 +11,8 @@ file, no engine and no serving module.
                                        plain tensors: KDA's q, k and v projections and convolutions joined in that
                                        order, each MoE layer's experts as one plain bank (`w13` [E, 2I, H] gate rows
                                        first, `w2` [E, H, I]); `dtype`: every floating tensor cast to it (fp32: exact)
-    CAPS, PREFILL_TOK_S                what the generic serving object reads (path.md Part 2)
+    CAPS, PREFILL_TOK_S                what the generic serving object reads (path.md Part 2); JOINT: the joint pass
+                                       declared (round 4 D4b), off until its device proof
     KERNELS                            the device's kernel groups, by op
     FAMILY, serve(a, ctx), manifest()  the record the generic serving object takes (engine/methods/serving/build.py),
                                        the registry's builder over it, the fingerprint's modules (MODULES); the
@@ -154,8 +155,13 @@ DENSE_K = (2, 3, 4, 5, 6, 7, 8, 15, 25, 35)
 #: bf16(silu(min(g, g*))) == min(bf16(silu(g)), L) for every bf16 g
 GATE_LIMITS = {4.0: 4.0625, 5.0: 5.03125, 7.0: 7.0}
 
-CAPS = Capabilities(caches=True, side_slots=True, anchor_grid=CHUNK_ROWS, shadow=False, joint_verify=False,
-                    side_lane=False, joint_plain=False, conductor={"notes": False}, chat_first=False, head_mark=False,
+#: the joint pass (ENG-607 round 4 D4b): the decoding lanes' blocks in one pass over the generic object
+#: (engine/methods/serving/serving.py `JointServing`, `Runtime.verify_multi`), a plain step joined as a one-row block
+#: (`joint_plain`); each lane's rows its lone call's (EQ). False: lanes take turns. It moves to True only after window
+#: E's device proof (ling3-serve/round4/D4b/device-todo.txt); it moves no bit
+JOINT = False
+CAPS = Capabilities(caches=True, side_slots=True, anchor_grid=CHUNK_ROWS, shadow=False, joint_verify=JOINT,
+                    side_lane=False, joint_plain=JOINT, conductor={"notes": False}, chat_first=False, head_mark=False,
                     prompt_rows=False, reread_end=False)
 #: the measured prompt rate: a warm, cold 32,768-token prompt through the server (ENG-601 WP15 rules R1, 2026-11-24, the
 #: 4.05 pack on the DGX Spark, 2,048-row chunks, round 4 P1's grouped experts: 30.81 and 30.88 s; the script path
