@@ -124,7 +124,11 @@ FAMILY = family()
 
 
 def _srv(rt=None, max_len: int = ML, fam=None, lane=None) -> Serving:
-    return Serving(_rt() if rt is None else rt, max_len, FAMILY if fam is None else fam, CFG, lane)
+    """The object the family's record builds (`serving_class`: `JointServing` when its capabilities declare the joint
+    pass, as a family whose JOINT knob is on)."""
+    from engine.methods.serving.serving import serving_class
+    fam = FAMILY if fam is None else fam
+    return serving_class(fam)(_rt() if rt is None else rt, max_len, fam, CFG, lane)
 
 
 def _skip(why: str):
@@ -920,7 +924,7 @@ def test_t11_the_build_refuses_what_the_object_does_not_hold():
     """D55: a declared capability the runtime or the registry contradicts stops the start, naming it."""
     import dataclasses
     rt = _rt()
-    cases = {"joint_plain": dict(joint_plain=True),
+    cases = {"joint_plain": dict(joint_verify=False, joint_plain=True),
              "side_lane": dict(side_lane=True), "reread_end": dict(reread_end=True),
              "anchor_grid": dict(anchor_grid=Q.CFG.chunk_rows * 2)}
     for word, kw in cases.items():
@@ -940,7 +944,8 @@ def test_t11_the_build_refuses_what_the_object_does_not_hold():
     else:
         raise AssertionError("a registry spec without side slots: accepted")
     try:
-        B.build(family(caps=dataclasses.replace(CAPS, joint_plain=True)), "/nonexistent", ML, check=False, log=None)
+        B.build(family(caps=dataclasses.replace(CAPS, joint_verify=False, joint_plain=True)), "/nonexistent", ML,
+                check=False, log=None)
     except ValueError as e:
         assert "joint_plain" in str(e)
     else:
@@ -958,7 +963,9 @@ def test_t11_the_build_refuses_what_the_object_does_not_hold():
     real = sys.modules["engine.methods.serving.serving"].Serving
     sys.modules["engine.methods.serving.serving"].Serving = Joint
     try:
-        B.build(FAMILY, "/nonexistent", ML, check=False, log=None)
+        # a record without the joint pass (whatever the family's knob): `Serving`, here the stand-in
+        B.build(family(caps=dataclasses.replace(CAPS, joint_verify=False, joint_plain=False)), "/nonexistent", ML,
+                check=False, log=None)
     except ValueError as e:
         assert "present: forward_tree_multi" in str(e), e
     else:
