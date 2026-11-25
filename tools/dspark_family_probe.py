@@ -201,6 +201,18 @@ def summarize(rounds_by_class: dict, price=None, ctx_ms=None, draft_ms=None) -> 
     return out
 
 
+def round_context_ms(rounds_by_class: dict, ctx_ms: dict) -> float | None:
+    """The context part of rule.md 2's draft_ms: the median over the scored rounds of context_ms[m], m the rows the
+    round adds (the previous round's tokens, 0 for a class's first round), as `summarize` composes it."""
+    got = []
+    for rounds in rounds_by_class.values():
+        prev = 0
+        for r in rounds:
+            got.append(ctx_ms[min(prev, max(ctx_ms))])
+            prev = r[3]
+    return statistics.median(got) if got else None
+
+
 # ------------------------------------------------------------------ the verdict (rule.md section 3 and 4)
 def verdict(rec: dict) -> dict:
     why, flags = [], []
@@ -215,24 +227,35 @@ def verdict(rec: dict) -> dict:
             continue
         head = ARMS[name][1]
         model = RULE["draft_ms_model"][head]
+        priced = rec.get("prices") is not None
         dms = a.get("draft_ms")
-        timed = dms is not None and model / RULE["x"] <= dms <= model * RULE["x"] and rec.get("prices") is not None
-        if dms is not None and not timed and rec.get("prices") is not None:
-            flags.append(f"{name}: draft_ms {dms:.2f} outside 1/1.5 .. 1.5x of {model} ms: tok/s clause needs "
-                         "verification (time the draft's parts)")
+        # rule.md 2: draft_ms counts the context rows a round adds (fc, K and V) plus the block pass, head, Markov
+        # and confidence; the record keeps the propose() part and the round's context part apart
+        round_ms = None if dms is None else dms + a["context_round_ms"]
+        in_window = round_ms is not None and model / RULE["x"] <= round_ms <= model * RULE["x"]
+        timed = priced and in_window
+        if priced and round_ms is not None and not in_window:
+            flags.append(f"{name}: draft_ms {round_ms:.2f} (propose {dms:.2f} + context {a['context_round_ms']:.2f}) "
+                         f"outside 1/1.5 .. 1.5x of {model} ms: the tok/s clause needs verification and passes "
+                         "nothing (time the draft's parts); the mean clause decides alone")
         means = {c: a["cuts"]["none"][c]["mean"] for c in CLASSES if a["cuts"]["none"].get(c, {}).get("mean")}
-        for c, m in means.items():
-            if m > RULE["card_max"] or (c == "prose" and m > RULE["prose_flag"]):
-                flags.append(f"{name} {c}: mean {m} needs verification (above the card)")
-        mean_pass = any(m >= RULE["mean"] for m in means.values())
+        above = {c for c, m in means.items() if m > RULE["card_max"] or (c == "prose" and m > RULE["prose_flag"])}
+        for c in sorted(above):
+            flags.append(f"{name} {c}: mean {means[c]} needs verification (above the card)")
+        # a mean above the card passes nothing before the hand check (rule.md 4)
+        mean_pass = any(m >= RULE["mean"] for c, m in means.items() if c not in above)
         best_ratio = None
         if timed:
             rs = [(cls, cut, v["ratio"]) for cut, by in a["cuts"].items() for cls, v in by.items()
                   if v.get("ratio") is not None]
             best_ratio = max(rs, key=lambda x: x[2]) if rs else None
         ratio_pass = best_ratio is not None and best_ratio[2] >= RULE["ratio"]
-        arms[name] = {"pass": bool(mean_pass or ratio_pass), "means": means, "best_ratio": best_ratio,
-                      "tok_s_decided": bool(timed)}
+        needs = not (mean_pass or ratio_pass) and any(means[c] >= RULE["mean"] for c in above)
+        # decided: the tok/s clause was judged (inside the window) or passes nothing (outside it); undecided only
+        # without a price file or without a draft time
+        arms[name] = {"pass": bool(mean_pass or ratio_pass), "needs_verification": bool(needs), "means": means,
+                      "best_ratio": best_ratio, "draft_round_ms": round_ms,
+                      "tok_s_decided": bool(priced and round_ms is not None)}
     if not arms:
         return {"verdict": "VOID", "why": ["no arm ran"], "arms": {}, "flags": flags}
     best = max(arms, key=lambda n: max(arms[n]["means"].values(), default=0.0))
@@ -249,6 +272,13 @@ def verdict(rec: dict) -> dict:
         why.append(f"passing arms {passing}; D5c would take {pick}")
         return {"verdict": "PASS", "why": why, "arms": arms, "flags": flags, "best": best, "pick": pick}
     undecided = [n for n in arms if not arms[n]["tok_s_decided"]]
+    hand = [n for n in arms if arms[n]["needs_verification"]]
+    if hand:
+        return {"verdict": "NEEDS_VERIFICATION",
+                "why": [f"{hand} pass only by a mean above the card: check the scoring on 3 rounds by hand against "
+                        "the target's tokens before it passes anything (rule.md 4)"]
+                + ([f"the tok/s clause is not decided for {undecided}"] if undecided else []),
+                "arms": arms, "flags": flags, "best": best}
     if undecided:
         return {"verdict": "UNDECIDED", "why": [f"no arm passes by its mean and the tok/s clause is not decided for "
                                                 f"{undecided}"], "arms": arms, "flags": flags, "best": best}
@@ -377,6 +407,8 @@ def run(family, path: str, draft: str, prompts: list, gen: int = 256, max_len: i
     for name in ARMS:
         dms = rec["draft_ms"][name]
         rec["arms"][name] = {"convention": ARMS[name][0], "embed_head": ARMS[name][1], "draft_ms": dms,
+                             "context_round_ms": (round_context_ms(rounds[name][CUTS[0]], ctx_ms)
+                                                  if dms is not None else None),
                              "cuts": {(cut[0] if cut[1] is None else f"{cut[0]}@{cut[1]}"):
                                       summarize(rounds[name][cut], price if dms is not None else None, ctx_ms, dms)
                                       for cut in CUTS}}

@@ -277,10 +277,10 @@ def test_the_rounds_and_the_cuts():
 
 
 # ------------------------------------------------------------------ 5
-def _rec(means: dict, ratio=None, dms=14.0, z=1.0, taps=True, prices=True):
+def _rec(means: dict, ratio=None, dms=14.0, z=1.0, taps=True, prices=True, ctx=0.0):
     def by(m):
         return {c: {"mean": m[c], "ratio": ratio} for c in PR.CLASSES}
-    arms = {n: {"draft_ms": dms if n in ("A1", "A3") else dms * 11.4 / 14.1,
+    arms = {n: {"draft_ms": dms if n in ("A1", "A3") else dms * 11.4 / 14.1, "context_round_ms": ctx,
                 "cuts": {"none": by(means), "first@0.5": by(means)}} for n in PR.ARMS}
     return {"self_check_ok": True, "taps_check": {"equal": taps}, "prices": {} if prices else None, "arms": arms,
             "controls": {"Z": {n: {c: {"mean": z} for c in PR.CLASSES} for n in PR.ARMS}}}
@@ -294,12 +294,24 @@ def test_the_verdict():
     assert v["verdict"] == "FAIL" and "dropped" in v["why"][-1]
     assert PR.verdict(_rec(low, ratio=1.1, taps=False))["verdict"] == "VOID"
     assert PR.verdict(_rec(low, z=3.0))["verdict"] == "VOID"
+    # draft time outside its window: the tok/s clause passes nothing and the mean clause decides alone (rule.md 4)
     u = PR.verdict(_rec(low, ratio=2.0, dms=30.0))
-    assert u["verdict"] == "UNDECIDED" and any("needs verification" in f for f in u["flags"])
+    assert u["verdict"] == "FAIL" and any("needs verification" in f for f in u["flags"])
+    assert all(a["tok_s_decided"] and a["best_ratio"] is None and not a["pass"] for a in u["arms"].values())
     assert PR.verdict(_rec({"prose": 2.0, "code": 4.5, "tool": 3.0}, dms=30.0))["verdict"] == "PASS"
     assert PR.verdict(_rec(low, ratio=2.0, prices=False))["verdict"] == "UNDECIDED"   # no price file: not a miss
+    # the window is on rule.md 2's draft_ms: propose() plus the context rows the round adds
+    assert PR.verdict(_rec(low, ratio=2.0, dms=14.0, ctx=1.0))["verdict"] == "PASS"
+    c = PR.verdict(_rec(low, ratio=2.0, dms=14.0, ctx=8.0))                           # 22.0 and 19.3 ms
+    assert c["verdict"] == "FAIL" and len([x for x in c["flags"] if "outside" in x]) == 4
+    assert c["arms"]["A1"]["draft_round_ms"] == 22.0
+    # a mean above the card passes nothing before the hand check
     f = PR.verdict(_rec({"prose": 6.0, "code": 7.0, "tool": 3.0}))
-    assert f["verdict"] == "PASS" and len([x for x in f["flags"] if "above the card" in x]) == 8
+    assert f["verdict"] == "NEEDS_VERIFICATION" and len([x for x in f["flags"] if "above the card" in x]) == 8
+    assert all(not a["pass"] and a["needs_verification"] for a in f["arms"].values())
+    g = PR.verdict(_rec({"prose": 6.0, "code": 4.5, "tool": 3.0}))                    # code 4.5 passes, unflagged
+    assert g["verdict"] == "PASS" and len([x for x in g["flags"] if "above the card" in x]) == 4
+    assert PR.verdict(_rec({"prose": 6.0, "code": 3.0, "tool": 3.0}, ratio=1.2))["verdict"] == "PASS"
     assert PR.verdict({"self_check_ok": False})["verdict"] == "VOID"
 
 
@@ -324,7 +336,8 @@ def test_the_whole_run():
         assert set(rec["controls"]["Z"]) == set(PR.ARMS) and set(rec["controls"]["L"]) == set(PR.CLASSES)
         assert set(rec["draft_parts_ms"]) == set(PR.ARMS) and \
             all(set(v) == {"block", "head", "markov_conf"} for v in rec["draft_parts_ms"].values())
-        assert rec["verdict"]["verdict"] in ("PASS", "FAIL", "VOID", "UNDECIDED")
+        assert rec["verdict"]["verdict"] in ("PASS", "FAIL", "VOID", "UNDECIDED", "NEEDS_VERIFICATION")
+        assert all(a["context_round_ms"] is not None and a["context_round_ms"] >= 0 for a in rec["arms"].values())
         lim = rec["limits"]
         assert lim["graphs"] is False and lim["taps"] == ["in0", "in1", "in2", "in3"] and lim["block"] == 8
         strip = lambda r: {k: v for k, v in r.items()
