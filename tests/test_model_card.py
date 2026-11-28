@@ -93,6 +93,16 @@ def test_the_super_vl_card_reads_images_with_the_tower_loaded():
     return "the three Super VL packs: vision with the tower; Bolt: none"
 
 
+def test_the_hy4_flash_card_reads_images_with_the_tower_loaded():
+    """Hy4-flash's EXL3 packs carry the 27-layer `model.vit.*` tower; `/v1/models` reports `vision: true`
+    when `--vision on` loaded the tower and `false` when `--vision off` skipped it."""
+    for pack in ("hy4-3.56", "hy4-3.08"):
+        c = model_card.card(_facts(pack=pack))
+        assert c["model"] == "hy4-flash" and c["capabilities"]["vision"] is True, c
+        assert model_card.card(_facts(pack=pack, vision=False))["capabilities"]["vision"] is False
+    return "both Hy4-flash packs: vision with the tower, false without"
+
+
 def test_every_weight_profile_has_its_card():
     """OPS-224: the Flint profiles served without a card.json, so `/v1/models` said no thinking and
     the identity note named the default model. Every weight profile (ops/profiles/<name>.env) is

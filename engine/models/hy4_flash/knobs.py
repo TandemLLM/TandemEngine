@@ -20,6 +20,9 @@ KNOBS: dict[str, tuple] = {
     'HY4_ROW_TORCH': ('0', 'engine/models/hy4_flash/serving.py'),
     # the DFly2 draft layers (1) or plain decode only (0)
     'HY4_DFLY': ('1', 'engine/models/hy4_flash/serving.py'),
+    # standalone external DFly2 draft model path / HF repo (e.g. AngelSlim/Hy4-flash-DFly2-B6 or EXL3 quant),
+    # overriding the checkpoint's embedded dfly_layers.* when non-empty
+    'HY4_DFLY_MODEL': ('', 'engine/models/hy4_flash/serving.py'),
     # a drafted round as a tree: the cut may keep the draft layers' second token at a depth as a leaf beside the
     # chain (1), or the chain alone (0)
     'HY4_DFLY_SIBLINGS': ('0', 'engine/models/hy4_flash/serving.py'),
@@ -38,4 +41,31 @@ KNOBS: dict[str, tuple] = {
     # first token after 4.9 to 6.6 s against 13.3 to 13.7 s, the cache tiers equal to a cold read, chat2048 KL 0.1015
     # against 0.1009. 0: the pass before, kept as the way back
     'HY4_PREFILL_V2': ('1', 'engine/models/hy4_flash/serving.py'),
+    # SPD-345: a verify block's grouped experts on the staged kernels (1: every pair's rows rotated once and streamed
+    # beside the tiles, the groups table from one 1024-thread block; the grouped kernels' bits), or the grouped kernels
+    # rotating a group's rows in each CTA (0, the path before)
+    'HY4_MOE_AS': ('1', 'engine/models/hy4_flash/engine.py'),
+    # SPD-345: a hyper-connection in one launch from this many rows (the three launches' statements in one program,
+    # their bits); 0: always the three launches
+    'HY4_HC_FUSED_MIN': ('16', 'engine/models/hy4_flash/kernels.py'),
+    # SPD-345: the DFly2 head on the row kernels (1: norms, rotary, softmax and attention on the row kernels, the
+    # projections on dense_rows, the experts grouped; a packed round of any width drafts each lane's lone tokens), or
+    # the torch arithmetic before (0). The draft's bits are its own either way; the target's verify decides the text
+    'HY4_DFLY_FUSED': ('1', 'engine/models/hy4_flash/dfly.py'),
+    # SPD-347: the fixed-order prompt pass without host reads or copies (1: the rotary once a chunk, the read lists'
+    # bounds from the host's positions, the rotary and norms in place, the indexer's scores with the rows on the tile
+    # axis, the Engram rows' packed words to the device and decoded there; the same bits), or the pass before (0)
+    'HY4_PREFILL_FAST': ('1', 'engine/models/hy4_flash/engine.py'),
+    # SPD-347: a prefill burst's prompts in one pass (engine/models/hy4_flash/joint_prefill.py: each MoE layer's
+    # routed experts once over every prompt's rows, each prompt's bits its own prefill's), or each prompt alone (0)
+    'HY4_JOINT_PREFILL': ('1', 'engine/models/hy4_flash/joint_prefill.py'),
+    # SPD-349: a joint verify pass on the joint row pass (1: every lane's rows through each layer at once, each row
+    # reading its own lane's committed rows by address; a row's bits its lone pass's), or the per-lane pass (0)
+    'HY4_ATTN_MULTI': ('1', 'engine/models/hy4_flash/engine.py'),
+    # SPD-349: the joint row pass as CUDA graphs, one a padded row count (4 to 64) and form, captured at a key's first
+    # pass the round runner allows (1), or launched one by one (0); the same bits
+    'HY4_JOINT_GRAPH': ('1', 'engine/models/hy4_flash/engine.py'),
+    # SPD-349: a packed DFly2 round (several lanes' drafts in one pass) from its CUDA graph, one a set of heads (1), or
+    # launched one by one (0); the same bits
+    'HY4_PACK_GRAPH': ('1', 'engine/models/hy4_flash/dfly.py'),
 }

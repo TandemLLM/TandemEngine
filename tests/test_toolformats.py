@@ -309,6 +309,102 @@ def test_a_schema_the_calls_cannot_read_is_a_400():
             f"{len(served)} odd shapes served as before; of two copies of a name, the last is read")
 
 
+def test_large_tool_call_streaming_advances_close_scan_monotonically():
+    """`ToolCallBuffer.feed` scans for `</tool_call>` from `_close_scan` (`O(1)` per token on multi-KB tool calls),
+    advances `_close_scan` monotonically while the block is open, handles split `</tool_call>` tags across every
+    offset and multiple calls in one chunk, and resets `_close_scan` on close, `cut()`, `drop_open()`, `flush()` and
+    `finish()`."""
+    from server.api.toolcall import CLOSE
+    big_body = "\n".join(f"line {i}: x < y && a[{i}] = '<tag>{i}</tag>';" for i in range(400))
+    big_args = {"path": "/tmp/big_module.js", "content": big_body, "n": 42}
+
+    def run_stream(fmt, text: str, size: int):
+        b = ToolCallBuffer(names=["write_file"], types=TYPES, fmt=fmt)
+        rw = fmt.stream_rewriter()
+        content, arg_stream, scans = "", {}, []
+        prev_scan = 0
+        for i in range(0, len(text), size):
+            piece = text[i:i + size]
+            was_open = b._open
+            content += "".join(b.feed(rw.feed(piece) if rw is not None else piece))
+            for d in b.drain_deltas():
+                idx = d["index"]
+                fn = d["function"]
+                if "name" in fn:
+                    arg_stream[idx] = [fn["name"], fn.get("arguments", "")]
+                else:
+                    arg_stream[idx][1] += fn.get("arguments", "")
+            if b._open:
+                want_scan = max(0, len(b._buf) - len(CLOSE) + 1)
+                assert b._close_scan == want_scan, (fmt.name, size, i, b._close_scan, want_scan)
+                if was_open:
+                    assert b._close_scan >= prev_scan, (fmt.name, size, i, prev_scan, b._close_scan)
+                prev_scan = b._close_scan
+                scans.append(b._close_scan)
+            else:
+                assert b._close_scan == 0, (fmt.name, size, i, b._close_scan)
+                prev_scan = 0
+        if rw is not None:
+            content += "".join(b.feed(rw.finish(eos=True)))
+        left, tail_deltas = b.finish(eos=True)
+        for d in tail_deltas:
+            arg_stream[d["index"]] = [d["function"]["name"], d["function"]["arguments"]]
+        assert b._close_scan == 0
+        calls = [(c["function"]["name"], json.loads(c["function"]["arguments"])) for c in b.calls]
+        streamed = [(v[0], json.loads(v[1])) for _, v in sorted(arg_stream.items())]
+        return calls, streamed, content + left, scans
+
+    fmts = _formats()
+    xml_fmt = fmts["xml"]
+    xml_text = "Updating file.\n" + xml_fmt.render("write_file", big_args) + "\nAll done."
+    ref_calls, ref_streamed, ref_content, _ = run_stream(xml_fmt, xml_text, len(xml_text))
+    assert ref_calls == [("write_file", big_args)] == ref_streamed
+    assert ref_content == "Updating file.\n\nAll done."
+    for size in (5, 37, 128):
+        calls, streamed, content, scans = run_stream(xml_fmt, xml_text, size)
+        assert calls == ref_calls and streamed == ref_streamed and content == ref_content, size
+        assert len(scans) > 50 and scans[-1] > 10_000 and scans == sorted(scans), (size, scans[:5], scans[-5:])
+
+    # Every split point across `</tool_call>` (after a near-miss `</tool_call` inside the value)
+    tricky_args = {"path": "/tmp/t.txt", "content": "prefix </tool_call not closed yet\n" + "z" * 200, "n": 1}
+    tricky = "Start:" + xml_fmt.render("write_file", tricky_args) + ":End"
+    close_at = tricky.rfind(CLOSE)
+    for k in range(1, len(CLOSE)):
+        b = ToolCallBuffer(names=["write_file"], types=TYPES, fmt="xml")
+        parts = [tricky[:80], tricky[80:close_at + k], tricky[close_at + k:]]
+        out = "".join("".join(b.feed(p)) for p in parts)
+        b.drain_deltas()
+        left, _ = b.finish(eos=True)
+        got = [(c["function"]["name"], json.loads(c["function"]["arguments"])) for c in b.calls]
+        assert got == [("write_file", tricky_args)] and out + left == "Start::End" and b._close_scan == 0, k
+
+    # Two calls in a single chunk, plus resets on cut(), drop_open() and flush()
+    two = (xml_fmt.render("write_file", {"path": "a", "content": "1", "n": 1}) + " mid "
+           + xml_fmt.render("write_file", {"path": "b", "content": "2", "n": 2}))
+    b2 = ToolCallBuffer(names=["write_file"], types=TYPES, fmt="xml")
+    mid = "".join(b2.feed(two))
+    left2, _ = b2.finish(eos=True)
+    assert [json.loads(c["function"]["arguments"])["path"] for c in b2.calls] == ["a", "b"]
+    assert mid + left2 == " mid " and b2._close_scan == 0
+
+    open_half = xml_fmt.render("write_file", big_args)[:-len(CLOSE)]
+    for action in ("cut", "drop_open", "flush", "finish_hold", "finish_live"):
+        b3 = ToolCallBuffer(names=["write_file"], types=TYPES, fmt="xml", hold=(action == "finish_hold"))
+        b3.feed(open_half[:500])
+        b3.feed(open_half[500:2500])
+        assert b3._open and b3._close_scan > 2000
+        if action == "cut":
+            b3.cut()
+        elif action == "drop_open":
+            assert b3.drop_open()
+        elif action == "flush":
+            b3.flush()
+        else:
+            b3.finish(eos=False)
+        assert not b3._open and b3._close_scan == 0, action
+    return f"multi-KB tool call streamed with monotonic _close_scan ({len(big_body)} chars), all {len(CLOSE) - 1} splits & resets exact"
+
+
 if __name__ == "__main__":
     from scriptmode import run
     run(globals())

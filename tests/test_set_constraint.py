@@ -144,7 +144,7 @@ def test_3_2_holds_3_1():
     assert _json("knobs.json")["version"] == E.EXT_API
     H = _load("fake_host")
     assert H.accepts("3.1") is None and E.accepts("3.1", E.EXT_API) is None, "a 3.1 extension starts"
-    assert H.accepts("3.4") and E.accepts("3.4", E.EXT_API), "a newer minor does not"
+    assert H.accepts("3.5") and E.accepts("3.5", E.EXT_API), "a newer minor does not"
     assert E.CONSTRAINT_KINDS == H.CONSTRAINT_KINDS and E.CONSTRAINT_SCOPES == H.CONSTRAINT_SCOPES
     assert c["fields"]["kind"] == " | ".join(E.CONSTRAINT_KINDS)
     return f"3.1's {len(json.dumps(old))} bytes held by 3.2; SP4, the act, the optional method added"

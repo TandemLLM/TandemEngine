@@ -1,7 +1,7 @@
 {
   "name": "engine-ext-v1",
-  "version": "3.3",
-  "about": "The in-process extension interface of a TandemLLM engine (ENG-429); version 2.0 since ENG-413 WP4 (changed_from_1), 3.0 since WP5 (changed_from_2, since_3_0), 3.2 adds SET_CONSTRAINT (since_3_2), 3.3 the supervisor field close_counts (since_3_3). Python, not HTTP. The engine owns it; TandemApp's conductor is its first extension. README.md says it in prose; fake_host.py is the reference host and fake_ext.py the smallest extension. A minor step adds a hook, an argument with a default, a host attribute, an event field or an act kind; a major step removes or renames one or changes a meaning.",
+  "version": "3.4",
+  "about": "The in-process extension interface of a TandemLLM engine (ENG-429); version 2.0 since ENG-413 WP4 (changed_from_1), 3.0 since WP5 (changed_from_2, since_3_0), 3.2 adds SET_CONSTRAINT (since_3_2), 3.3 the supervisor field close_counts (since_3_3), 3.4 the optional supervisor method sp1_needed (since_3_4). Python, not HTTP. The engine owns it; TandemApp's conductor is its first extension. README.md says it in prose; fake_host.py is the reference host and fake_ext.py the smallest extension. A minor step adds a hook, an argument with a default, a host attribute, an event field or an act kind; a major step removes or renames one or changes a meaning.",
   "discovery": {
     "env": "QSE_EXT",
     "default": "",
@@ -168,7 +168,8 @@
       {"name": "release_block", "args": ["inner"], "returns": "None", "headless": "None", "point": "SP3", "about": "a held block that does not parse released"},
       {"name": "note_repairs", "args": ["renamed"], "returns": "None", "headless": "None", "point": "SP3", "about": "the engine's repairs of a call's argument keys, for the journal"},
       {"name": "argloop_stopped", "args": ["verdict", "name"], "returns": "None", "headless": "None", "point": "SP3", "about": "the argument loop guard stopped a call of the tool name (verdict), for the journal"},
-      {"name": "constraint_outcomes", "args": ["outcomes"], "returns": "None", "headless": "None", "point": "SP4", "since": "3.2", "about": "what became of SP4's SET_CONSTRAINT acts, for the journal: one {kind, scope, strict, applied, why} each, in the order given (why: null when applied, else the refusal's reason)"}
+      {"name": "constraint_outcomes", "args": ["outcomes"], "returns": "None", "headless": "None", "point": "SP4", "since": "3.2", "about": "what became of SP4's SET_CONSTRAINT acts, for the journal: one {kind, scope, strict, applied, why} each, in the order given (why: null when applied, else the refusal's reason)"},
+      {"name": "sp1_needed", "args": ["reasoning_tokens", "stall", "share"], "returns": "bool", "headless": "true", "point": "SP1", "since": "3.4", "about": "whether SP1 needs to ask at_block after a verified block inside the reasoning (reasoning_tokens, stall and share as the block event carries them); false skips the round runner's SP1 gate and keeps draft pipelining live for that block. A supervisor without it answers true (SP1 asked after each block, as in 3.3)"}
     ],
     "fields": {
       "mode": {"type": "str", "headless": "on", "about": "read: shadow or on"},
@@ -304,6 +305,11 @@
     "why": "ENG-476: the plain step asks SP1 after each token, a drafted block after the block, so a close SP1 decides at a count the engine is not handed (D2's backstop) came up to a block less one token late",
     "supervisor": "the field close_counts (supervisor.fields): the counts at which at_block may close for the count alone",
     "additive": "a 3.2 extension starts on a 3.3 host and is served as before: its supervisor has no close_counts, the engine reads the headless empty value (compat/3.2/ext.json holds 3.2 as it was)"
+  },
+  "since_3_4": {
+    "why": "in chat mode the round runner gated every verified block inside <think> on SP1's HTTP-thread verdict, disabling QSE_RUNNER_PIPE=1 and QSE_RUNNER_BUSY_WORK=1 even when no cap, grey band or stall arm can fire",
+    "supervisor": "the optional method sp1_needed(reasoning_tokens, stall, share) -> bool at SP1 (supervisor.optional_methods, headless true): whether at_block needs to run after this block",
+    "additive": "a 3.3 (or 3.2) extension starts on a 3.4 host and is served as before: its supervisor has no sp1_needed, the engine reads the headless true value and asks SP1 after each block (compat/3.3/ext.json holds 3.3 as it was)"
   },
   "kept_interim": [
     {"what": "state['conductor'] and state['monitor'].policy handed to the --backends proxy", "where": "server/app.py start_proxy", "why": "the --backends proxy in the engine's process is TandemApp's own code (proxy.service, imported by the engine) and runs TandemApp's conductor as its harness; it leaves the engine with ENG-413 WP14 (routes and paths marked to leave go then, the owner's decision of 2026-11-13), so it does not become part of the interface", "until": "ENG-413 WP14"}

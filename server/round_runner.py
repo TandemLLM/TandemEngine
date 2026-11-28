@@ -414,14 +414,19 @@ class Runner:
     @staticmethod
     def _next_stop(t: Task) -> str | None:
         """SPD-249, after a block's `think.observe`: "budget" when the budget is spent (the forced close),
-        "sp1" when the supervisor watches this block inside the reasoning (`app._sp1`'s rule), else None."""
+        "sp1" when the supervisor watches this block inside the reasoning and needs SP1 (`sp1_needed`,
+        engine-ext-v1 3.4; `app._sp1`'s rule), else None."""
         th = t.think
         if th is None:
             return None
         if th.hit:
             return "budget"
-        if t.sup is not None and th.inside and getattr(t.sup, "watches_blocks", False):
-            return "sp1"
+        if (t.sup is not None and th.inside and not getattr(t.sup, "detached", False)
+                and getattr(t.sup, "watches_blocks", False)):
+            need = getattr(t.sup, "sp1_needed", None)
+            if need is None or (bool(need(th.n, th.reason, th.share))
+                                and not getattr(t.sup, "detached", False)):
+                return "sp1"
         return None
 
     def _after(self, t: Task) -> None:
@@ -1397,6 +1402,8 @@ class Runner:
         elif t.think is not None:
             t.think.observe(new)            # the slot loop looks at a block it goes on after
             t.next = self._next_stop(t)
+            if t.next is None and t.sup is not None and t.think.inside:
+                self.app._watch_sync(t.sup, t.think)
             self._after(t)
 
     def _tail_a(self, t: Task, tree, path, new) -> tuple:
@@ -1440,6 +1447,8 @@ class Runner:
         if end is None and t.think is not None:
             t.think.observe(new)
             t.next = self._next_stop(t)     # SPD-249: no draft ahead for a block that goes back or waits
+            if t.next is None and t.sup is not None and t.think.inside:
+                self.app._watch_sync(t.sup, t.think)
         return path, new, end
 
     def _tail_b(self, t: Task, path, new, end, committed: bool = False) -> None:
@@ -1495,9 +1504,11 @@ class Runner:
         if d is not None:
             d.observe([tok])
         stop_now = t.pstop is not None and t.pstop.observe([tok])
-        if t.think is not None and not stop_now and tok not in t.eos:
-            t.think.observe([tok])          # the slot loop's plain step: past a stop or an end token, not
+        if t.think is not None and not stop_now and tok not in t.eos and t.n_out < t.max_new and t.pos < eng.max_len - 1:
+            t.think.observe([tok])          # the slot loop's plain step: past a stop, length or end token, not
             t.next = self._next_stop(t)
+            if t.next is None and t.sup is not None and t.think.inside:
+                self.app._watch_sync(t.sup, t.think)
         t.push([tok])
         if stop_now:
             t.next = None

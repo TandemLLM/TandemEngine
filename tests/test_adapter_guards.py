@@ -233,7 +233,13 @@ GOLDEN_FP4 = {
     "flint": "b282e37d1f5d4acf22ba31b64e7f7056c408c453646ed11814b049398e0e0c8f",
     # Hy4-flash: a new family (its first golden), then the moves above; recomputed on hy4-m1's merge of hy4-m1-serve
     # and hy4-rowinv (2026-11-21): R83's, and every other family's holds
-    "hy_v4_flash": "e08ccbc870b719d9899bed731b64a8896f9d13d281efc67ecaa1f2f4c6dff933",
+    # ENG-617 / SPD-343: standalone HY4DFlyDraftModel (DFly2-B6), verify_multi/forward_tree_multi,
+    # DFlyHead.run_packed, QSE_RUNNER_PIPE=1 pre_commit, and D12 inter-layer prefill WINDOW_YIELD
+    # SPD-345 / SPD-347 / SPD-349: dense_rows heads/blocks, one-launch hc and gate, staged grouped experts, fused
+    # DFly2 head, host-read-free prompt pass + device Engram decode, joint_prefill.py, joint row pass + graphs,
+    # gcap bucketing, wk-transposed attend_r, SPD-223 leased capture streams & whole-pool flush, and pre_commit guard
+    # Hy4-flash native vision: engine/models/hy4_flash/vision.py, 3D mRoPE + device delta staging in engine.py & dfly.py
+    "hy_v4_flash": "61e83d791a629026dd06bf5b1f0fb440cd0ecca1246b65531987b95d32e6705b",
     # LingSante (ENG-599): a new family, its first golden (its description, the ops and passes that run it, the shared
     # loader, LFM2.5's reader and Hy4-flash's kernels; engine/models/lingsante/describe.py MODULES); ENG-605 round 4 P1:
     # a prompt chunk's experts in one grouped call (describe.py, ops/mlp_moe.py's handed chunk for a clamp pair,
