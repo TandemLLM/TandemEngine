@@ -8,7 +8,7 @@
   "capabilities": {
     "thinking": true,
     "tools": true,
-    "vision": false,
+    "vision": true,
     "structured": false,
     "parallel_tool_calls": true
   }
