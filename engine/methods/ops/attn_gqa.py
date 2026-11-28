@@ -35,7 +35,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from engine.methods.ops.base import ROWS, Op, Props, StateDecl, Step, View, check_regime, composite
+from engine.methods.ops.base import ROWS, Op, Props, Section, StateDecl, Step, View, check_regime, composite
 from engine.methods.ops.registry import register
 
 
@@ -46,18 +46,22 @@ class AttnGQA(Op):
 
     def __init__(self, layer: int, qkv, out, heads: int, kv_heads: int, head_dim: int, q_norm, k_norm, cos, sin,
                  eps: float, group, kv_fp8: bool = False, staging=None, pos_col: str = "pos", slot_col: str = "slot",
-                 bufs_key=None, dtype=torch.bfloat16, gate=None):
+                 bufs_key=None, dtype=torch.bfloat16, gate=None, window: int | None = None):
         if heads % kv_heads:
             raise ValueError(f"{heads} query heads over {kv_heads} KV heads")
         if kv_fp8 and staging is None:
             raise ValueError("an e4m3 cache needs its staging rows")
+        if window is not None and int(window) <= 0:
+            raise ValueError(f"window must be positive, got {window}")
         self.layer, self.qkv, self.out = int(layer), qkv, out
         self.hq, self.hk, self.D, self.eps = int(heads), int(kv_heads), int(head_dim), eps
         self.qw, self.kw, self.cos, self.sin, self.G = q_norm, k_norm, cos, sin, group
         self.fp8, self.staging, self.pos_col, self.slot_col = bool(kv_fp8), staging, pos_col, slot_col
         self.bufs_key, self.dtype, self.gate = bufs_key, dtype, gate
+        self.window = None if window is None else int(window)
         li = self.layer
         self.k, self.v, self.ks, self.vs = f"k.{li}", f"v.{li}", f"ks.{li}", f"vs.{li}"
+        self.wpos, self.bk, self.bv = f"wpos.{li}", f"bk.{li}", f"bv.{li}"
         self.cls_key = "attn"
 
     def weights(self) -> dict:
@@ -84,6 +88,14 @@ class AttnGQA(Op):
 
     def state(self, cap: int) -> StateDecl:
         dt = torch.uint8 if self.fp8 else self.dtype
+        if self.window is not None:
+            W = self.window
+            secs = (Section(self.k, (self.hk, W, self.D), dt),
+                    Section(self.v, (self.hk, W, self.D), dt),
+                    Section(self.wpos, (W,), torch.int64))
+            scratch = ((self.bk, (self.hk, ROWS, self.D), dt),
+                       (self.bv, (self.hk, ROWS, self.D), dt))
+            return StateDecl(sections=secs, scratch=scratch)
         views = (View(self.k, (self.hk, ROWS, self.D), dt), View(self.v, (self.hk, ROWS, self.D), dt))
         if self.fp8:
             views += (View(self.ks, (self.hk, ROWS), torch.float32), View(self.vs, (self.hk, ROWS), torch.float32))
@@ -104,7 +116,21 @@ class AttnGQA(Op):
 
     def commit_step(self) -> Step:
         """A moved path's cache rows to their positions (K, V and, with an e4m3 cache, their scales); a path that is
-        the block's first rows is in place already."""
+        the block's first rows is in place already. For windowed rings, copy accepted path from scratch into ring."""
+        if self.window is not None:
+            W = self.window
+
+            def run_win(cctx):
+                st, d = cctx.state, cctx.d
+                idx = d["idx"]
+                dst = d["dst"] % W
+                sc = cctx.rb["scratch"]
+                st[self.k].index_copy_(1, dst, sc[self.bk].index_select(1, idx))
+                st[self.v].index_copy_(1, dst, sc[self.bv].index_select(1, idx))
+                st[self.wpos].index_copy_(0, dst, d["dst"])
+            return Step(self.name, f"{self.name}.commit", run_win, Props(True, "R", True), stateful=True,
+                        lanes="each", launches=("index_copy",),
+                        scalars={"layer": self.layer, "kv_fp8": self.fp8, "window": W})
         names = (self.k, self.v) + ((self.ks, self.vs) if self.fp8 else ())
 
         def run(cctx):

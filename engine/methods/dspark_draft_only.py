@@ -231,5 +231,239 @@ def cut(conf, k_max: int, form: str, c: float) -> int:
     return int(k_max)
 
 
-__all__ = ["Context", "DraftOnly", "LAYOUTS", "MARKOV", "ROLES", "config_dict", "coverage", "cut", "header", "load",
+__all__ = ["Context", "DFlareFuse", "DraftOnly", "LAYOUTS", "MARKOV", "NonCausalBlockDrafter",
+           "RNNMarkovHead", "ROLES", "config_dict", "coverage", "cut", "header", "load",
            "own_embed", "own_head", "read_config"]
+
+
+def _rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    dt = x.dtype
+    xf = x.float()
+    return (xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + eps) * weight.float()).to(dt)
+
+
+def _apply_rope(x: torch.Tensor, positions: torch.Tensor, theta: float) -> torch.Tensor:
+    """Standard half-split RoPE `[N, H, D]`."""
+    D = x.shape[-1]
+    inv = 1.0 / (float(theta) ** (torch.arange(0, D, 2, device=x.device, dtype=torch.float32) / D))
+    angles = positions.float()[:, None] * inv[None, :]
+    emb = torch.cat([angles, angles], dim=-1)
+    cos = emb.cos().unsqueeze(1).float()
+    sin = emb.sin().unsqueeze(1).float()
+    xf = x.float()
+    x1, x2 = xf.chunk(2, dim=-1)
+    rot = torch.cat([-x2, x1], dim=-1)
+    return (xf * cos + rot * sin).to(x.dtype)
+
+
+class DFlareFuse:
+    """Layer-wise learned weighted fusion across tapped target hidden states + RMSNorm."""
+
+    def __init__(self, fuse_weight: torch.Tensor, layer_norms: list[torch.Tensor],
+                 final_norm: torch.Tensor, eps: float = 1e-6):
+        self.fuse_weight = fuse_weight
+        self.fuse_alpha = torch.softmax(fuse_weight.float(), dim=-1)
+        self.layer_norms = list(layer_norms)
+        self.final_norm = final_norm
+        self.eps = float(eps)
+
+    def mix_norm(self, targets: torch.Tensor, stage_idx: int) -> torch.Tensor:
+        """`targets`: [N, num_taps, H]. `stage_idx` in 0..L-1 for draft layers or -1 for final RNN norm."""
+        alpha = self.fuse_alpha[stage_idx].to(targets.device, dtype=torch.float32)
+        mixed = torch.einsum("k,nkh->nh", alpha, targets.float())
+        w = self.final_norm if stage_idx == -1 else self.layer_norms[stage_idx]
+        return _rms_norm(mixed.to(w.dtype), w.to(targets.device), eps=self.eps)
+
+
+class NonCausalBlockDrafter:
+    """Multi-layer non-causal block attention drafter with injected context KV and optional SWA."""
+
+    def __init__(self, mtp_cfg: dict, weights: dict):
+        self.cfg = dict(mtp_cfg)
+        self.W = weights
+        self.L = int(self.cfg["num_hidden_layers"])
+        self.hq = int(self.cfg["num_attention_heads"])
+        self.hk = int(self.cfg["num_key_value_heads"])
+        self.D = int(self.cfg["head_dim"])
+        self.eps = float(self.cfg.get("rms_norm_eps", 1e-6))
+        self.theta = float(self.cfg.get("rope_theta", 1000000.0))
+        self.local_ids = set(int(i) for i in self.cfg.get("local_layer_ids", ()))
+        self.window = int(self.cfg.get("sliding_window_size", 1024))
+        self.mask_embed = weights.get("mask_embed")
+
+    def _w(self, layer_idx: int, suffix: str) -> torch.Tensor:
+        return self.W[f"layers.{layer_idx}.{suffix}"]
+
+    def _qkv_proj(self, layer_idx: int, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        p = "self_attn."
+        if f"layers.{layer_idx}.{p}qkv_proj.weight" in self.W:
+            qkv = F.linear(x, self._w(layer_idx, p + "qkv_proj.weight"))
+            q_sz, kv_sz = self.hq * self.D, self.hk * self.D
+            return qkv.split([q_sz, kv_sz, kv_sz], dim=-1)
+        q = F.linear(x, self._w(layer_idx, p + "q_proj.weight"))
+        k = F.linear(x, self._w(layer_idx, p + "k_proj.weight"))
+        v = F.linear(x, self._w(layer_idx, p + "v_proj.weight"))
+        return q, k, v
+
+    def project_ctx_kv(self, layer_idx: int, ctx_in: torch.Tensor,
+                       positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Project target context into `[hk, N, D]` K and V with optional k_norm_ctx & RoPE."""
+        p = "self_attn."
+        if f"layers.{layer_idx}.{p}kv_proj_ctx.weight" in self.W:
+            kv = F.linear(ctx_in, self._w(layer_idx, p + "kv_proj_ctx.weight"))
+            k_flat, v_flat = kv.chunk(2, dim=-1)
+        else:
+            k_flat = F.linear(ctx_in, self._w(layer_idx, p + "k_proj_ctx.weight"))
+            v_flat = F.linear(ctx_in, self._w(layer_idx, p + "v_proj_ctx.weight"))
+        k = k_flat.view(-1, self.hk, self.D)
+        if f"layers.{layer_idx}.{p}k_norm_ctx.weight" in self.W:
+            k = _rms_norm(k, self._w(layer_idx, p + "k_norm_ctx.weight"), self.eps)
+        k = _apply_rope(k, positions, self.theta)
+        v = v_flat.view(-1, self.hk, self.D)
+        return k.transpose(0, 1).contiguous(), v.transpose(0, 1).contiguous()
+
+    def _mlp(self, layer_idx: int, x: torch.Tensor) -> torch.Tensor:
+        p = "mlp."
+        if f"layers.{layer_idx}.{p}gate_up_proj.weight" in self.W:
+            gu = F.linear(x, self._w(layer_idx, p + "gate_up_proj.weight"))
+            gate, up = gu.chunk(2, dim=-1)
+        else:
+            gate = F.linear(x, self._w(layer_idx, p + "gate_proj.weight"))
+            up = F.linear(x, self._w(layer_idx, p + "up_proj.weight"))
+        return F.linear(F.silu(gate.float()).to(x.dtype) * up, self._w(layer_idx, p + "down_proj.weight"))
+
+    def forward_block(self, block_emb: torch.Tensor, positions: torch.Tensor, kv_cache: list,
+                      mask_embed_pos: int = 0) -> torch.Tensor:
+        """Run all L non-causal draft layers on `[B, H]` block embeddings against `(k_ctx, v_ctx)` cache."""
+        x = block_emb
+        rep = self.hq // self.hk
+        B = x.shape[0]
+        for i in range(self.L):
+            h = _rms_norm(x, self._w(i, "input_layernorm.weight"), self.eps)
+            q, k, v = self._qkv_proj(i, h)
+            q = q.view(B, self.hq, self.D)
+            k = k.view(B, self.hk, self.D)
+            v = v.view(B, self.hk, self.D)
+            if f"layers.{i}.self_attn.q_norm.weight" in self.W:
+                q = _rms_norm(q, self._w(i, "self_attn.q_norm.weight"), self.eps)
+            if f"layers.{i}.self_attn.k_norm.weight" in self.W:
+                k = _rms_norm(k, self._w(i, "self_attn.k_norm.weight"), self.eps)
+            q = _apply_rope(q, positions, self.theta)
+            k = _apply_rope(k, positions, self.theta)
+            k_blk, v_blk = k.transpose(0, 1), v.transpose(0, 1)
+
+            k_ctx, v_ctx = kv_cache[i]
+            if k_ctx.numel():
+                if i in self.local_ids and k_ctx.shape[1] > max(0, self.window - B):
+                    keep_ctx = max(0, self.window - B)
+                    k_ctx = k_ctx[:, -keep_ctx:] if keep_ctx else k_ctx[:, :0]
+                    v_ctx = v_ctx[:, -keep_ctx:] if keep_ctx else v_ctx[:, :0]
+                k_all = torch.cat([k_ctx, k_blk], dim=1)
+                v_all = torch.cat([v_ctx, v_blk], dim=1)
+            else:
+                k_all, v_all = k_blk, v_blk
+
+            attn_out = F.scaled_dot_product_attention(
+                q.transpose(0, 1).unsqueeze(0),
+                k_all.repeat_interleave(rep, dim=0).unsqueeze(0),
+                v_all.repeat_interleave(rep, dim=0).unsqueeze(0),
+                scale=self.D ** -0.5,
+                is_causal=False,
+            )[0].transpose(0, 1).contiguous().view(B, -1)
+            x = x + F.linear(attn_out, self._w(i, "self_attn.o_proj.weight"))
+            h2 = _rms_norm(x, self._w(i, "post_attention_layernorm.weight"), self.eps)
+            x = x + self._mlp(i, h2)
+        if "norm.weight" in self.W:
+            x = _rms_norm(x, self.W["norm.weight"], self.eps)
+        return x
+
+
+class RNNMarkovHead:
+    """Sequential RNN Markov drafter head (`rnn_hidden`) with pre-folded unembed and exact Cauchy-Schwarz pruning."""
+
+    def __init__(self, markov_w1: torch.Tensor, rnn_proj_w: torch.Tensor, rnn_proj_b: torch.Tensor,
+                 hidden_out_w: torch.Tensor, hidden_out_b: torch.Tensor, unembed_w: torch.Tensor,
+                 softcap: float = 0.0, chunk_size: int = 4096):
+        self.markov_w1 = markov_w1
+        self.rnn_proj_w = rnn_proj_w
+        self.rnn_proj_b = rnn_proj_b
+        self.hidden_out_w = hidden_out_w
+        self.hidden_out_b = hidden_out_b
+        self.unembed_w = unembed_w
+        self.softcap = float(softcap)
+        self.rank = int(hidden_out_w.shape[1])
+
+        # Exact load-time folding: W_fold = unembed @ hidden_out.weight, b_fold = unembed @ hidden_out.bias.
+        V = int(unembed_w.shape[0])
+        fold_w = unembed_w.new_empty((V, self.rank), dtype=torch.float32)
+        fold_b = unembed_w.new_empty((V,), dtype=torch.float32)
+        proj_d = hidden_out_w.double()
+        bias_d = hidden_out_b.double()
+        for a in range(0, V, chunk_size):
+            b = min(a + chunk_size, V)
+            u_slice = unembed_w[a:b].double()
+            fold_w[a:b].copy_((u_slice @ proj_d).float())
+            fold_b[a:b].copy_((u_slice @ bias_d).float())
+        self.fold_w = fold_w
+        self.fold_b = fold_b
+        self.row_norm = torch.linalg.vector_norm(fold_w, dim=-1)
+
+    def rnn_step(self, state: torch.Tensor, prev_token: int, hidden_j: torch.Tensor,
+                 f_rnn: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Advance RNN Markov state by 1 step: returns `(next_state, output_latent)`."""
+        prev_emb = self.markov_w1[int(prev_token)].float()
+        inp = torch.cat([state.float(), prev_emb, hidden_j.float(), f_rnn.float()], dim=-1)
+        g, c, o = F.linear(inp, self.rnn_proj_w.float(), self.rnn_proj_b.float()).chunk(3, dim=-1)
+        z = torch.sigmoid(g)
+        next_state = z * state.float() + (1.0 - z) * torch.tanh(c)
+        latent = torch.tanh(o)
+        return next_state, latent
+
+    def step_logits_dense(self, base_logits: torch.Tensor, latent: torch.Tensor) -> torch.Tensor:
+        """Full exact vocab logits for step j (reference for verification & non-greedy sampling)."""
+        delta = F.linear(latent.float(), self.fold_w, self.fold_b)
+        logits = base_logits.float() + delta
+        if self.softcap > 0:
+            logits = torch.tanh(logits / self.softcap) * self.softcap
+        return logits
+
+    def greedy_top1_pruned(self, base_logits: torch.Tensor, latent: torch.Tensor, k_seed: int = 128) -> tuple[int, float]:
+        """Exact greedy top-1 token using Cauchy-Schwarz upper-bound pruning over `fold_w`.
+
+        Note: `tanh(x / c) * c` is strictly increasing in `x`, so argmax before softcap equals argmax after softcap.
+        """
+        s0 = base_logits.float() + self.fold_b
+        u = latent.float()
+        u_norm = float(torch.linalg.vector_norm(u).item())
+        top_idx = torch.topk(s0, min(k_seed, s0.numel()), sorted=False).indices
+        seed_vals = s0.index_select(0, top_idx) + torch.mv(self.fold_w.index_select(0, top_idx), u)
+        best_pos = int(seed_vals.argmax().item())
+        best_id = int(top_idx[best_pos].item())
+        best_val = float(seed_vals[best_pos].item())
+
+        upper = s0 + self.row_norm * u_norm
+        # Include tolerance margin for float32 rounding so zero borderline candidates are ever missed.
+        cand = torch.nonzero(upper >= (best_val - 1e-4), as_tuple=False).view(-1)
+        if cand.numel() > 0:
+            cand_vals = s0.index_select(0, cand) + torch.mv(self.fold_w.index_select(0, cand), u)
+            c_best_pos = int(cand_vals.argmax().item())
+            c_best_val = float(cand_vals[c_best_pos].item())
+            if c_best_val > best_val:
+                best_val = c_best_val
+                best_id = int(cand[c_best_pos].item())
+        return best_id, best_val
+
+    def unroll_greedy(self, base_logits: torch.Tensor, hidden_rows: torch.Tensor,
+                      anchor: int, f_rnn: torch.Tensor) -> tuple[list[int], list[float]]:
+        """Unroll all draft steps j=0..B-1 greedily with per-block state reset."""
+        state = torch.zeros(self.rank, dtype=torch.float32, device=f_rnn.device)
+        prev = int(anchor)
+        toks: list[int] = []
+        probs: list[float] = []
+        for j in range(hidden_rows.shape[0]):
+            state, latent = self.rnn_step(state, prev, hidden_rows[j], f_rnn)
+            best_id, best_logit = self.greedy_top1_pruned(base_logits[j], latent)
+            prev = best_id
+            toks.append(best_id)
+            probs.append(float(torch.sigmoid(torch.tensor(best_logit)).item()))
+        return toks, probs

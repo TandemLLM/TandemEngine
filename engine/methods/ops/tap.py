@@ -72,12 +72,31 @@ def sink_of(part):
 class Tap(Op):
     name = "tap.rows"
 
-    def __init__(self, key):
+    def __init__(self, key, device_buf: bool = False):
         self.key = key
+        self.device_buf = bool(device_buf)
 
     def bind(self, regime: str, device=None, rows: int | None = None) -> list[Step]:
         check_regime(regime)
         key = self.key
+        if self.device_buf:
+            def run_dev(ctx, h):
+                cap = torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+                for p in ctx.parts:
+                    sink = sink_of(p)
+                    if sink is not None and key in sink.rows:
+                        rows_h = h[p.sl] if len(ctx.parts) > 1 else h[:int(p.M)]
+                        slot_col = p.d.get("slot")
+                        if slot_col is not None and slot_col.numel() >= rows_h.shape[0]:
+                            sink.rows[key].index_copy_(0, slot_col[:rows_h.shape[0]].long(), rows_h)
+                        else:
+                            a = int(p.start)
+                            sink.rows[key][a:a + rows_h.shape[0]].copy_(rows_h)
+                        if not cap:
+                            sink.hi[key] = int(p.start) + int(rows_h.shape[0])
+                return h
+            return [Step(self.name, f"{self.name}/{regime}", run_dev, Props(True, "R", True),
+                         scalars={"key": str(key), "device_buf": True})]
 
         def run(ctx, h):
             if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
@@ -88,6 +107,38 @@ class Tap(Op):
                     sink.put(key, int(p.start), h[p.sl] if len(ctx.parts) > 1 else h[:int(p.M)])
             return h
         return [Step(self.name, f"{self.name}/{regime}", run, Props(True, "R", True), scalars={"key": str(key)})]
+
+
+@register
+class EndTap(Op):
+    """Records post-final-norm hidden rows (`n`) before the head computes logits."""
+    name = "tap.end"
+
+    def __init__(self, key, device_buf: bool = False):
+        self.key = key
+        self.device_buf = bool(device_buf)
+
+    def bind(self, regime: str, device=None, rows: int | None = None) -> list[Step]:
+        check_regime(regime)
+        key = self.key
+
+        def run(ctx, n):
+            cap = torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+            if not self.device_buf and cap:
+                raise RuntimeError(f"tap {key!r}: a graph capture would freeze the sink's index; run taps eager")
+            for p in ctx.parts:
+                sink = sink_of(p)
+                if sink is not None and key in sink.rows:
+                    rows_n = n[p.sl] if len(ctx.parts) > 1 else n[:int(p.M)]
+                    if self.device_buf and "slot" in p.d and p.d["slot"].numel() >= rows_n.shape[0]:
+                        sink.rows[key].index_copy_(0, p.d["slot"][:rows_n.shape[0]].long(), rows_n)
+                        if not cap:
+                            sink.hi[key] = int(p.start) + int(rows_n.shape[0])
+                    else:
+                        sink.put(key, int(p.start), rows_n)
+            return n
+        scalars = {"key": str(key), **({"device_buf": True} if self.device_buf else {})}
+        return [Step(self.name, f"{self.name}/{regime}", run, Props(True, "R", True), scalars=scalars)]
 
 
 def site_norm(model, k: int):

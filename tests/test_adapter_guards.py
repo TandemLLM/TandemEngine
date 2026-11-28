@@ -262,6 +262,8 @@ GOLDEN_FP4 = {
     # ENG-605 round 4 window D': MLA_TILE 2 (no bit; LingSante's device prompt plan names split_q2);
     # ENG-607 round 4 D4a-G: CAPS grid_only (the caches keep the grid; no bit, no plan)
     "bailing_hybrid": "6e08e1d1cd9773cb6ef68a01216230cbada9db9bc69ff88e70710b7368ec9019",
+    # Inkling 2 (inkling2_loop & inkling2): description + residual.attn_blocks + MXFP8 + DSpark + vision + sm_121a refs
+    "inkling2": "3c5e6480162bc34f95bff5e65ae6095c6a89b1b2998ee39c483d23ca514f3b0c",
 }
 #: adapters the refactor may move once (the coordinator's OK, 2026-10-22): Flint's knobs leave the shared
 #: table and its kernels take the generic launch option

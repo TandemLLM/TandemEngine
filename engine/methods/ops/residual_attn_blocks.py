@@ -1,0 +1,262 @@
+"""`residual.attn_blocks`: Block Attention Residuals + optional cross-pass loop reset & message gating.
+
+Implements the generic residual seam protocol (engine/methods/passes/plan.py):
+  begin_step -> stream dict {"blocks", "partial", "saved_prelude", "pre_loop_blocks", "messages"}
+  open_step  -> block attention residuals over [blocks, partial], optional cross-pass reset + message gate + input norm(s)
+  close_step -> accumulates sublayer output (or seals incoming residual into blocks at block boundary)
+  pre_step   -> runs pre-site op (image_rows / tap) on the stream's current partial residual
+  end_step   -> final block attention residual + final RMSNorm -> [M, H]
+
+All tensor ops are row-invariant (block_invariant=True, cut="R", chunk_equals_row=True), so Plan._run passes
+the stream dictionary opaquely without edits to engine/methods/passes/*.
+"""
+
+from __future__ import annotations
+
+import math
+
+import torch
+import torch.nn.functional as F
+
+from engine.methods.ops.base import Props, Residual, Step, check_regime
+from engine.methods.ops.registry import register
+
+_R = Props(True, "R", True)
+
+
+def _unweighted_rms(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    if not x.is_cuda and x.shape[0] > 1 and x.dim() >= 2:
+        return torch.cat([_unweighted_rms(x[i:i + 1], eps=eps) for i in range(x.shape[0])], dim=0)
+    xf = x.float()
+    return xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + eps)
+
+
+def _rms_norm(x: torch.Tensor, weight: torch.Tensor | None, eps: float) -> torch.Tensor:
+    if not x.is_cuda and x.shape[0] > 1 and x.dim() >= 2:
+        return torch.cat([_rms_norm(x[i:i + 1], weight, eps) for i in range(x.shape[0])], dim=0)
+    xf = x.float()
+    y = xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + eps)
+    return y * weight.float() if weight is not None else y
+
+
+def _linear(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    if x.is_cuda or x.shape[0] <= 1:
+        return F.linear(x, w)
+    return torch.cat([F.linear(x[i:i + 1], w) for i in range(x.shape[0])], dim=0)
+
+
+def block_attn_res(blocks: list[torch.Tensor], partial: torch.Tensor, query: torch.Tensor,
+                   normalize_values: bool = True, eps: float = 1e-6) -> tuple[torch.Tensor, ...]:
+    """Depth-wise attention over [blocks..., partial] in fp32 with unweighted RMSNorm on stacked states.
+
+    `query`: [H] or [Q, H]. Returns Q tensors of shape [M, H] in fp32.
+    """
+    if not partial.is_cuda and partial.shape[0] > 1:
+        rows = [
+            torch.stack(
+                block_attn_res([b[i:i + 1] for b in blocks], partial[i:i + 1], query,
+                               normalize_values=normalize_values, eps=eps),
+                dim=0,
+            )
+            for i in range(partial.shape[0])
+        ]
+        # rows[i] has shape [Q, 1, H] -> cat along row dim=1 -> [Q, M, H] -> unbind(0)
+        return torch.cat(rows, dim=1).unbind(0)
+    stacked = torch.stack(list(blocks) + [partial], dim=-2).float()
+    vals = _unweighted_rms(stacked, eps=eps) if normalize_values else stacked
+    q = query.float().view(-1, stacked.shape[-1])
+    logits = torch.matmul(vals, q.t()) * (stacked.shape[-1] ** -0.5)
+    weights = F.softmax(logits.transpose(-1, -2), dim=-1)
+    out = torch.matmul(weights, vals)
+    return out.unbind(-2)
+
+
+def _message_gate(h: torch.Tensor, msg: torch.Tensor, gate: dict, eps: float) -> torch.Tensor:
+    """Rank-r cross-pass message mixing: (1 - tanh(forget)) * h + tanh(gain) * msg."""
+    if not h.is_cuda and h.shape[0] > 1:
+        return torch.cat([_message_gate(h[i:i + 1], msg[i:i + 1], gate, eps) for i in range(h.shape[0])], dim=0)
+    hf, mf = h.float(), msg.float()
+    cat = torch.cat([_unweighted_rms(hf, eps=eps), _unweighted_rms(mf, eps=eps)], dim=-1)
+    down_w = gate["down"]
+    lat = _linear(cat.to(down_w.dtype), down_w).float()
+    forget = torch.tanh(_linear(lat, gate["forget"].float()))
+    gain = torch.tanh(_linear(lat, gate["gain"].float()))
+    return (1.0 - forget) * hf + gain * mf
+
+
+@register
+class ResidualAttnBlocks(Residual):
+    name = "residual.attn_blocks"
+
+    def __init__(self, eps: float = 1e-6, normalize_values: bool = True, cross_pass_queries: torch.Tensor | None = None,
+                 dtype: torch.dtype = torch.bfloat16):
+        self.eps = float(eps)
+        self.normalize_values = bool(normalize_values)
+        self.cross_pass_queries = cross_pass_queries
+        self.dtype = dtype
+
+    def weights(self) -> dict:
+        out = {}
+        if self.cross_pass_queries is not None:
+            out["cross_pass_queries"] = self.cross_pass_queries
+        return out
+
+    def bind(self, regime: str, device=None, rows: int | None = None) -> list:
+        raise TypeError("ResidualAttnBlocks binds through begin_step / open_step / close_step / end_step")
+
+    def begin_step(self, regime: str, device=None, **kw) -> Step:
+        check_regime(regime)
+
+        def run(ctx, emb):
+            return {
+                "blocks": [],
+                "partial": emb,
+                "saved_prelude": None,
+                "pre_loop_blocks": 0,
+                "messages": None,
+            }
+        return Step(self.name, f"{self.name}.begin/{regime}", run, _R, scalars={"eps": self.eps})
+
+    def pre_step(self, regime: str, device=None, step=None, **kw) -> Step:
+        check_regime(regime)
+
+        def run(ctx, s):
+            h = step(ctx, s["partial"])
+            if h is s["partial"]:
+                return s
+            return {**s, "partial": h}
+        return Step(self.name, f"{self.name}.pre/{regime}", run, step.props.weakest(_R),
+                    launches=step.launches, subs=(step,))
+
+    def open_step(self, regime: str, device=None, *, query: torch.Tensor | None = None,
+                  norms: tuple[torch.Tensor, ...] | torch.Tensor | None = None,
+                  msg_gates: tuple[dict, ...] | dict | None = None, msg_slot: int | None = None,
+                  msg_unbind: bool = False, save_prelude: bool = False, pass_reset: bool = False,
+                  keep_residual: bool = True) -> Step:
+        check_regime(regime)
+        eps = self.eps
+        norm_vals = self.normalize_values
+        cp_q = self.cross_pass_queries
+        out_dt = self.dtype
+
+        def run(ctx, s):
+            blocks = s["blocks"]
+            partial = s["partial"]
+            saved_prelude = s["saved_prelude"]
+            pre_loop_blocks = s["pre_loop_blocks"]
+            messages = s["messages"]
+
+            if save_prelude:
+                saved_prelude = (list(blocks), partial)
+                pre_loop_blocks = len(blocks)
+            if pass_reset:
+                if saved_prelude is None or cp_q is None:
+                    raise RuntimeError("pass_reset requires a saved_prelude and cross_pass_queries")
+                prev_blocks = blocks[pre_loop_blocks + 1:]
+                prev_states = torch.stack(list(prev_blocks) + [partial], dim=-2).float()
+                prev_vals = _unweighted_rms(prev_states, eps=eps) if norm_vals else prev_states
+                L_loop, _, H = cp_q.shape
+                q_flat = cp_q.float().reshape(-1, H)
+                if not prev_vals.is_cuda and prev_vals.shape[0] > 1:
+                    msg_rows = []
+                    for i in range(prev_vals.shape[0]):
+                        lg_i = torch.matmul(prev_vals[i:i + 1], q_flat.t()) * (H ** -0.5)
+                        w_i = F.softmax(lg_i.transpose(-1, -2), dim=-1)
+                        msg_rows.append(torch.matmul(w_i, prev_vals[i:i + 1]).view(1, L_loop, 4, H))
+                    messages = torch.cat(msg_rows, dim=0)
+                else:
+                    logits = torch.matmul(prev_vals, q_flat.t()) * (H ** -0.5)
+                    weights = F.softmax(logits.transpose(-1, -2), dim=-1)
+                    messages = torch.matmul(weights, prev_vals).view(partial.shape[0], L_loop, 4, H)
+                blocks, partial = list(saved_prelude[0]), saved_prelude[1]
+
+            s_next = {
+                "blocks": blocks,
+                "partial": partial,
+                "saved_prelude": saved_prelude,
+                "pre_loop_blocks": pre_loop_blocks,
+                "messages": messages,
+            }
+            carry = partial if keep_residual else None
+
+            if query is None:
+                xs = (partial.float(),)
+            else:
+                xs = block_attn_res(blocks, partial, query, normalize_values=norm_vals, eps=eps)
+
+            if messages is not None and msg_gates is not None and msg_slot is not None:
+                slot_msgs = messages[:, msg_slot].unbind(-2)
+                gates = msg_gates if isinstance(msg_gates, tuple) else (msg_gates,)
+                if msg_unbind:
+                    q_msg, k_msg, v_msg, _ = slot_msgs
+                    h_base = xs[0] if len(xs) == 1 else None
+                    hx = (h_base, h_base, h_base) if h_base is not None else xs
+                    xs = (_message_gate(hx[0], q_msg, gates[0], eps),
+                          _message_gate(hx[1], k_msg, gates[1], eps),
+                          _message_gate(hx[2], v_msg, gates[2], eps))
+                else:
+                    mlp_msg = slot_msgs[3]
+                    xs = (_message_gate(xs[0], mlp_msg, gates[0], eps),)
+
+            if norms is not None:
+                ns = norms if isinstance(norms, tuple) else (norms,)
+                if len(xs) == 1 and len(ns) == 1:
+                    x_out = _rms_norm(xs[0], ns[0], eps).to(out_dt)
+                else:
+                    if len(ns) == 1:
+                        ns = ns * len(xs)
+                    if len(xs) == 1:
+                        xs = xs * len(ns)
+                    x_out = tuple(_rms_norm(xi, ni, eps).to(out_dt) for xi, ni in zip(xs, ns))
+            else:
+                x_out = xs[0].to(out_dt) if len(xs) == 1 else tuple(xi.to(out_dt) for xi in xs)
+            return x_out, carry, s_next
+
+        n_q = 0 if query is None else (1 if query.dim() == 1 else int(query.shape[0]))
+        return Step(self.name, f"{self.name}.open/{regime}", run, _R,
+                    launches=("block_attn_res",),
+                    scalars={"queries": n_q, "save_prelude": save_prelude, "pass_reset": pass_reset,
+                             "msg_slot": msg_slot, "msg_unbind": msg_unbind})
+
+    def close_step(self, regime: str, device=None, *, seal_block: bool = False,
+                   cast_dtype: torch.dtype | None = None, absorb=None, next_norm=None) -> Step:
+        check_regime(regime)
+        if absorb is not None:
+            raise ValueError("ResidualAttnBlocks does not absorb linear projections")
+
+        def run(ctx, s, y, carry):
+            blocks = list(s["blocks"])
+            yf = y.float()
+            if seal_block:
+                blocks.append(carry)
+                partial = yf
+            else:
+                partial = yf if carry is None else carry.float() + yf
+            if cast_dtype is not None:
+                partial = partial.to(cast_dtype)
+            return {**s, "blocks": blocks, "partial": partial}
+
+        return Step(self.name, f"{self.name}.close/{regime}", run, _R, launches=("residual_close",),
+                    scalars={"seal_block": seal_block, "cast": str(cast_dtype)})
+
+    def end_step(self, regime: str, device=None, *, query: torch.Tensor | None = None,
+                 norm: torch.Tensor | None = None) -> Step:
+        check_regime(regime)
+        eps = self.eps
+        norm_vals = self.normalize_values
+        out_dt = self.dtype
+
+        def run(ctx, s):
+            if query is not None:
+                h = block_attn_res(s["blocks"], s["partial"], query, normalize_values=norm_vals, eps=eps)[0]
+            else:
+                h = s["partial"].float()
+            if norm is not None:
+                h = _rms_norm(h, norm, eps)
+            return h.to(out_dt)
+
+        return Step(self.name, f"{self.name}.end/{regime}", run, _R, launches=("final_attn_res",),
+                    scalars={"has_query": query is not None, "has_norm": norm is not None})
+
+
+__all__ = ["ResidualAttnBlocks", "block_attn_res"]
