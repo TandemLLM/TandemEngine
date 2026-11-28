@@ -32,8 +32,8 @@ def ok(fn, T: int, start: int, st) -> bool:
     fixed-order prompt pass on the device's kernels (not the decode step's one token)."""
     from engine.models.hy4_flash import engine as E
     T, start = int(T), int(start)
-    return bool(fn.prefill_v2 and fn.fused and 1 <= T <= E.PREFILL_CHUNK and not (T == 1 and start > 0)
-                and start + T <= st.cap)
+    return bool(fn.prefill_v2 and fn.fused and st.mm is None and 1 <= T <= E.PREFILL_CHUNK
+                and not (T == 1 and start > 0) and start + T <= st.cap)
 
 
 def runs(lens: list, cap: int) -> list:

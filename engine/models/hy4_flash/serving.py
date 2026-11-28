@@ -36,6 +36,7 @@ MODULES = ("engine/models/hy4_flash/__init__.py", "engine/models/hy4_flash/confi
            "engine/models/hy4_flash/kernels.py", "engine/models/hy4_flash/native.py",
            "engine/models/hy4_flash/dfly.py", "engine/models/hy4_flash/table.py", "engine/models/hy4_flash/pack.py",
            "engine/models/hy4_flash/load.py", "engine/models/hy4_flash/joint_prefill.py",
+           "engine/models/hy4_flash/vision.py", "engine/vision.py",
            "engine/models/flashnext/ref.py", "engine/models/flashnext/ple.py", "engine/settings.py")
 #: the model's name in ops/prices/ and models/
 MODEL_ID = "hy4-flash"
@@ -157,8 +158,6 @@ class Hy4FlashServing:
         self.kv = _KV(self)
         self.picks = None
         self.tap = None
-        self.mm = None                      # the vision tower is not served yet: the image path is off
-        self.pos_delta = 0
         self._hidden = None
         self._last = None                   # the last committed row's head input [1, H]
         self._chain = None
@@ -170,6 +169,22 @@ class Hy4FlashServing:
         # HY4_GRAPHS: the row pass replays captured graphs (a device), one a row count and form
         self.graphs: dict | None = {} if (_S.get("HY4_GRAPHS") == "1" and eng.device.type == "cuda") else None
         self.stats = {"prefill_rows": 0, "decode_steps": 0, "verify_blocks": 0, "verify_rows": 0}
+
+    @property
+    def mm(self):
+        return self.st.mm
+
+    @mm.setter
+    def mm(self, v) -> None:
+        self.st.mm = v
+
+    @property
+    def pos_delta(self) -> int:
+        return self.st.delta
+
+    @pos_delta.setter
+    def pos_delta(self, v: int) -> None:
+        self.st.delta = int(v)
 
     def price_class(self, n: int) -> int:
         """The draft prices' context class of a round at context length `n` (engine/methods/staircut.py): 0 while
@@ -730,9 +745,10 @@ def store_entry(a) -> bool:
 
 
 def serve(a, ctx) -> dict:
-    """Tencent's Hy4-flash from an EXL3 pack for the server (`--model <dir>`, the registry's `serve`). Text only:
-    the vision tower is not served yet. Plain decode on the row path; with `--drafter` other than none the DFly2
-    draft layers and the lookup, when the pack holds the layers and the load-time self-check passed."""
+    """Tencent's Hy4-flash from an EXL3 pack for the server (`--model <dir>`, the registry's `serve`), with its
+    `model.vit.*` vision tower and processor when `--vision on`. Plain decode on the row path; with `--drafter`
+    other than none the DFly2 draft layers and the lookup, when the pack holds the layers and the load-time
+    self-check passed."""
     from transformers import AutoTokenizer
 
     from engine.settings import SETTINGS as _S
@@ -745,6 +761,10 @@ def serve(a, ctx) -> dict:
     except ValueError as e:
         ctx.log(f"[server] Hy4-flash: {e}; the tokenizer is served as it is (no tool calls, no reasoning split)")
     srv, info = build(a.model, a.max_len, tok, mark=ctx.mark, log=ctx.log, kv_pool=open_pool(a, ctx))
+    if hasattr(ctx, "vision"):
+        from engine.models.hy4_flash.vision import load_hy4_vision_config, load_tower
+        ctx.vision(a.model, lambda vcfg: load_tower(a.model, vcfg, device=info["device"]), load_hy4_vision_config)
+        ctx.mark("vision")
     # OPS-308: the memory ceiling and peak are the pack's profile's (ops/profiles/hy4-<bpw>.env), as every family's
     if store_entry(a):
         ctx.log(f"[server] Hy4-flash: state store entries up to {a.store_entry_gb:g} GiB (about 11,000 tokens)")

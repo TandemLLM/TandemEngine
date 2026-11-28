@@ -128,7 +128,7 @@ class Hy4EngState:
     the slot's graph set (engine/models/graph_set.py), whose stream and pool its captures use."""
 
     def __init__(self, cfg: Hy4FlashConfig, cap: int, dtype, device, pick_layers=(), paged: bool = False):
-        self.cfg, self.cap, self.length, self.delta = cfg, int(cap), 0, 0
+        self.cfg, self.cap, self.length, self.delta, self.mm = cfg, int(cap), 0, 0, None
         R, D, rr = cfg.kv_lora_rank + cfg.sparse_attn.rope, cfg.index_head_dim, cfg.index_kpool
         sp, wn = cfg.sparse_layers, cfg.window_layers
 
@@ -191,8 +191,9 @@ class Hy4EngState:
         self.jsrc = None
 
     def reset_inplace(self) -> None:
-        """A fresh sequence in the same tensors (the by-slot rows stay: nothing reads past the length)."""
-        self.length, self.delta = 0, 0
+        """A fresh sequence in the same tensors (the by-slot rows stay: nothing reads past the length;
+        `delta` and `mm` belong to the request the server set before `reset()`)."""
+        self.length = 0
         self.win_all.zero_()
         self.hist.fill_(self.cfg.engram_pad_id)
         self.btok, self.bparents, self.picks_at = [], [], -1
@@ -441,6 +442,42 @@ class Hy4FlashEngine(Hy4FlashRef):
     def pos3(self, positions: torch.Tensor) -> torch.Tensor:
         return positions.reshape(1, -1).expand(3, -1)
 
+    def _pos3_at(self, st: Hy4EngState, idx: torch.Tensor) -> torch.Tensor:
+        """3D rotary coordinates `[3, n]` for sequence indices `idx`: identical to `pos3(idx + st.delta)` when
+        `st.mm` is None, else `st.mm.pos3[:, idx]` inside the prompt and `[idx + st.delta] * 3` past `st.mm.n`."""
+        mm = st.mm
+        if mm is None:
+            return self.pos3(idx + st.delta)
+        idx_c = idx.to(dtype=torch.long, device="cpu").reshape(-1)
+        if idx_c.numel() == 0:
+            return torch.zeros(3, 0, dtype=torch.long)
+        n = mm.n
+        if int(idx_c.max()) < n:
+            return mm.pos3[:, idx_c]
+        tail = self.pos3(idx_c + st.delta)
+        if int(idx_c.min()) >= n or n <= 0:
+            return tail
+        in_p = mm.pos3[:, idx_c.clamp(0, n - 1)]
+        return torch.where((idx_c < n).unsqueeze(0), in_p, tail)
+
+    def _embed_chunk(self, tokens: torch.Tensor, st: Hy4EngState, L0: int) -> torch.Tensor:
+        """Token embeddings `[T, H]` for chunk `[L0, L0 + T)`, with `st.mm`'s encoded image rows spliced over any
+        overlapping placeholder spans; untouched when `st.mm` is None or `L0 >= st.mm.n`."""
+        emb = self.embed(tokens)
+        mm = st.mm
+        if mm is None:
+            return emb
+        end = L0 + int(tokens.shape[0])
+        hit = [s for s in mm.spans if s.start < end and s.start + s.n > L0]
+        if not hit:
+            return emb
+        emb = emb.clone()
+        for s in hit:
+            x = mm.embeds(s.image)
+            a, b = max(s.start, L0), min(s.start + s.n, end)
+            emb[a - L0:b - L0] = x[a - s.start:b - s.start].to(emb.dtype)
+        return emb
+
     # ------------------------------------------------------------------------- the row pass's sums
     def mm(self, a: torch.Tensor, b: torch.Tensor, bj: int | None = None) -> torch.Tensor:
         """a [B, I, K] @ b [NB, K, J] -> fp32 [B, I, J] with every element its own sum (kernels.py): the one
@@ -670,9 +707,10 @@ class Hy4FlashEngine(Hy4FlashRef):
 
     # ------------------------------------------------------------------------- a block's rows
     #: the staged control columns of a row: its token, position, the state's length, its group, the committed
-    #: groups it may read, its group key's first position, whether it owns an n-gram; then its ancestors by depth,
+    #: groups it may read, its group key's first position, whether it owns an n-gram, its 3D rotary coordinates
+    #: (`rt, rh, rw`) and its group key's 3D rotary coordinates (`gt, gh, gw`); then its ancestors by depth,
     #: and the groups its ancestors closed in the block (their rows, their ids, which slots are real)
-    CTL = 7
+    CTL = 13
 
     def _rb(self, st: Hy4EngState, M: int) -> dict:
         rb = st.rb.get(M)
@@ -748,7 +786,16 @@ class Hy4FlashEngine(Hy4FlashRef):
             select = select or qg >= cfg.group_topk
             live = t != cfg.engram_pad_id and t not in (cfg.image_token_id, cfg.video_token_id)
             closed = [a for a in path[:-1] if (L + depth[a]) % rr == rr - 1]
-            row = [t, pos, L, qg, min(qg, L // rr), pos - rr + 1, int(live)]
+            g0 = pos - rr + 1
+            if st.mm is not None and 0 <= pos < st.mm.n:
+                rt, rh, rw = (int(v) for v in st.mm.pos3[:, pos].tolist())
+            else:
+                rt = rh = rw = pos + st.delta
+            if st.mm is not None and 0 <= g0 < st.mm.n:
+                gt, gh, gw = (int(v) for v in st.mm.pos3[:, g0].tolist())
+            else:
+                gt = gh = gw = g0 + st.delta
+            row = [t, pos, L, qg, min(qg, L // rr), g0, int(live), rt, rh, rw, gt, gh, gw]
             row += path + [path[-1]] * (BLOCK - len(path))
             row += closed + [0] * (BG - len(closed))
             row += [(L + depth[a]) // rr for a in closed] + [0] * (BG - len(closed))
@@ -781,8 +828,8 @@ class Hy4FlashEngine(Hy4FlashRef):
             "wval": wq >= 0, "gq": g0[:, None] + self.ar(rr),
             "cidx": ctl[:, o + BLOCK:o + BLOCK + BG], "bgid": ctl[:, o + BLOCK + BG:o + BLOCK + 2 * BG],
             "bok": ctl[:, o + BLOCK + 2 * BG:] != 0,
-            "rope": {kind: self.rope(self.pos3(p + st.delta), kind) for kind in set(cfg.layer_types)},
-            "grope": self.rope(self.pos3(g0 + st.delta), SPARSE),
+            "rope": {kind: self.rope(ctl[:, 7:10].t(), kind) for kind in set(cfg.layer_types)},
+            "grope": self.rope(ctl[:, 10:13].t(), SPARSE),
         }
 
     @torch.no_grad()
@@ -1329,7 +1376,7 @@ class Hy4FlashEngine(Hy4FlashRef):
         s0 = sts[0]
         if len({id(s) for s in sts}) != len(sts):
             return False
-        if any(s.cap != s0.cap or s.delta != s0.delta or s.Gc != s0.Gc for s in sts):
+        if any(s.cap != s0.cap or s.Gc != s0.Gc for s in sts):
             return False
         if any(not (s.lat_all.is_contiguous() and s.ik_all.is_contiguous() and s.win_all.is_contiguous()
                     and s.gk_all.is_contiguous()) for s in sts):
@@ -1437,8 +1484,8 @@ class Hy4FlashEngine(Hy4FlashRef):
             "wval": wq >= 0, "gq": g0[:, None] + self.ar(rr),
             "cidx": ctl[:, o + BLOCK:o + BLOCK + BG] + r0[:, None], "bgid": ctl[:, o + BLOCK + BG:o + BLOCK + 2 * BG],
             "bok": ctl[:, o + BLOCK + 2 * BG:o + BLOCK + 3 * BG] != 0,
-            "rope": {kind: self.rope(self.pos3(p + st0.delta), kind) for kind in set(cfg.layer_types)},
-            "grope": self.rope(self.pos3(g0 + st0.delta), SPARSE),
+            "rope": {kind: self.rope(ctl[:, 7:10].t(), kind) for kind in set(cfg.layer_types)},
+            "grope": self.rope(ctl[:, 10:13].t(), SPARSE),
         }
 
     def _gather_m(self, which: int, off: int, rows: int, width: int, scratch: torch.Tensor, q: torch.Tensor, c: dict) -> torch.Tensor:
@@ -1695,7 +1742,7 @@ class Hy4FlashEngine(Hy4FlashRef):
             return self._forward_chunk_v2(tokens, st)
         cfg = self.cfg
         T, L0, slots, live, full, reads = self._chunk_begin(tokens, st)
-        h = self.embed(tokens).unsqueeze(1).expand(-1, cfg.hc_mult, -1).contiguous()
+        h = self._embed_chunk(tokens, st, L0).unsqueeze(1).expand(-1, cfg.hc_mult, -1).contiguous()
         for li in range(cfg.num_hidden_layers):
             p = f"layers.{li}."
             if li in self.hashes:
@@ -1739,10 +1786,10 @@ class Hy4FlashEngine(Hy4FlashRef):
             T, L0, slots, live, full, _ = self._chunk_begin(tokens, st, read=False)
         rope = None
         if self.prefill_fast:
-            pos = torch.arange(L0, L0 + T) + st.delta
-            rope = {kind: tuple(t.contiguous() for t in self.rope(self.pos3(pos), kind)) for kind in set(cfg.layer_types)}
+            pos3 = self._pos3_at(st, torch.arange(L0, L0 + T))
+            rope = {kind: tuple(t.contiguous() for t in self.rope(pos3, kind)) for kind in set(cfg.layer_types)}
         return {"st": st, "T": T, "L0": L0, "slots": slots, "live": live.to(self.device), "full": full, "reads": reads,
-                "h": self.embed(tokens).unsqueeze(1).expand(-1, cfg.hc_mult, -1).contiguous(), "pend": None, "rope": rope}
+                "h": self._embed_chunk(tokens, st, L0).unsqueeze(1).expand(-1, cfg.hc_mult, -1).contiguous(), "pend": None, "rope": rope}
 
     def _v2_attn(self, c: dict, li: int) -> tuple:
         """Layer li of a chunk up to its MLP: the Engram rows, the attention's hyper-connection with the pending inject,
@@ -1885,7 +1932,7 @@ class Hy4FlashEngine(Hy4FlashRef):
         qres = self.rms(self.lin(x, self.w(p_ + "q_a_proj.weight")), self.w(p_ + "q_a_layernorm.weight"))
         q = self.lin(qres, self.w(p_ + "q_b_proj.weight")).view(T, a.heads, a.qk)
         ckv = self.lin(x, self.w(p_ + "kv_a_proj_with_mqa.weight"))
-        cos, sin = self.rope(self.pos3(slots.cpu() + st.delta), kind)
+        cos, sin = self.rope(self._pos3_at(st, slots.cpu()), kind)
         q = torch.cat((q[..., :a.nope], rotate(q[..., a.nope:], cos[:, None], sin[:, None])), dim=-1)
         lat = torch.cat((self.rms(ckv[:, :R], self.w(p_ + "kv_a_layernorm.weight")), rotate(ckv[:, R:], cos, sin)), dim=-1)
         out = torch.empty(T, a.heads, a.v, dtype=self.dtype, device=self.device)
@@ -2027,7 +2074,7 @@ class Hy4FlashEngine(Hy4FlashRef):
             return
         gk = self.group_keys_r(st.ik[li][g0 * rr:g1 * rr].reshape(g1 - g0, rr, D), li)
         first = torch.arange(g0, g1) * rr
-        cos, sin = self.rope(self.pos3(first + st.delta), SPARSE)
+        cos, sin = self.rope(self._pos3_at(st, first), SPARSE)
         keys = torch.cat((gk[:, :D - rd], rotate(gk[:, D - rd:], cos, sin)), dim=-1)
         st.ik[li][first.to(self.device) + rr - 1] = keys
         st.gk[li][g0:g1] = keys
@@ -2057,7 +2104,7 @@ class Hy4FlashEngine(Hy4FlashRef):
             K_.norm(lat[:, :R], self.w(p_ + "kv_a_layernorm.weight"), cfg.rms_norm_eps, out=lat[:, :R])
             K_.rot_exact(lat.view(T, 1, lat.shape[1]), cos, sin, R)
         else:
-            cos, sin = self.rope(self.pos3(slots.cpu() + st.delta), kind)
+            cos, sin = self.rope(self._pos3_at(st, slots.cpu()), kind)
             qr = rotate(q[..., a.nope:], cos[:, None], sin[:, None])
             lat = torch.cat((self._norm_v2(ckv[:, :R], self.w(p_ + "kv_a_layernorm.weight")), rotate(ckv[:, R:], cos, sin)), dim=-1)
         qa = self._heads_mm(q[..., :a.nope], self.wk[li]).to(self.dtype)
@@ -2138,7 +2185,7 @@ class Hy4FlashEngine(Hy4FlashRef):
             return
         gk = self.group_keys(st.ik[li][g0 * rr:g1 * rr], li)
         first = torch.arange(g0, g1) * rr
-        cos, sin = self.rope(self.pos3(first + st.delta), SPARSE)
+        cos, sin = self.rope(self._pos3_at(st, first), SPARSE)
         keys = torch.cat((gk[:, :D - rd], rotate(gk[:, D - rd:], cos, sin)), dim=-1)
         st.ik[li][first.to(self.device) + rr - 1] = keys
         st.gk[li][g0:g1] = keys
@@ -2235,7 +2282,7 @@ class Hy4FlashEngine(Hy4FlashRef):
         dst.ik_all[:, :n] = src.ik_all[:, :n]
         dst.win_all.copy_(src.win_all)
         dst.hist.copy_(src.hist)
-        dst.length, dst.delta = n, src.delta
+        dst.length, dst.delta, dst.mm = n, src.delta, src.mm
         dst.pick_q.copy_(src.pick_q)
         dst.pick_ok.copy_(src.pick_ok)
         dst.touched()

@@ -64,7 +64,7 @@ class DFlyHead:
             self.sinks[i], self.shape[i] = sink, AttnShape(heads, a.nope, a.rope, a.v)
         self.st = type("DFlyRows", (), {"length": 0})()        # rows the drafter fed (the head keeps none)
         dev = fn.device
-        self.buf = {"ctl_h": torch.zeros(2, dtype=torch.int64), "ctl": torch.zeros(2, dtype=torch.int64, device=dev),
+        self.buf = {"ctl_h": torch.zeros(3, dtype=torch.int64), "ctl": torch.zeros(3, dtype=torch.int64, device=dev),
                     "th": torch.zeros(1, c.hidden_size, dtype=fn.dtype, device=dev),
                     "tok": torch.zeros(self.depth, 2, dtype=torch.int64, device=dev),
                     "prob": torch.zeros(self.depth, 2, dtype=torch.float32, device=dev)}
@@ -115,7 +115,7 @@ class DFlyHead:
 
     def stage(self, anchor: int, target_hidden: torch.Tensor, st) -> None:
         b = self.buf
-        b["ctl_h"][0], b["ctl_h"][1] = int(anchor), st.length
+        b["ctl_h"][0], b["ctl_h"][1], b["ctl_h"][2] = int(anchor), st.length, st.delta
         b["ctl"].copy_(b["ctl_h"])
         b["th"].copy_(target_hidden.reshape(1, -1))
 
@@ -162,13 +162,14 @@ class DFlyHead:
         sts = [h.srv.st for h in heads]
         anchors = torch.cat([h.buf["ctl"][:1] for h in heads])
         Lts = [h.buf["ctl"][1] for h in heads]
+        deltas = [h.buf["ctl"][2] for h in heads]
         th_cat = torch.cat([h.buf["th"] for h in heads])
         e_anc = fn.embed(anchors)
         h_anc = h0.fuse(e_anc, th_cat)
         e_mask = fn.embed(h0._mask)
         h = torch.cat([torch.cat((h_anc[b:b + 1], e_mask)) for b in range(B)], dim=0)
-        cos = torch.cat([fn.rope(fn.pos3(Lts[b] + fn.ar(Q) + sts[b].delta), SPARSE)[0] for b in range(B)], dim=0)
-        sin = torch.cat([fn.rope(fn.pos3(Lts[b] + fn.ar(Q) + sts[b].delta), SPARSE)[1] for b in range(B)], dim=0)
+        cos = torch.cat([fn.rope(fn.pos3((Lts[b] + deltas[b]) + fn.ar(Q)), SPARSE)[0] for b in range(B)], dim=0)
+        sin = torch.cat([fn.rope(fn.pos3((Lts[b] + deltas[b]) + fn.ar(Q)), SPARSE)[1] for b in range(B)], dim=0)
         R = fn.cfg.kv_lora_rank
         fused_moe = fn.kernels and fn.dtype == torch.bfloat16
 
@@ -433,12 +434,12 @@ class DFlyHead:
         fn, d, c = h0.fn, h0.d, h0.cfg
         depth, Q, B = h0.depth, h0.depth + 1, len(lanes)
         R, dt = c.kv_lora_rank, fn.dtype
-        ctl = torch.stack([hd.buf["ctl"] for hd, _ in lanes])                  # [B, 2]: anchor, length
+        ctl = torch.stack([hd.buf["ctl"] for hd, _ in lanes])                  # [B, 3]: anchor, length, delta
         anchors, Lt = ctl[:, 0], ctl[:, 1]
         th = torch.cat([hd.buf["th"] for hd, _ in lanes])
         h = torch.cat((h0._fuse_f(fn.embed(anchors), th).unsqueeze(1), fn.embed(h0._mask).unsqueeze(0).expand(B, -1, -1)), dim=1)
         h = h.reshape(B * Q, -1).contiguous()
-        pos = torch.cat([ctl[b, 1] + fn.ar(Q) + st.delta for b, (_, st) in enumerate(lanes)])
+        pos = torch.cat([(ctl[b, 1] + ctl[b, 2]) + fn.ar(Q) for b in range(B)])
         cos, sin = fn.rope(fn.pos3(pos), SPARSE)
         cos, sin = cos.contiguous(), sin.contiguous()
         for i in range(d.layers):
@@ -634,10 +635,10 @@ class DFlyHead:
     def _hidden_and_rope(self, st) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """The staged block's rows after the draft layers and their norm [depth + 1, H], plus block RoPE."""
         fn, d, b = self.fn, self.d, self.buf
-        Q, Lt = self.depth + 1, b["ctl"][1]
+        Q, Lt, dlt = self.depth + 1, b["ctl"][1], b["ctl"][2]
         e = fn.embed(torch.cat((b["ctl"][:1], self._mask)))
         h = torch.cat((self.fuse(e[:1], b["th"]), e[1:]))
-        cos, sin = fn.rope(fn.pos3(Lt + fn.ar(Q) + st.delta), SPARSE)
+        cos, sin = fn.rope(fn.pos3((Lt + dlt) + fn.ar(Q)), SPARSE)
         for i in range(d.layers):
             pi = st.pick_layers.index(d.index_layers[i])
             pq = st.pick_q[pi]

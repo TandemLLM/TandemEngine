@@ -238,7 +238,8 @@ GOLDEN_FP4 = {
     # SPD-345 / SPD-347 / SPD-349: dense_rows heads/blocks, one-launch hc and gate, staged grouped experts, fused
     # DFly2 head, host-read-free prompt pass + device Engram decode, joint_prefill.py, joint row pass + graphs,
     # gcap bucketing, wk-transposed attend_r, SPD-223 leased capture streams & whole-pool flush, and pre_commit guard
-    "hy_v4_flash": "0e8d03e884f90769b104b3db90f079f3ad55e065707a8b3da12dc67cbf6198d5",
+    # Hy4-flash native vision: engine/models/hy4_flash/vision.py, 3D mRoPE + device delta staging in engine.py & dfly.py
+    "hy_v4_flash": "61e83d791a629026dd06bf5b1f0fb440cd0ecca1246b65531987b95d32e6705b",
 }
 #: adapters the refactor may move once (the coordinator's OK, 2026-10-22): Flint's knobs leave the shared
 #: table and its kernels take the generic launch option

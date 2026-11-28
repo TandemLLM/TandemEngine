@@ -18,12 +18,13 @@ engine: hy_v4_flash
 params: ~220B (64B of them Engram tables), ~11B active a token
 recommended: false
 order: 11
-pitch: Tencent's large mixture-of-experts model with Engram n-gram tables on the SSD, in our EXL3 packs, with its
-  own DFly2 draft layers.
+pitch: Tencent's large multimodal mixture-of-experts model with Engram n-gram tables on the SSD, its 27-layer vision
+  tower, and DFly2 draft layers, in our EXL3 packs.
 architecture: 42 layers with latent attention, 30 of them on a sliding window and 12 sparse ones whose indexer picks
   the key groups a token reads; a dense first layer, then a mixture of 512 experts of which 16 and a shared one run
   a token; hyper-connection streams; Engram n-gram tables at four layers (64B of the parameters, read from the SSD
-  a row at a time) and five DFly2 draft layers for speculation. It thinks before it answers unless thinking is off.
+  a row at a time); a 27-layer vision tower and 2x2 merger for images; and DFly2 draft layers for speculation. It
+  thinks before it answers unless thinking is off.
 license: The model's license (Tencent Hy License, Version 1.0, derived from Apache 2.0 with added terms for large
   Model-as-a-Service businesses in its Section 10) is in each pack's LICENSE file and on Tencent's Hugging Face
   page. TandemLLM itself is AGPL-3.0 or commercial.
@@ -303,6 +304,26 @@ components:
   - laya
   docs: docs/server.md
   note: The class question's answer; without them every turn falls back to the profile's default level.
+- id: vision
+  label: Vision
+  group: features
+  what: Lets the model read images you send with a message, and the screenshots its tools take.
+  default: true
+  required: false
+  memory_gib: 0.5
+  memory_max_gib: 1.0
+  elastic: false
+  disk_gb: 0.0
+  depends_on: []
+  conflicts: []
+  knobs:
+    VISION:
+      'on': 'on'
+      'off': 'off'
+  assets: []
+  docs: docs/hy4-flash.md
+  note: The checkpoint's 27-layer ViT and 2x2 merger ship inside both EXL3 packs at 5 bits (0.48 GB loaded on device),
+    evaluated in fp32 with TF32 off; the extra 0.5 GiB is the cache of encoded images (--image-cache-mb 512).
 - id: prompt_cache
   label: Conversation cache
   group: caches
