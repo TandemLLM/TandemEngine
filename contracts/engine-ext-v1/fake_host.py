@@ -15,6 +15,9 @@ Since 2.0: CALLS, SUP_OPTIONAL and SUP_FIELDS hold the headless value of each op
 optional supervisor method and each supervisor field (ext.json extension.calls,
 supervisor.optional_methods, supervisor.fields).
 
+Since 3.4: the optional supervisor method `sp1_needed(reasoning_tokens, stall, share)` (SUP_OPTIONAL,
+headless true): whether SP1 needs to ask at_block after a verified block inside the reasoning.
+
 Since 3.3: the supervisor field `close_counts` (SUP_FIELDS, headless empty), the reasoning counts at
 which at_block may close for the count alone; the engine stops a drafted block at each.
 
@@ -104,6 +107,8 @@ SUP_OPTIONAL = {
     "argloop_stopped": lambda verdict, name: None,
     # since 3.2
     "constraint_outcomes": lambda outcomes: None,
+    # since 3.4
+    "sp1_needed": lambda reasoning_tokens, stall, share: True,
 }
 #: since 2.0: the supervisor's fields (ext.json supervisor.fields), the value a supervisor that keeps
 #: one answers

@@ -684,6 +684,7 @@ class ToolCallBuffer:
         self._jend = _JsonEnd()
         self._buf = ""
         self._open = False
+        self._close_scan = 0       # where the next `CLOSE` scan starts inside an open block
         self._deltas: list[dict] = []
         self._next_index = 0
         self._pos = 0              # how far into the open block the stream machine has read
@@ -776,6 +777,7 @@ class ToolCallBuffer:
         n = len(self.held) + (1 if self._open else 0)
         self.discarded += n
         self.held, self._buf, self._open, self.cut_block = [], "", False, None
+        self._close_scan = 0
         if self._jmode == "hold":
             self._jmode, self._jbuf, self._jstart = "undecided", "", None
             self._jfence = self._jkey = False
@@ -795,7 +797,7 @@ class ToolCallBuffer:
         if not self._open:
             return False
         self.discarded += 1
-        self._buf, self._open = "", False
+        self._buf, self._open, self._close_scan = "", False, 0
         self._end_function()
         self._hold = False
         return True
@@ -822,7 +824,7 @@ class ToolCallBuffer:
             self.streamed_ids.add(rec["id"])
         self.discarded += 1
         self.cut_live = True
-        self._buf, self._open = "", False
+        self._buf, self._open, self._close_scan = "", False, 0
         self._end_function()
         self._hold = False
 
@@ -1141,6 +1143,7 @@ class ToolCallBuffer:
                 out.append(self._buf[:i])
                 self._buf = self._buf[i + len(OPEN):]
                 self._open = True
+                self._close_scan = 0
                 self._event("open", None)
                 self._pos = 0
                 self._block_streamed = False
@@ -1159,16 +1162,18 @@ class ToolCallBuffer:
                 self._kinds, self._tval = None, ""
                 if not self.live:
                     self._hold = True        # this block goes out at closure, whole, or as text
-            j = self._buf.find(CLOSE)
+            j = self._buf.find(CLOSE, self._close_scan)
             if not self.hold:
                 self._stream_open(j if j >= 0 else len(self._buf))
             if j < 0:
+                self._close_scan = max(0, len(self._buf) - len(CLOSE) + 1)
                 return out
             if not self.hold:
                 self._block_ends()
             inner = self._buf[:j]
             self._buf = self._buf[j + len(CLOSE):]
             self._open = False
+            self._close_scan = 0
             parsed = self._parse(inner)
             self._event("close", [c["function"]["name"] for c in parsed] if parsed else None)
             if parsed:
@@ -1201,7 +1206,7 @@ class ToolCallBuffer:
     def flush(self) -> str:
         """At the end of a generation: anything still held goes out as content."""
         s = (OPEN + self._buf) if self._open else self._buf
-        self._buf, self._open = "", False
+        self._buf, self._open, self._close_scan = "", False, 0
         return s
 
     def finish(self, eos: bool = False) -> tuple[str, list[dict]]:
@@ -1231,18 +1236,18 @@ class ToolCallBuffer:
                 self._block_ends()
             parsed = self._parse(self._buf)
             if parsed:
-                self._buf, self._open = "", False
+                self._buf, self._open, self._close_scan = "", False, 0
                 self._event("close", [c["function"]["name"] for c in parsed])
                 self._credit_streamed(parsed)
                 for call in parsed:
                     self._collect(call)
             elif self.hold:
                 self.held.append({"bad": self._buf, "closed": False})
-                self._buf, self._open = "", False
+                self._buf, self._open, self._close_scan = "", False, 0
         elif self.hold and self._open:
             # cut by the token limit or a stop string: never half a call, and never content
             # before the checks said so
-            self.cut_block, self._buf, self._open = self._buf, "", False
+            self.cut_block, self._buf, self._open, self._close_scan = self._buf, "", False, 0
         if self._open and self._block_streamed:
             self._cut_live()
         left += self.flush()

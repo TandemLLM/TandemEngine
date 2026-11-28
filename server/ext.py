@@ -38,6 +38,9 @@ out as if the request had sent it (server/compat.py `act_constraint`); its shape
 the reasoning counts at which SP1 may close for the count alone (D2's backstop); the engine reads it
 after it builds the request's ThinkBudget and after each SP1 verdict, so a drafted block stops
 there as the plain step does (server/app.py `_watch_sync`). A 3.2 extension answers none.
+engine-ext-v1 3.4: the supervisor's optional method `sp1_needed(reasoning_tokens, stall, share)`
+(headless true) lets the round runner skip its SP1 gate on reasoning blocks where SP1 cannot act
+(server/round_runner.py `Runner._next_stop`). A 3.3 or 3.2 extension answers true.
 
 The failure rule (ext.json `failure`): closed at start, open per request. `discover` and `start`
 raise Refused, a SystemExit whose text is the one line `[ext] REFUSING: <why>`: a module that does
@@ -58,7 +61,7 @@ import re
 import threading
 
 #: the engine-ext-v1 version this host speaks (contracts/engine-ext-v1/ext.json `version`)
-EXT_API = "3.3"
+EXT_API = "3.4"
 #: the module attributes discovery reads (ext.json discovery.module)
 MODULE_ATTRS = ("EXT_API", "NAME", "VERSION", "start")
 #: since 3.0, optional module functions asked before the start (ext.json discovery.module_optional):
@@ -783,6 +786,8 @@ SUP_OPTIONAL = {
     "argloop_stopped": lambda verdict, name: None,
     # since 3.2: what became of SP4's SET_CONSTRAINT acts, for the journal
     "constraint_outcomes": lambda outcomes: None,
+    # since 3.4: whether SP1 needs at_block after a verified block inside the reasoning
+    "sp1_needed": lambda reasoning_tokens, stall, share: True,
 }
 
 

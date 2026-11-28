@@ -89,6 +89,7 @@ class PythonicCalls:
     def __init__(self):
         self._buf = ""
         self._open = False
+        self._close_scan = 0
         self.blocks = 0          # blocks rewritten
         self.bad = 0             # blocks released as text
 
@@ -111,12 +112,15 @@ class PythonicCalls:
                 out += self._buf[:i]
                 self._buf = self._buf[i + len(PY_OPEN):]
                 self._open = True
-            j = self._buf.find(PY_CLOSE)
+                self._close_scan = 0
+            j = self._buf.find(PY_CLOSE, self._close_scan)
             if j < 0:
+                self._close_scan = max(0, len(self._buf) - (len(PY_CLOSE) - 1))
                 return out
             out += self._close(self._buf[:j], closed=True)
             self._buf = self._buf[j + len(PY_CLOSE):]
             self._open = False
+            self._close_scan = 0
 
     def _close(self, inner: str, closed: bool) -> str:
         got = pythonic_block(inner)
@@ -128,6 +132,7 @@ class PythonicCalls:
 
     def finish(self, eos: bool = False) -> str:
         buf, self._buf = self._buf, ""
+        self._close_scan = 0
         if not self._open:
             return buf
         self._open = False

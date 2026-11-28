@@ -1,9 +1,10 @@
 """The smallest engine-ext-v1 extension (ENG-429, QA ENG-430): every hook, no behaviour of its own.
 
-Written against 3.3 (first 1.0); its prompt takes `info` (a default) and its supervisor has
+Written against 3.4 (first 1.0); its prompt takes `info` (a default) and its supervisor has
 `check_answer`, so it fits the interface's signatures; since 3.2 it may answer SET_CONSTRAINT at
 SP4 and hears what became of it (`constraint_outcomes`); since 3.3 its supervisor names the counts
-`host.args` `close_counts` gives (`close_counts`, empty without).
+`host.args` `close_counts` gives (`close_counts`, empty without); since 3.4 its supervisor answers
+`sp1_needed` (`host.args` `sp1_needed`, true by default).
 
 A host's tests load it (QSE_EXT=fake_ext with this folder on the path, or the module object) and
 drive requests through it. `host.args` steers it, so one module covers the failure cases:
@@ -16,6 +17,7 @@ drive requests through it. `host.args` steers it, so one module covers the failu
     constraint_field: since 3.2, the request body's field that holds those constraints for one
           request (in place of `constraint`; tools/set_constraint_check.py sends them so)
     close_counts: since 3.3, the reasoning counts its supervisor names in `close_counts`
+    sp1_needed: since 3.4, the bool its supervisor's `sp1_needed` answers (true by default)
     route: a prefix it claims (an engine path is refused at start)
     raw:  plan returns None (the request is served as a headless engine would)
     refuse: plan raises the host's Refusal
@@ -25,7 +27,7 @@ Standard library only; imports neither tree.
 
 from __future__ import annotations
 
-EXT_API = "3.3"
+EXT_API = "3.4"
 NAME = "fake-ext"
 VERSION = "0"
 
@@ -60,6 +62,13 @@ class _Supervisor:
         """Since 3.2 (optional): what became of the SET_CONSTRAINT acts."""
         self.ext.calls.append("supervisor.constraint_outcomes")
         self.ext.outcomes.append(list(outcomes))
+
+    def sp1_needed(self, reasoning_tokens, stall, share) -> bool:
+        """Since 3.4 (optional): whether SP1 needs at_block after this reasoning block."""
+        if self.ext.args.get("fail") == "sp1_needed":
+            raise RuntimeError("sp1_needed failed on purpose")
+        val = self.ext.args.get("sp1_needed")
+        return True if val is None else bool(val)
 
     def at_block(self, event, room):
         return self._step("at_block")

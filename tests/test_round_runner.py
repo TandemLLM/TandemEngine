@@ -1234,6 +1234,245 @@ def test_a_backstop_count_closes_where_the_plain_decode_closes():
     return f"D2 at {', '.join(lines[:3])}, the pipe on and off: the plain decode's text"
 
 
+def test_sp1_needed_skips_quiet_blocks_and_queues_pipe_drafts():
+    """engine-ext-v1 3.4: a supervisor whose `sp1_needed` returns False below its cap or stall skips the runner's SP1
+    gate (`sp1_marks == 0`) so `QSE_RUNNER_PIPE=1` queues ahead-drafts in `_tails`, and returns True at the cap so the
+    close lands on the exact token of the slot loop and the plain decode."""
+    from engine.spec import ThinkBudget
+    from server import app
+    import test_supervisor_frame as F
+    tok = F.MonTok()
+    close_ids = tok.encode(F.CLOSE_TEXT)
+    vis_ids = tok.encode("</think>\n\n")
+
+    class _MockSup34:
+        watches_blocks = True
+
+        def __init__(self, cap: int):
+            self.cap = cap
+            self.close_counts = (cap,)
+            self.needed_calls = 0
+            self.block_calls = 0
+            self.acted = False
+            self.gave_up = None
+            self.cuts: list = []
+            self.hidden_tokens = 0
+            self.forwarding = None
+            self.forwarded_at = 0.0
+            self.resume_ms: list = []
+
+        def sp1_needed(self, reasoning_tokens, stall, share) -> bool:
+            self.needed_calls += 1
+            return bool(stall is not None or reasoning_tokens >= self.cap)
+
+        def at_block(self, ev, room):
+            self.block_calls += 1
+            if not self.acted and (ev.stall is not None or ev.reasoning_tokens >= self.cap):
+                self.acted = True
+                hidden = len(close_ids) - len(vis_ids)
+                self.hidden_tokens += hidden
+                from server import ext as ext_mod
+                return ext_mod.Event({"kind": "CLOSE_REASONING", "task": "B", "reason": "cap", "text": None,
+                                      "ids": list(close_ids), "visible": list(vis_ids), "hidden": hidden,
+                                      "budget": None, "detail": {}})
+            return None
+
+        def at_finish(self, ev, room):
+            return None
+
+        def done(self, outcome, detail):
+            return None
+
+    def kw(cap: int):
+        sup = _MockSup34(cap)
+        th = ThinkBudget(tok, budget=0)
+        app._watch_sync(sup, th)
+        return {"sup": sup, "think": th}
+
+    saved_pipe, real_prop, tail_seen = R.PIPE, R.Runner._propose, []
+
+    def spy_prop(self, tasks, t0, *, deadline=True):
+        if not deadline:
+            tail_seen.append(len(tasks))
+        return real_prop(self, tasks, t0, deadline=deadline)
+
+    R.Runner._propose = spy_prop
+    try:
+        R.PIPE = True
+        tail_seen.clear()
+        loop, run, st = _pair(lambda i: kw(200), n=28)
+        _same(loop, run, "mock34 quiet")
+        tail_drafts = sum(tail_seen)
+        assert st["sp1_marks"] == 0 and tail_drafts > 0, (st, tail_seen)
+        assert sum(v["n"] for v in R.RUNNER._tails_e.values()) > 0, R.RUNNER._tails_e
+        assert all(k["sup"].needed_calls > 0 and k["sup"].block_calls == 0 for _, _, k in run)
+        for pipe in (True, False):
+            R.PIPE = pipe
+            caps = (9, 14)
+            refs = _plain_refs(_prompts(2), 40, lambda i: kw(caps[i]))
+            loop, run, st = _pair(lambda i: kw(caps[i]), n=40)
+            _same(loop, run, f"mock34 cap pipe={pipe}")
+            assert st["sp1_marks"] == 2 and st["back"].get("sp1", 0) == 2, (pipe, st)
+            for i in range(2):
+                assert loop[i][0] == refs[i] and run[i][0] == refs[i], (pipe, i, refs[i], run[i][0])
+                assert run[i][2]["sup"].block_calls == 1 and run[i][2]["sup"].hidden_tokens > 0
+    finally:
+        R.PIPE = saved_pipe
+        R.Runner._propose = real_prop
+    return f"quiet: 0 SP1 marks, {tail_drafts} piped tail drafts; at caps (9, 14): 1 SP1 mark/lane == plain"
+
+
+def test_sp1_needed_through_the_monitor_matches_caps_grey_and_arms():
+    """engine-ext-v1 3.4 with TandemApp's Supervisor: quiet reasoning blocks skip SP1 and keep `QSE_RUNNER_PIPE=1`
+    ahead-drafting when `Supervisor.sp1_needed` is present; D2's backstop, a routed cap, D1's grey band and D1's stall
+    arms fire SP1 and match the slot loop's tokens, hidden spans and `COUNTS` (`_passes`) and the plain decode's text."""
+    import yaml
+    from engine.spec import ThinkBudget
+    from server import app
+    import test_supervisor_frame as F
+
+    def done_record(kw):
+        sup = kw["sup"]
+        passes = dict(getattr(sup, "_passes", {}) or {})
+        sup.finish("stop")
+        evs = [(e.get("task"), e.get("decision"), e.get("counts"), e.get("reason"))
+               for e in sup.monitor.journal.events()]
+        return passes, evs
+
+    def kw_backstop(cap: int):
+        k = _sup_kw(F.backstop(cap))
+        app._watch_sync(k["sup"], k["think"])
+        return k
+
+    def kw_routed(cap: int):
+        mon = F.monitor("on", {})
+        sup = F.begin(mon)
+        assert sup.route_budget(cap, task="route")
+        th = ThinkBudget(F.MonTok(), 0, arms=sup.arms, watch=(cap,))
+        app._watch_sync(sup, th)
+        return {"sup": sup, "think": th}
+
+    base_d1 = yaml.safe_load(open(F.policy_mod.DEFAULT_PATH))["tasks"]["D1"]
+    rep_grey = dict(base_d1["arms"]["repeat"], gram=1, window=12, min_tokens=16, every=4,
+                    grey=0.01, act=0.99, in_a_row=10)
+    grey_tasks = {"D1": {"rule": "reasoning_loop", "mode": "act", "close": F.CLOSE_TEXT,
+                         "arms": {"repeat": rep_grey}}}
+    stall_arms = {"loop": {"min_size": 1, "max_size": 8, "min_count": 2, "min_span": 6},
+                  "novelty": {"window": 8, "gram": 2, "min_tokens": 8, "below": 0.9}}
+    stall_tasks = {"D1": {"rule": "reasoning_loop", "mode": "act", "close": F.CLOSE_TEXT, "arms": stall_arms}}
+
+    saved_pipe, real_prop, tail_seen = R.PIPE, R.Runner._propose, []
+
+    def spy_prop(self, tasks, t0, *, deadline=True):
+        if not deadline:
+            tail_seen.append(len(tasks))
+        return real_prop(self, tasks, t0, deadline=deadline)
+
+    R.Runner._propose = spy_prop
+    try:
+        # 1. Quiet reasoning blocks below cap/stall
+        R.PIPE = True
+        tail_seen.clear()
+        loop, run, st = _pair(lambda i: kw_backstop(200), n=24)
+        _same(loop, run, "monitor quiet")
+        has_34 = callable(getattr(run[0][2]["sup"], "sp1_needed", None))
+        if has_34:
+            assert st["sp1_marks"] == 0 and sum(tail_seen) > 0, (st, tail_seen)
+        for i in range(2):
+            assert done_record(loop[i][2]) == done_record(run[i][2]), ("quiet counts", i)
+
+        # 2. D2 backstop, routed cap, D1 grey band, D1 stall arm (pipe on and off)
+        cases = (
+            ("d2", 40, lambda i: kw_backstop((9, 14)[i])),
+            ("routed", 40, lambda i: kw_routed((8, 12)[i])),
+            ("grey", 48, lambda i: _sup_kw(grey_tasks)),
+            ("stall", 48, lambda i: _sup_kw(stall_tasks)),
+        )
+        for label, n_tok, mk in cases:
+            for pipe in (True, False):
+                R.PIPE = pipe
+                tail_seen.clear()
+                refs = _plain_refs(_prompts(2), n_tok, mk)
+                loop, run, st = _pair(mk, n=n_tok)
+                _same(loop, run, f"{label} pipe={pipe}")
+                for i in range(2):
+                    assert loop[i][0] == refs[i] and run[i][0] == refs[i], (label, pipe, i)
+                    rec_l, rec_r = done_record(loop[i][2]), done_record(run[i][2])
+                    assert rec_l == rec_r, (label, pipe, i, rec_l, rec_r)
+                    if label == "grey":
+                        assert any("_grey" in str(r or "") for _, _, _, r in rec_r[1]), (pipe, i, rec_r[1])
+                if label == "grey" and has_34 and pipe:
+                    assert sum(tail_seen) > 0, (label, st)
+    finally:
+        R.PIPE = saved_pipe
+        R.Runner._propose = real_prop
+    return f"monitor (3.4={has_34}): quiet, D2, routed cap, D1 grey and D1 stall match tokens, spans and COUNTS"
+
+
+def test_a_raising_sp1_needed_detaches_cleanly_and_finishes():
+    """engine-ext-v1 3.4: a supervisor whose `sp1_needed` raises detaches on that block, counts
+    `qse_ext_errors_total{hook="sp1_needed"}` once per request, emits no SP1 marker (`at_block` is never asked), and
+    finishes with the headless stream's tokens."""
+    from engine.spec import ThinkBudget
+    from server.api import metrics
+    import test_supervisor_frame as F
+
+    class _BoomSup:
+        watches_blocks = True
+
+        def __init__(self):
+            self.block_calls = 0
+
+        def sp1_needed(self, reasoning_tokens, stall, share) -> bool:
+            raise RuntimeError("sp1_needed boom")
+
+        def at_block(self, ev, room):
+            self.block_calls += 1
+            return None
+
+        def at_finish(self, ev, room):
+            return None
+
+        def done(self, outcome, detail):
+            return None
+
+    cfg = T.tiny_config()
+    w = T.FakeWeights(cfg, seed=18)
+    prompts = _prompts(2)
+    refs = [T._greedy(cfg, w, p, 28) for p in prompts]
+    fulls = [p + r for p, r in zip(prompts, refs)]
+    base, _ = _serve(cfg, w, prompts, fulls, 28,
+                     lambda i: {"think": ThinkBudget(F.MonTok(), budget=0)}, runner=True)
+    before = metrics.ext_errors_total.values.get(("sp1_needed",), 0.0)
+    run, st = _serve(cfg, w, prompts, fulls, 28,
+                     lambda i: {"sup": _BoomSup(), "think": ThinkBudget(F.MonTok(), budget=0)}, runner=True)
+    after = metrics.ext_errors_total.values.get(("sp1_needed",), 0.0)
+    assert after == before + 2, (before, after)
+    assert st["sp1_marks"] == 0 and st["errors"] == 0, st
+    for i in range(2):
+        assert run[i][0] == base[i][0] and run[i][2]["sup"].block_calls == 0, (i, run[i][2]["sup"].block_calls)
+    return "raising sp1_needed detached once a request, counted hook='sp1_needed', 0 SP1 marks, headless tokens"
+
+
+def test_in_turn_narrator_slices_are_gated_when_parallel_slots_run():
+    """With side slots (`par is not None`), the round runner drives GPU passes and graph captures on its own thread
+    while the HTTP thread drains `task.q` without `par.turn` or `capture_lock.GUARD`; `use_voice`, `reader`,
+    `sh_inline` and `thoughts` in `server/app.py` each require `par is None`."""
+    import ast
+    src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "server", "app.py")).read()
+    tree = ast.parse(src)
+    guarded = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            name = node.targets[0].id
+            if name in ("use_voice", "reader", "sh_inline", "thoughts"):
+                seg = ast.get_source_segment(src, node.value) or ""
+                if "narr" in seg or "shadow_svc" in seg or "ui.voice" in seg:
+                    guarded[name] = "par is None" in seg
+    assert guarded == {"use_voice": True, "reader": True, "sh_inline": True, "thoughts": True}, guarded
+    return "use_voice, reader, sh_inline and thoughts all require `par is None`"
+
+
 def test_spd249_a_spent_budget_is_closed_on_the_slots_thread():
     """A client's reasoning budget, with and without a supervisor: the forced close (its phrase streamed) is
     the slot loop's."""

@@ -182,12 +182,16 @@ def test_the_optional_calls_are_named():
     obj = A.attach(host)
     names = set(E.CALLS)                     # 3.0: the writer is memory_writer, a call
     have = {n for n in names if callable(getattr(obj, n, None))}
-    # TandemApp's extension speaks a minor this host takes (3.2 on 3.3 since ENG-476)
+    # TandemApp's extension speaks a minor this host takes (3.2..3.4 on 3.4)
     assert names == have and E.accepts(A.EXT_API) is None, (sorted(names - have), A.EXT_API)
     watch = {n for n in vars(A.Watch) if not n.startswith("_")}
     sup_methods = set(E.SUPERVISOR)
     assert sup_methods <= watch, sorted(sup_methods - watch)
+    opt_since = {m["name"]: m.get("since") for m in json.load(
+        open(os.path.join(ROOT, "contracts", "engine-ext-v1", "ext.json")))["supervisor"]["optional_methods"]}
     for name in E.SUP_OPTIONAL:
+        if opt_since.get(name) and E.accepts(opt_since[name], A.EXT_API) is not None:
+            continue                     # added in a newer minor than this TandemApp checkout speaks
         assert name in watch or hasattr(_monitor_supervisor(), name), name
     # headless: the documented values, nothing asked
     plan = types.SimpleNamespace(active=True)

@@ -12617,8 +12617,14 @@ class Handler(BaseHTTPRequestHandler):
 
             if live_lines:
                 watch.say = prefill_line
-            # v3: the voice has its own thinking lines (and the template only after a silence)
-            use_voice = ui is not None and ui.voice is not None and STATE.get("narrator") is not None
+            # v3 / N2 / SR1: in-turn small-model slices (`Slot.run(held=True)`, `Slot.advance`)
+            # run on the HTTP thread assuming the single-lane lock holds the GPU between two of
+            # the turn's blocks, without `par.turn` or `capture_lock.GUARD` and with a whole-device
+            # `torch.cuda.synchronize`. With side slots (`par is not None`) the round runner drives
+            # the GPU and captures graphs on its own thread (as SRV-711 saw for `sh_inline`), so
+            # in-turn slices run only when `par is None`.
+            use_voice = (par is None and ui is not None and ui.voice is not None
+                         and STATE.get("narrator") is not None)
             think_at = ({"t0": None, "s": float(prog["thinking_every_s"]),
                          "n": int(prog["thinking_every_tokens"])}
                         if live_lines and in_think and not use_voice else None)
@@ -12627,7 +12633,8 @@ class Handler(BaseHTTPRequestHandler):
             narr = STATE.get("narrator")
             # SR1: `shadow.narrator: on` -- the summary is read from the session's shadow
             reader = (shadow_svc.thought_slot(shadow_key)
-                      if shadow_key is not None and shadow_cfg["narrator"] == "on" else None)
+                      if par is None and shadow_key is not None
+                      and shadow_cfg["narrator"] == "on" else None)
             # v3: one share of Qwen's time for the request's small-model work: the voice first,
             # the shadow's in-turn reading after it (narrator.Share)
             share = st_lines.share() if use_voice else None
@@ -12651,7 +12658,7 @@ class Handler(BaseHTTPRequestHandler):
                                           decode=lambda xs: tok.decode(xs,
                                                                        skip_special_tokens=True),
                                           reader=reader)
-                        if narr is not None and ui is not None
+                        if par is None and narr is not None and ui is not None
                         and ui_doc.get("narrator") == "thoughts" else None)
 
             ids: list[int] = []
