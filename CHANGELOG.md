@@ -2,6 +2,18 @@
 
 Releases of TandemEngine, TandemLLM's inference engine (TandemLLM up to 0.15.4; TandemApp's releases are in its own repository). Speed numbers are the benchmark row `serve-single-i256-o256-v1` (one request at a time, 256 prompt tokens, 256 generated, thinking off, greedy), mean tok/s with the lookup store off unless noted. [docs/measurement.md](docs/measurement.md) explains the row. Every release produces the same text as the one before it, except where an entry says otherwise.
 
+## 0.17.3, 2026-11-28
+
+### Hy4-flash
+
+- Native vision on Hy4-flash: loads the pack's 27-layer `model.vit.*` vision tower (`0.48 GB` on device) in fp32 with CUDA TF32 disabled inside `encode()`, runs `Hy4Preprocessor` normalization and the `perceive` 2x2 merger with `image_newline`, and threads 3D mRoPE positions across prompt chunks, decode/verify graphs, joint multi-lane verify, and `DFly2` speculation. `models/hy4-flash/card.json` marks `vision: true` when the tower is loaded.
+
+### Fixes
+
+- Quiet reasoning blocks no longer stall the round runner behind SP1 verdicts (`SPD-351`, `engine-ext-v1 3.4`): adds the optional supervisor method `sp1_needed(reasoning_tokens, stall, share) -> bool` (older 3.2/3.3 extensions keep their prior behaviour; `contracts/engine-ext-v1/compat/3.3/ext.json` is preserved). When `sp1_needed` returns `False`, `round_runner` skips the blocking SP1 verdict and keeps `QSE_RUNNER_PIPE=1` ahead-drafting and `QSE_RUNNER_BUSY_WORK=1` running while syncing `close_counts` via `_watch_sync`. On one DGX Spark (`hy4-3.56`, `/v1/chat/completions`, `conductor=on`, `monitor=on`), live `sp1_marks` dropped from 86,332 (~83.5 % of rounds blocked, `50,021.5 ms` `verdict_wait_ms`) to 0 on quiet thinking rounds (`1.91 ms` across 2,820 rounds; only exact reserve-budget closes fire), lifting warmed `chat-app` decode on a 1,650-token turn to 33.97 tok/s overall (31.11 tok/s inside `<think>`, 42.10 tok/s prose) against 33.94 tok/s on `X-Tandem: raw` (31.08 tok/s `<think>`, 42.12 tok/s prose; identical token stream and accept histogram).
+- In-turn GPU `voice`, `reader`, and `thoughts` narrator slices are gated behind `par is None` (`SPD-351`), matching `sh_inline`, so HTTP-thread CUDA work cannot collide with parallel decode passes or graph captures.
+- Tool-call closer scanning in `server/api/toolcall.py` and the `pythonic`/`argkey` formats uses a monotonic `_close_scan` cursor instead of rescanning the full buffer on every token (`SPD-351`).
+
 ## 0.17.2, 2026-11-27
 
 ### Hy4-flash
