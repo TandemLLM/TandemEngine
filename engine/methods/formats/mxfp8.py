@@ -15,17 +15,28 @@ BLOCK_K = 32
 
 
 def dequant_mxfp8_block32(q: torch.Tensor, scale_ue8m0: torch.Tensor, out_dtype: torch.dtype = torch.float32) -> torch.Tensor:
-    """Dequantize a 2D [N, K] float8_e4m3fn tensor with [ceil(N/32), ceil(K/32)] uint8/e8m0 scales."""
+    """Dequantize a 2D [N, K] float8_e4m3fn tensor with [N, K//32] ([1,32] block) or [ceil(N/32), ceil(K/32)] ([32,32] block) ue8m0 scales."""
     N, K = q.shape
     qf = q.float()
+    sc_raw = scale_ue8m0.to(torch.uint8) if scale_ue8m0.dtype != torch.uint8 else scale_ue8m0
+    if sc_raw.dtype != torch.uint8:
+        sc_raw = sc_raw.view(torch.uint8)
+    # Row-wise [1, 32] block scaling (used by real Inkling-2-Mini MXFP8 experts)
+    if sc_raw.shape[0] == N:
+        pad_k = (-K) % BLOCK_K
+        if pad_k:
+            qf = F.pad(qf, (0, pad_k))
+        kb = qf.shape[1] // BLOCK_K
+        exp = sc_raw[:, :kb].to(torch.int32) - 127
+        scale = torch.ldexp(torch.ones_like(exp, dtype=torch.float32), exp)
+        scale = torch.where(sc_raw[:, :kb] == 255, torch.zeros_like(scale), scale)
+        out = (qf.view(N, kb, BLOCK_K) * scale[:, :, None]).view(N, kb * BLOCK_K)[:, :K]
+        return out.to(out_dtype)
     pad_n = (-N) % BLOCK_M
     pad_k = (-K) % BLOCK_K
     if pad_n or pad_k:
         qf = F.pad(qf, (0, pad_k, 0, pad_n))
     nb, kb = qf.shape[0] // BLOCK_M, qf.shape[1] // BLOCK_K
-    sc_raw = scale_ue8m0.to(torch.uint8) if scale_ue8m0.dtype != torch.uint8 else scale_ue8m0
-    if sc_raw.dtype != torch.uint8:
-        sc_raw = sc_raw.view(torch.uint8)
     # IEEE-754 E8M0: value = 2**(u8 - 127); 255 is NaN sentinel (treated cleanly via ldexp).
     exp = sc_raw[:nb, :kb].to(torch.int32) - 127
     scale = torch.ldexp(torch.ones_like(exp, dtype=torch.float32), exp)
@@ -64,13 +75,14 @@ class MXFP8Weight:
 
 @dataclass
 class MXFP8MoEBank:
-    """3D MXFP8 expert bank: w13 [E, 2I, H] & w2 [E, H, I] with [32, 32] ue8m0 scales."""
+    """3D MXFP8 expert bank: w13 [E, 2I, H] & w2 [E, H, I] with ue8m0 scales."""
     w13: torch.Tensor
     w13_scale: torch.Tensor
     w2: torch.Tensor
     w2_scale: torch.Tensor
     E: int
     clamp: tuple[float, float] | None = None
+    interleaved: bool = False
 
     def dequant_expert(self, ex: int, dtype: torch.dtype = torch.float32) -> tuple[torch.Tensor, torch.Tensor]:
         return (dequant_mxfp8_block32(self.w13[ex], self.w13_scale[ex], out_dtype=dtype),

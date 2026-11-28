@@ -407,13 +407,15 @@ class RNNMarkovHead:
         self.fold_w = fold_w
         self.fold_b = fold_b
         self.row_norm = torch.linalg.vector_norm(fold_w, dim=-1)
+        self.rnn_proj_w32 = rnn_proj_w.float().contiguous()
+        self.rnn_proj_b32 = rnn_proj_b.float().contiguous()
 
-    def rnn_step(self, state: torch.Tensor, prev_token: int, hidden_j: torch.Tensor,
+    def rnn_step(self, state: torch.Tensor, prev_token, hidden_j: torch.Tensor,
                  f_rnn: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Advance RNN Markov state by 1 step: returns `(next_state, output_latent)`."""
-        prev_emb = self.markov_w1[int(prev_token)].float()
+        prev_emb = self.markov_w1[prev_token].float()
         inp = torch.cat([state.float(), prev_emb, hidden_j.float(), f_rnn.float()], dim=-1)
-        g, c, o = F.linear(inp, self.rnn_proj_w.float(), self.rnn_proj_b.float()).chunk(3, dim=-1)
+        g, c, o = F.linear(inp, self.rnn_proj_w32, self.rnn_proj_b32).chunk(3, dim=-1)
         z = torch.sigmoid(g)
         next_state = z * state.float() + (1.0 - z) * torch.tanh(c)
         latent = torch.tanh(o)
@@ -427,43 +429,61 @@ class RNNMarkovHead:
             logits = torch.tanh(logits / self.softcap) * self.softcap
         return logits
 
+    def _greedy_top1_tensors(self, base_logits: torch.Tensor, latent: torch.Tensor,
+                             k_seed: int = 128) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        s0 = base_logits.float() + self.fold_b
+        u = latent.float()
+        u_norm = torch.linalg.vector_norm(u)
+        top_idx = torch.topk(s0, min(k_seed, s0.numel()), sorted=False).indices
+        seed_vals = s0.index_select(0, top_idx) + torch.mv(self.fold_w.index_select(0, top_idx), u)
+        best_pos = seed_vals.argmax()
+        best_id = top_idx[best_pos]
+        best_val = seed_vals[best_pos]
+
+        upper = s0 + self.row_norm * u_norm
+        cand = torch.nonzero(upper >= (best_val - 1e-4), as_tuple=False).view(-1)
+        cand_vals = None
+        if cand.numel() > 0:
+            cand_vals = s0.index_select(0, cand) + torch.mv(self.fold_w.index_select(0, cand), u)
+            c_best_pos = cand_vals.argmax()
+            c_best_val = cand_vals[c_best_pos]
+            better = c_best_val > best_val
+            best_val = torch.where(better, c_best_val, best_val)
+            best_id = torch.where(better, cand[c_best_pos], best_id)
+        logits_eff = s0.clone()
+        logits_eff.index_copy_(0, top_idx, seed_vals)
+        if cand_vals is not None:
+            logits_eff.index_copy_(0, cand, cand_vals)
+        if self.softcap > 0:
+            logits_eff = torch.tanh(logits_eff / self.softcap) * self.softcap
+            best_eff = torch.tanh(best_val / self.softcap) * self.softcap
+        else:
+            best_eff = best_val
+        best_prob = torch.exp(best_eff - torch.logsumexp(logits_eff, dim=-1)).clamp(min=1e-6, max=1.0)
+        return best_id, best_val, best_prob
+
     def greedy_top1_pruned(self, base_logits: torch.Tensor, latent: torch.Tensor, k_seed: int = 128) -> tuple[int, float]:
         """Exact greedy top-1 token using Cauchy-Schwarz upper-bound pruning over `fold_w`.
 
         Note: `tanh(x / c) * c` is strictly increasing in `x`, so argmax before softcap equals argmax after softcap.
         """
-        s0 = base_logits.float() + self.fold_b
-        u = latent.float()
-        u_norm = float(torch.linalg.vector_norm(u).item())
-        top_idx = torch.topk(s0, min(k_seed, s0.numel()), sorted=False).indices
-        seed_vals = s0.index_select(0, top_idx) + torch.mv(self.fold_w.index_select(0, top_idx), u)
-        best_pos = int(seed_vals.argmax().item())
-        best_id = int(top_idx[best_pos].item())
-        best_val = float(seed_vals[best_pos].item())
-
-        upper = s0 + self.row_norm * u_norm
-        # Include tolerance margin for float32 rounding so zero borderline candidates are ever missed.
-        cand = torch.nonzero(upper >= (best_val - 1e-4), as_tuple=False).view(-1)
-        if cand.numel() > 0:
-            cand_vals = s0.index_select(0, cand) + torch.mv(self.fold_w.index_select(0, cand), u)
-            c_best_pos = int(cand_vals.argmax().item())
-            c_best_val = float(cand_vals[c_best_pos].item())
-            if c_best_val > best_val:
-                best_val = c_best_val
-                best_id = int(cand[c_best_pos].item())
-        return best_id, best_val
+        best_id, best_val, _ = self._greedy_top1_tensors(base_logits, latent, k_seed=k_seed)
+        return int(best_id.item()), float(best_val.item())
 
     def unroll_greedy(self, base_logits: torch.Tensor, hidden_rows: torch.Tensor,
                       anchor: int, f_rnn: torch.Tensor) -> tuple[list[int], list[float]]:
-        """Unroll all draft steps j=0..B-1 greedily with per-block state reset."""
+        """Unroll all draft steps j=0..B-1 greedily with per-block state reset and a single host readback."""
         state = torch.zeros(self.rank, dtype=torch.float32, device=f_rnn.device)
-        prev = int(anchor)
-        toks: list[int] = []
-        probs: list[float] = []
+        prev = torch.tensor(int(anchor), dtype=torch.long, device=f_rnn.device)
+        toks_t: list[torch.Tensor] = []
+        probs_t: list[torch.Tensor] = []
         for j in range(hidden_rows.shape[0]):
             state, latent = self.rnn_step(state, prev, hidden_rows[j], f_rnn)
-            best_id, best_logit = self.greedy_top1_pruned(base_logits[j], latent)
-            prev = best_id
-            toks.append(best_id)
-            probs.append(float(torch.sigmoid(torch.tensor(best_logit)).item()))
-        return toks, probs
+            prev, _, best_prob = self._greedy_top1_tensors(base_logits[j], latent)
+            toks_t.append(prev)
+            probs_t.append(best_prob)
+        if not toks_t:
+            return [], []
+        toks = torch.stack(toks_t).tolist()
+        probs = torch.stack(probs_t).tolist()
+        return [int(t) for t in toks], [float(p) for p in probs]

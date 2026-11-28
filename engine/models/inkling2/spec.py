@@ -4,6 +4,7 @@ from engine.models.adapter import EffortSpec, PromptSpec, ReasoningSpec, ServeSp
 
 EFFORT = EffortSpec(
     words=(
+        ("off", "none"),
         ("none", "none"),
         ("minimal", "minimal"),
         ("low", "low"),
@@ -20,7 +21,7 @@ SERVE_SPEC = ServeSpec(
     side_slots=True,
     reasoning=ReasoningSpec(
         opens_itself=True,
-        close="</think>",
+        close="<|end_message|><|message_model|><|content_text|>",
         effort=EFFORT,
     ),
     prompt=PromptSpec(system_first=True),

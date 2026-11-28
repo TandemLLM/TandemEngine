@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 from typing import Any
 
 import numpy as np
@@ -42,7 +43,10 @@ _G = Props(False, "G", False)
 
 
 def _norm_rms_fp32(x: torch.Tensor, weight: torch.Tensor | None, eps: float) -> torch.Tensor:
-    if not x.is_cuda and x.shape[0] > 1 and x.dim() >= 2:
+    if x.is_cuda:
+        from tools.k_attn_res import rms_norm_row
+        return rms_norm_row(x, weight, eps, out_dtype=torch.float32)
+    if x.shape[0] > 1 and x.dim() >= 2:
         return torch.cat([_norm_rms_fp32(x[i:i + 1], weight, eps) for i in range(x.shape[0])], dim=0)
     xf = x.float()
     y = xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + eps)
@@ -62,6 +66,18 @@ def host_rows(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor | None = None,
     return y if out is None else out.copy_(y)
 
 
+def dev_rows(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor | None = None, f32: bool = False) -> torch.Tensor:
+    """Row-invariant CUDA linear for small row counts (`M <= BLOCK_ROWS`) so decode and verify match bit-for-bit."""
+    xc = x.contiguous()
+    if xc.dtype == torch.bfloat16 and w.dtype == torch.bfloat16:
+        from tools.k_attn_res import linear_rows
+        return linear_rows(xc, w, out=out, f32=f32)
+    from tools import k_gemv_tile as KT
+    y = KT.gemv(xc.to(torch.bfloat16), w)
+    y = y if f32 else y.to(x.dtype)
+    return y if out is None else out.copy_(y)
+
+
 def _cpu_row_linear(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     if x.is_cuda or x.shape[0] <= 1:
         return F.linear(x, w)
@@ -69,6 +85,9 @@ def _cpu_row_linear(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
 
 
 def _l2_clip(x: torch.Tensor, thr: float) -> torch.Tensor:
+    if x.is_cuda and x.dim() == 3:
+        from tools.k_attn_res import qk_clip_log_row
+        return qk_clip_log_row(x, thr)
     if not x.is_cuda and x.shape[0] > 1:
         return torch.cat([_l2_clip(x[i:i + 1], thr) for i in range(x.shape[0])], dim=0)
     dt = x.dtype
@@ -130,6 +149,9 @@ def _sconv_static_step(x: torch.Tensor, state: torch.Tensor, w_conv: torch.Tenso
                        csrc: torch.Tensor, scratch: torch.Tensor | None, taps: int,
                        write: bool = False, update_in_place: bool = False) -> torch.Tensor:
     """Static causal short conv (`k=taps`), exact match to HF ShortConvolution in fp32."""
+    if x.is_cuda and taps == 4:
+        from tools.k_sconv_dyn import sconv_static_cuda
+        return sconv_static_cuda(x, state, w_conv, csrc, scratch, taps, write=write, update_in_place=update_in_place)
     S = taps - 1
     dt = x.dtype
     xf = x.float()
@@ -159,11 +181,16 @@ def _sconv_dynamic_step(x: torch.Tensor, dyn_w: torch.Tensor, state: torch.Tenso
                         scratch: torch.Tensor | None, taps: int,
                         write: bool = False, update_in_place: bool = False) -> torch.Tensor:
     """Dynamic causal short conv (`k=taps`), exact match to HF DynamicShortConvolution in fp32."""
+    if x.is_cuda and taps == 4:
+        from tools.k_sconv_dyn import sconv_dynamic_cuda
+        return sconv_dynamic_cuda(x, dyn_w, state, static_w, num_heads, csrc, scratch, taps,
+                                  write=write, update_in_place=update_in_place)
     S = taps - 1
     M, C = x.shape
     dt = x.dtype
     dw = dyn_w.float().view(M, num_heads, 1, taps)
-    weights = static_w.float().t().view(num_heads, C // num_heads, taps) + dw
+    st_flat = static_w.float().t() if static_w.shape[0] == taps else static_w.float()
+    weights = st_flat.view(num_heads, C // num_heads, taps) + dw
     xf = x.float()
     if scratch is not None:
         scratch[:M].copy_(xf)
@@ -224,6 +251,9 @@ class Inkling2HeadOp(Op):
     def weights(self) -> dict:
         return {"head": self.w}
 
+    def columns(self) -> tuple:
+        return ("slot",) if self.end_tap_key is not None else ()
+
     def _apply(self, n: torch.Tensor, prod, out=None):
         lg = prod(n, None, True).float()
         if self.softcap > 0:
@@ -249,10 +279,18 @@ class Inkling2HeadOp(Op):
         def run(ctx, n):
             parts = ctx.parts
             if tap_key is not None:
+                cap = torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
                 for q in parts:
                     sink = sink_of(q)
                     if sink is not None and tap_key in sink.rows:
-                        sink.put(tap_key, int(q.start), n[q.sl] if len(parts) > 1 else n[:int(q.M)])
+                        rows_n = n[q.sl] if len(parts) > 1 else n[:int(q.M)]
+                        slot_col = q.d.get("slot")
+                        if slot_col is not None and slot_col.numel() >= rows_n.shape[0]:
+                            sink.rows[tap_key].index_copy_(0, slot_col[:rows_n.shape[0]].long(), rows_n)
+                            if not cap:
+                                sink.hi[tap_key] = int(q.start) + int(rows_n.shape[0])
+                        else:
+                            sink.put(tap_key, int(q.start), rows_n)
             if len(parts) == 1:
                 rb = parts[0].rb
                 rb["hidden"].copy_(n)
@@ -275,7 +313,13 @@ class Inkling2HeadOp(Op):
                 if tap_key is not None:
                     sink = sink_of(q)
                     if sink is not None and tap_key in sink.rows:
-                        sink.put(tap_key, int(q.start), nq)
+                        a = int(q.start)
+                        b = a + int(nq.shape[0])
+                        buf = sink.rows[tap_key]
+                        if b > buf.shape[0]:
+                            raise ValueError(f"tap {tap_key!r}: rows to {b} past the sink's {buf.shape[0]}")
+                        buf[a:b].copy_(nq)
+                        sink.hi[tap_key] = b
                 mode = q.rb.get("head", "last")
                 q.rb["hidden"] = nq
                 q.rb["logits"] = None if mode == "none" else step(ctx, nq[-1:] if mode == "last" else nq)
@@ -332,10 +376,64 @@ class Inkling2AttnOp(Op):
             self.vs_w = W[sa + "v_proj.sconv.conv1d.weight"]
             self.ks_static = self.ks_proj = self.vs_static = self.vs_proj = None
 
+        # Pack same-input BF16 CUDA projections into contiguous weight banks (zero-copy views keep weights() intact).
+        self._w_all_in = self._w_qrsg = self._w_kk = self._w_vv = None
+        if self.wq.is_cuda and dtype == torch.bfloat16:
+            if not self.is_global and all(
+                torch.is_tensor(t) and t.dtype == torch.bfloat16
+                for t in (self.wq, self.wk, self.wv, self.wrel, self.wsink, self.wo_gate)
+            ):
+                pack = (self.wq, self.wk, self.wv, self.wrel, self.wsink, self.wo_gate)
+                cat = torch.cat(pack, dim=0).contiguous()
+                sizes = [t.shape[0] for t in pack]
+                self.wq, self.wk, self.wv, self.wrel, self.wsink, self.wo_gate = cat.split(sizes, dim=0)
+                for key, view in zip(
+                    ("q_proj.linear.weight", "k_proj.linear.weight", "v_proj.linear.weight",
+                     "relative_position_bias.linear.weight", "sink_proj.weight", "o_proj.gate_proj.weight"),
+                    (self.wq, self.wk, self.wv, self.wrel, self.wsink, self.wo_gate),
+                ):
+                    W[sa + key] = view
+                self._w_all_in = (cat, sizes)
+            elif self.is_global:
+                if all(torch.is_tensor(t) and t.dtype == torch.bfloat16
+                       for t in (self.wq, self.wrel, self.wsink, self.wo_gate)):
+                    p_q = (self.wq, self.wrel, self.wsink, self.wo_gate)
+                    c_q = torch.cat(p_q, dim=0).contiguous()
+                    s_q = [t.shape[0] for t in p_q]
+                    self.wq, self.wrel, self.wsink, self.wo_gate = c_q.split(s_q, dim=0)
+                    for key, view in zip(
+                        ("q_proj.linear.weight", "relative_position_bias.linear.weight",
+                         "sink_proj.weight", "o_proj.gate_proj.weight"),
+                        (self.wq, self.wrel, self.wsink, self.wo_gate),
+                    ):
+                        W[sa + key] = view
+                    self._w_qrsg = (c_q, s_q)
+                if all(torch.is_tensor(t) and t.dtype == torch.bfloat16 for t in (self.wk, self.ks_proj)):
+                    c_k = torch.cat((self.wk, self.ks_proj), dim=0).contiguous()
+                    s_k = [self.wk.shape[0], self.ks_proj.shape[0]]
+                    self.wk, self.ks_proj = c_k.split(s_k, dim=0)
+                    W[sa + "k_proj.linear.weight"] = self.wk
+                    W[sa + "k_proj.sconv.weight_proj.weight"] = self.ks_proj
+                    self._w_kk = (c_k, s_k)
+                if all(torch.is_tensor(t) and t.dtype == torch.bfloat16 for t in (self.wv, self.vs_proj)):
+                    c_v = torch.cat((self.wv, self.vs_proj), dim=0).contiguous()
+                    s_v = [self.wv.shape[0], self.vs_proj.shape[0]]
+                    self.wv, self.vs_proj = c_v.split(s_v, dim=0)
+                    W[sa + "v_proj.linear.weight"] = self.wv
+                    W[sa + "v_proj.sconv.weight_proj.weight"] = self.vs_proj
+                    self._w_vv = (c_v, s_v)
+
         self.k_name, self.v_name = f"k.{vi}", f"v.{vi}"
         self.bk_name, self.bv_name = f"bk.{vi}", f"bv.{vi}"
         self.ks_sec, self.vs_sec, self.as_sec = f"ks.{vi}", f"vs.{vi}", f"as.{vi}"
         self.ks_sc, self.vs_sc, self.as_sc = f"ksc.{vi}", f"vsc.{vi}", f"asc.{vi}"
+        if self.is_global:
+            self.cls_key = "attn"
+            self.ctx_class = self._ctx_class
+
+    def _ctx_class(self, rows: int, cap: int) -> int:
+        from tools.k_rel_sink_attn import class_of
+        return class_of(rows, cap)
 
     def weights(self) -> dict:
         out = {
@@ -377,7 +475,7 @@ class Inkling2AttnOp(Op):
         return StateDecl(sections=tuple(secs), views=views, scratch=tuple(sc))
 
     def columns(self) -> tuple:
-        return ("pos", "slot", "csrc") if self.window is None else ("pos", "slot", "csrc")
+        return ("pos", "slot", "ctl", "anc", "csrc")
 
     def column(self, name: str):
         if name == "csrc":
@@ -412,7 +510,15 @@ class Inkling2AttnOp(Op):
     def _norm_q(self, q_lin: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
         M = q_lin.shape[0]
         qh = q_lin.view(M, self.hq, self.D)
-        if not qh.is_cuda and M > 1:
+        if qh.is_cuda:
+            from tools.k_attn_res import qk_clip_log_row
+            return qk_clip_log_row(
+                qh, self.qk_clip, scale_w=self.q_scale,
+                pos=pos if self.is_global else None,
+                log_alpha=self.cfg.log_scaling_alpha,
+                log_n_floor=self.cfg.log_scaling_n_floor,
+            )
+        if M > 1:
             return torch.cat([self._norm_q(q_lin[i:i + 1], pos[i:i + 1]) for i in range(M)], dim=0)
         dt = qh.dtype
         qf = qh.float() * self.q_scale.float()
@@ -425,7 +531,15 @@ class Inkling2AttnOp(Op):
     def _norm_rel(self, r_lin: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
         M = r_lin.shape[0]
         rh = r_lin.view(M, self.hq, self.cfg.d_rel)
-        if not rh.is_cuda and M > 1:
+        if rh.is_cuda:
+            from tools.k_attn_res import qk_clip_log_row
+            return qk_clip_log_row(
+                rh, self.rel_clip, scale_w=self.rel_scale,
+                pos=pos if self.is_global else None,
+                log_alpha=self.cfg.log_scaling_alpha,
+                log_n_floor=self.cfg.log_scaling_n_floor,
+            )
+        if M > 1:
             return torch.cat([self._norm_rel(r_lin[i:i + 1], pos[i:i + 1]) for i in range(M)], dim=0)
         dt = rh.dtype
         rf = rh.float() * self.rel_scale.float()
@@ -482,27 +596,42 @@ class Inkling2AttnOp(Op):
     def bind(self, regime: str, device=None, rows: int | None = None) -> list[Step]:
         check_regime(regime)
         lin_fmt = self.formats
-        q_p = pick(lin_fmt, self.wq).bind(self.wq, regime, device, rows)
-        k_p = pick(lin_fmt, self.wk).bind(self.wk, regime, device, rows)
-        v_p = pick(lin_fmt, self.wv).bind(self.wv, regime, device, rows)
-        r_p = pick(lin_fmt, self.wrel).bind(self.wrel, regime, device, rows)
-        s_p = pick(lin_fmt, self.wsink).bind(self.wsink, regime, device, rows)
-        g_p = pick(lin_fmt, self.wo_gate).bind(self.wo_gate, regime, device, rows)
+        all_p = pick(lin_fmt, self._w_all_in[0]).bind(self._w_all_in[0], regime, device, rows) if self._w_all_in else None
+        qrsg_p = pick(lin_fmt, self._w_qrsg[0]).bind(self._w_qrsg[0], regime, device, rows) if self._w_qrsg else None
+        kk_p = pick(lin_fmt, self._w_kk[0]).bind(self._w_kk[0], regime, device, rows) if self._w_kk else None
+        vv_p = pick(lin_fmt, self._w_vv[0]).bind(self._w_vv[0], regime, device, rows) if self._w_vv else None
+
+        q_p = None if (all_p or qrsg_p) else pick(lin_fmt, self.wq).bind(self.wq, regime, device, rows)
+        r_p = None if (all_p or qrsg_p) else pick(lin_fmt, self.wrel).bind(self.wrel, regime, device, rows)
+        s_p = None if (all_p or qrsg_p) else pick(lin_fmt, self.wsink).bind(self.wsink, regime, device, rows)
+        g_p = None if (all_p or qrsg_p) else pick(lin_fmt, self.wo_gate).bind(self.wo_gate, regime, device, rows)
+        k_p = None if (all_p or kk_p) else pick(lin_fmt, self.wk).bind(self.wk, regime, device, rows)
+        v_p = None if (all_p or vv_p) else pick(lin_fmt, self.wv).bind(self.wv, regime, device, rows)
         o_p = pick(lin_fmt, self.wo).bind(self.wo, regime, device, rows)
-        ks_p = pick(lin_fmt, self.ks_proj).bind(self.ks_proj, regime, device, rows) if self.is_global else None
-        vs_p = pick(lin_fmt, self.vs_proj).bind(self.vs_proj, regime, device, rows) if self.is_global else None
+        ks_p = None if (not self.is_global or kk_p) else pick(lin_fmt, self.ks_proj).bind(self.ks_proj, regime, device, rows)
+        vs_p = None if (not self.is_global or vv_p) else pick(lin_fmt, self.vs_proj).bind(self.vs_proj, regime, device, rows)
         chunk = (regime == "chunk")
 
         def run(ctx, x):
             q_in, k_in, v_in = x if isinstance(x, tuple) else (x, x, x)
-            q_all = q_p(q_in)
-            k_all = k_p(k_in)
-            v_all = v_p(v_in)
-            r_all = r_p(q_in)
-            sink_all = s_p(q_in)
-            gate_all = g_p(q_in)
-            ks_dyn_all = ks_p(k_in) if self.is_global else None
-            vs_dyn_all = vs_p(v_in) if self.is_global else None
+            if all_p is not None:
+                q_all, k_all, v_all, r_all, sink_all, gate_all = all_p(q_in).split(self._w_all_in[1], dim=-1)
+                ks_dyn_all = vs_dyn_all = None
+            else:
+                if qrsg_p is not None:
+                    q_all, r_all, sink_all, gate_all = qrsg_p(q_in).split(self._w_qrsg[1], dim=-1)
+                else:
+                    q_all, r_all, sink_all, gate_all = q_p(q_in), r_p(q_in), s_p(q_in), g_p(q_in)
+                if kk_p is not None:
+                    k_all, ks_dyn_all = kk_p(k_in).split(self._w_kk[1], dim=-1)
+                else:
+                    k_all = k_p(k_in)
+                    ks_dyn_all = ks_p(k_in) if self.is_global else None
+                if vv_p is not None:
+                    v_all, vs_dyn_all = vv_p(v_in).split(self._w_vv[1], dim=-1)
+                else:
+                    v_all = v_p(v_in)
+                    vs_dyn_all = vs_p(v_in) if self.is_global else None
 
             parts = ctx.parts
             attn_outs = []
@@ -533,61 +662,123 @@ class Inkling2AttnOp(Op):
                 k_new = kh.transpose(0, 1)  # [Hk, M, D]
                 v_new = vh.transpose(0, 1)
 
-                L = int(p.start)
-                if self.window is not None:
-                    W = self.window
-                    past_lo = max(0, L - (W - 1))
-                    n_past = L - past_lo
-                    if n_past > 0:
-                        ring_idx = (torch.arange(past_lo, L, device=k_new.device) % W).long()
-                        k_past = st[self.k_name].index_select(1, ring_idx)
-                        v_past = st[self.v_name].index_select(1, ring_idx)
-                        k_vis = torch.cat([k_past, k_new], dim=1)
-                        v_vis = torch.cat([v_past, v_new], dim=1)
-                        kv_pos = torch.cat([torch.arange(past_lo, L, device=pos.device, dtype=pos.dtype), pos])
+                if q_all.is_cuda and not chunk:
+                    from tools.k_rel_sink_attn import class_of, rel_sink_attn_rows
+                    if self.window is not None:
+                        W = self.window
+                        sc[self.bk_name][:, :p.M].copy_(k_new)
+                        sc[self.bv_name][:, :p.M].copy_(v_new)
+                        o_part = rel_sink_attn_rows(
+                            qh, st[self.k_name], st[self.v_name], rh, self.rel_proj, sink_all[sl],
+                            pos, p.d["ctl"][:p.M], p.d["anc"][:p.M], 1,
+                            window=W, rel_extent=self.rel_extent,
+                            k_blk=sc[self.bk_name], v_blk=sc[self.bv_name],
+                        )
+                        if ctx.write and p.M == 1:
+                            ring_slot = (p.d["slot"][:1] % W).long()
+                            st[self.k_name].index_copy_(1, ring_slot, k_new[:, :1])
+                            st[self.v_name].index_copy_(1, ring_slot, v_new[:, :1])
                     else:
-                        k_vis, v_vis, kv_pos = k_new, v_new, pos
-                    if chunk or (ctx.write and p.M == 1):
+                        slots = p.d["slot"][:p.M].long()
+                        st[self.k_name].index_copy_(1, slots, k_new)
+                        st[self.v_name].index_copy_(1, slots, v_new)
+                        ns = p.cls["attn"] if getattr(p, "cls", None) else class_of(p.state.length + p.M, p.state.cap)
+                        bufs = p.rb.setdefault("attn", {}).setdefault(ns, {})
+                        o_part = rel_sink_attn_rows(
+                            qh, st[self.k_name], st[self.v_name], rh, self.rel_proj, sink_all[sl],
+                            pos, p.d["ctl"][:p.M], p.d["anc"][:p.M], ns,
+                            window=0, rel_extent=self.rel_extent, bufs=bufs,
+                        )
+                elif q_all.is_cuda and chunk:
+                    from tools.k_rel_sink_attn import rel_sink_attn_chunk
+                    L = int(p.start)
+                    if self.window is not None:
+                        W = self.window
+                        past_lo = max(0, L - (W - 1))
+                        n_past = L - past_lo
+                        if n_past > 0:
+                            ring_idx = (torch.arange(past_lo, L, device=k_new.device) % W).long()
+                            k_vis = torch.cat([st[self.k_name].index_select(1, ring_idx), k_new], dim=1)
+                            v_vis = torch.cat([st[self.v_name].index_select(1, ring_idx), v_new], dim=1)
+                        else:
+                            k_vis, v_vis = k_new, v_new
+                        o_part = rel_sink_attn_chunk(
+                            qh, k_vis, v_vis, rh, self.rel_proj, sink_all[sl],
+                            pos, kv_start=past_lo, window=W, rel_extent=self.rel_extent,
+                        )
                         if p.M >= W:
-                            st[self.k_name].index_copy_(1, (torch.arange(L + p.M - W, L + p.M, device=k_new.device) % W).long(), k_new[:, -W:])
-                            st[self.v_name].index_copy_(1, (torch.arange(L + p.M - W, L + p.M, device=k_new.device) % W).long(), v_new[:, -W:])
+                            ring_up = (torch.arange(L + p.M - W, L + p.M, device=k_new.device) % W).long()
+                            st[self.k_name].index_copy_(1, ring_up, k_new[:, -W:])
+                            st[self.v_name].index_copy_(1, ring_up, v_new[:, -W:])
                         else:
                             slots = (torch.arange(L, L + p.M, device=k_new.device) % W).long()
                             st[self.k_name].index_copy_(1, slots, k_new)
                             st[self.v_name].index_copy_(1, slots, v_new)
                     else:
-                        sc[self.bk_name][:, :p.M].copy_(k_new)
-                        sc[self.bv_name][:, :p.M].copy_(v_new)
+                        slots = p.d["slot"][:p.M].long()
+                        st[self.k_name].index_copy_(1, slots, k_new)
+                        st[self.v_name].index_copy_(1, slots, v_new)
+                        k_vis = st[self.k_name][:, :L + p.M]
+                        v_vis = st[self.v_name][:, :L + p.M]
+                        o_part = rel_sink_attn_chunk(
+                            qh, k_vis, v_vis, rh, self.rel_proj, sink_all[sl],
+                            pos, kv_start=0, window=0, rel_extent=self.rel_extent,
+                        )
                 else:
-                    slots = p.d["slot"][:p.M].long()
-                    st[self.k_name].index_copy_(1, slots, k_new)
-                    st[self.v_name].index_copy_(1, slots, v_new)
-                    k_vis = st[self.k_name][:, :L + p.M]
-                    v_vis = st[self.v_name][:, :L + p.M]
-                    if chunk or p.M == 1:
-                        kv_pos = torch.arange(L + p.M, device=pos.device, dtype=pos.dtype)
+                    L = int(p.start)
+                    if self.window is not None:
+                        W = self.window
+                        past_lo = max(0, L - (W - 1))
+                        n_past = L - past_lo
+                        if n_past > 0:
+                            ring_idx = (torch.arange(past_lo, L, device=k_new.device) % W).long()
+                            k_past = st[self.k_name].index_select(1, ring_idx)
+                            v_past = st[self.v_name].index_select(1, ring_idx)
+                            k_vis = torch.cat([k_past, k_new], dim=1)
+                            v_vis = torch.cat([v_past, v_new], dim=1)
+                            kv_pos = torch.cat([torch.arange(past_lo, L, device=pos.device, dtype=pos.dtype), pos])
+                        else:
+                            k_vis, v_vis, kv_pos = k_new, v_new, pos
+                        if chunk or (ctx.write and p.M == 1):
+                            if p.M >= W:
+                                st[self.k_name].index_copy_(1, (torch.arange(L + p.M - W, L + p.M, device=k_new.device) % W).long(), k_new[:, -W:])
+                                st[self.v_name].index_copy_(1, (torch.arange(L + p.M - W, L + p.M, device=k_new.device) % W).long(), v_new[:, -W:])
+                            else:
+                                slots = (torch.arange(L, L + p.M, device=k_new.device) % W).long()
+                                st[self.k_name].index_copy_(1, slots, k_new)
+                                st[self.v_name].index_copy_(1, slots, v_new)
+                        else:
+                            sc[self.bk_name][:, :p.M].copy_(k_new)
+                            sc[self.bv_name][:, :p.M].copy_(v_new)
                     else:
-                        kv_pos = torch.cat([torch.arange(L, device=pos.device, dtype=pos.dtype), pos])
+                        slots = p.d["slot"][:p.M].long()
+                        st[self.k_name].index_copy_(1, slots, k_new)
+                        st[self.v_name].index_copy_(1, slots, v_new)
+                        k_vis = st[self.k_name][:, :L + p.M]
+                        v_vis = st[self.v_name][:, :L + p.M]
+                        if chunk or p.M == 1:
+                            kv_pos = torch.arange(L + p.M, device=pos.device, dtype=pos.dtype)
+                        else:
+                            kv_pos = torch.cat([torch.arange(L, device=pos.device, dtype=pos.dtype), pos])
 
-                if chunk or p.M == 1:
-                    dist = pos[:, None] - kv_pos[None, :]
-                    mask = (dist >= 0) if self.window is None else ((dist >= 0) & (dist < self.window))
-                else:
-                    # Tree verify: block rows j are visible ONLY if j is in the path (`anc`) of row i!
-                    walk = p.state.block
-                    paths = walk[2] if walk is not None else [list(range(i + 1)) for i in range(p.M)]
-                    m_past = torch.ones((p.M, L if self.window is None else (L - max(0, L - (self.window - 1)))),
-                                        dtype=torch.bool, device=pos.device)
-                    if self.window is not None and m_past.shape[1] > 0:
-                        past_p = torch.arange(max(0, L - (self.window - 1)), L, device=pos.device, dtype=pos.dtype)
-                        d_p = pos[:, None] - past_p[None, :]
-                        m_past = (d_p >= 0) & (d_p < self.window)
-                    m_blk = torch.zeros((p.M, p.M), dtype=torch.bool, device=pos.device)
-                    for r_idx, pa in enumerate(paths):
-                        m_blk[r_idx, pa] = True
-                    mask = torch.cat([m_past, m_blk], dim=1) if m_past.shape[1] > 0 else m_blk
+                    if chunk or p.M == 1:
+                        dist = pos[:, None] - kv_pos[None, :]
+                        mask = (dist >= 0) if self.window is None else ((dist >= 0) & (dist < self.window))
+                    else:
+                        walk = p.state.block
+                        paths = walk[2] if walk is not None else [list(range(i + 1)) for i in range(p.M)]
+                        m_past = torch.ones((p.M, L if self.window is None else (L - max(0, L - (self.window - 1)))),
+                                            dtype=torch.bool, device=pos.device)
+                        if self.window is not None and m_past.shape[1] > 0:
+                            past_p = torch.arange(max(0, L - (self.window - 1)), L, device=pos.device, dtype=pos.dtype)
+                            d_p = pos[:, None] - past_p[None, :]
+                            m_past = (d_p >= 0) & (d_p < self.window)
+                        m_blk = torch.zeros((p.M, p.M), dtype=torch.bool, device=pos.device)
+                        for r_idx, pa in enumerate(paths):
+                            m_blk[r_idx, pa] = True
+                        mask = torch.cat([m_past, m_blk], dim=1) if m_past.shape[1] > 0 else m_blk
 
-                o_part = self._attend(qh, k_vis, v_vis, rh, sink_all[sl], pos, kv_pos, mask_vis=mask)
+                    o_part = self._attend(qh, k_vis, v_vis, rh, sink_all[sl], pos, kv_pos, mask_vis=mask)
                 g_sl = gate_all[sl].float()
                 if not o_part.is_cuda and o_part.shape[0] > 1:
                     o_part = torch.cat([
@@ -685,7 +876,10 @@ class Inkling2MoEOp(Op):
             w13_ex, w2_ex = (self.bank.dequant_expert(ex, dtype=x.dtype)
                              if hasattr(self.bank, "dequant_expert") else (self.bank.w13[ex], self.bank.w2[ex]))
             gu = _cpu_row_linear(x[tok_idx], w13_ex.to(x.dtype))
-            gate, up = gu.chunk(2, dim=-1)
+            if getattr(self.bank, "interleaved", False):
+                gate, up = gu.unflatten(-1, (-1, 2)).unbind(-1)
+            else:
+                gate, up = gu.chunk(2, dim=-1)
             gf, uf = gate.float(), up.float()
             if not x.is_cuda and gf.shape[0] > 1:
                 act = torch.cat([
@@ -705,8 +899,11 @@ class Inkling2MoEOp(Op):
         chunk = (regime == "chunk")
 
         def run(ctx, x):
-            flat = x.float()
-            logits = _cpu_row_linear(flat, self.gate_w.float())
+            if x.is_cuda and x.shape[0] <= BLOCK_ROWS:
+                logits = dev_rows(x, self.gate_w, f32=True)
+            else:
+                flat = x.float()
+                logits = _cpu_row_linear(flat, self.gate_w.float())
             if not x.is_cuda and logits.shape[0] > 1:
                 scores = torch.cat([torch.sigmoid(logits[r:r + 1]) for r in range(logits.shape[0])], dim=0)
             else:
@@ -743,11 +940,14 @@ def describe(cfg: Inkling2Config, loaded: N.LoadedInkling2, device="cpu", max_le
              dtype: torch.dtype = torch.bfloat16) -> Model:
     W = loaded.W
     use_cuda = str(device).startswith("cuda")
-    plain_fmt = Plain() if use_cuda else Plain(rows=host_rows, rows_max=BLOCK_ROWS, cast=True)
+    plain_fmt = Plain(rows=dev_rows, rows_max=BLOCK_ROWS, chunk="linear") if use_cuda else Plain(
+        rows=host_rows, rows_max=BLOCK_ROWS, cast=True
+    )
     formats = (Nvfp4(), MXFP8Linear(), plain_fmt)
     cp_q = W.get("message_input.query")
     residual = ResidualAttnBlocks(
-        eps=cfg.rms_norm_eps, normalize_values=cfg.attn_res_normalize_values, cross_pass_queries=cp_q, dtype=dtype
+        eps=cfg.rms_norm_eps, normalize_values=cfg.attn_res_normalize_values, cross_pass_queries=cp_q, dtype=dtype,
+        row_linear=dev_rows if use_cuda else None,
     )
     tap_ids = list(cfg.mtp_config["target_layer_ids"]) if cfg.mtp_config else []
     end_tap_key = cfg.num_layer_visits if (tap_ids and tap_ids[-1] == cfg.num_layer_visits) else None
@@ -792,7 +992,10 @@ def describe(cfg: Inkling2Config, loaded: N.LoadedInkling2, device="cpu", max_le
                           open=mlp_open, close=mlp_close))
 
     embed_op = Inkling2EmbedOp(W["embed_tokens.weight"], W["embed_tokens.embed_norm.weight"], cfg.rms_norm_eps, dtype)
-    head_op = Inkling2HeadOp(W["lm_head.weight"], cfg.final_logit_softcapping, formats=formats, end_tap_key=end_tap_key)
+    lm_w = W["lm_head.weight"]
+    if lm_w.shape[0] > cfg.unpadded_vocab_size:
+        lm_w = lm_w[:cfg.unpadded_vocab_size].contiguous()
+    head_op = Inkling2HeadOp(lm_w, cfg.final_logit_softcapping, formats=formats, end_tap_key=end_tap_key)
     end_kw = {"query": W["final_input.query"], "norm": W["norm.weight"]}
     return Model(
         embed=embed_op, residual=residual, sites=sites, head=head_op, pick=Pick(),
@@ -866,6 +1069,15 @@ def _head_hook(srv):
     return build_dspark_head(srv, cfg, loaded)
 
 
+def _profile_of(path: str) -> str:
+    low = os.path.basename(os.path.abspath(path)).lower()
+    if "mini" in low:
+        return "inkling2-mini-nvfp4"
+    if "small" in low and "mxfp8" in low:
+        return "inkling2-small-mxfp8"
+    return f"inkling2-{low}"
+
+
 FAMILY = build.Family(
     label="Inkling-2",
     model_id="inkling-2",
@@ -874,6 +1086,8 @@ FAMILY = build.Family(
     load=N.load,
     describe=describe,
     tokenizer=load_tokenizer,
+    profile_of=_profile_of,
+    graphs=lambda: _S.get("INKLING2_GRAPHS", "1") == "1",
     head=_head_hook,
     vision=_vision_hooks,
     weights_info={"format": "nvfp4+mxfp8+bf16", "kv_cache": "bf16 (40 SWA 1k-ring + 8 global)"},

@@ -60,13 +60,17 @@ class NVFP4MoEBank:
 
     def __init__(self, w13: torch.Tensor, w13_scale: torch.Tensor, w13_scale_2: torch.Tensor,
                  w2: torch.Tensor, w2_scale: torch.Tensor, w2_scale_2: torch.Tensor, E: int,
-                 clamp: tuple[float, float] | None = None):
+                 clamp: tuple[float, float] | None = None, interleaved: bool = False):
         self.w13, self.w13_scale, self.w13_scale_2 = w13, w13_scale, w13_scale_2
         self.w2, self.w2_scale, self.w2_scale_2 = w2, w2_scale, w2_scale_2
-        self.E, self.clamp = int(E), clamp
+        self.E, self.clamp, self.interleaved = int(E), clamp, bool(interleaved)
+
+    def scale_2_of(self, ex: int) -> tuple[torch.Tensor, torch.Tensor]:
+        s13 = self.w13_scale_2[ex] if self.w13_scale_2.ndim > 0 and self.w13_scale_2.numel() > 1 else self.w13_scale_2.reshape(())
+        s2 = self.w2_scale_2[ex] if self.w2_scale_2.ndim > 0 and self.w2_scale_2.numel() > 1 else self.w2_scale_2.reshape(())
+        return s13, s2
 
     def dequant_expert(self, ex: int, dtype: torch.dtype = torch.float32) -> tuple[torch.Tensor, torch.Tensor]:
-        s13 = self.w13_scale_2[ex] if self.w13_scale_2.ndim > 0 else self.w13_scale_2
-        s2 = self.w2_scale_2[ex] if self.w2_scale_2.ndim > 0 else self.w2_scale_2
+        s13, s2 = self.scale_2_of(ex)
         return (dequant_nvfp4_block16(self.w13[ex], self.w13_scale[ex], s13, out_dtype=dtype),
                 dequant_nvfp4_block16(self.w2[ex], self.w2_scale[ex], s2, out_dtype=dtype))

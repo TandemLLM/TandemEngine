@@ -4,25 +4,91 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from dataclasses import dataclass, field
 
 import torch
 
-from engine.config import resolve_snapshot
 from engine.methods.formats.mxfp8 import MXFP8MoEBank, MXFP8Weight
 from engine.methods.formats.nvfp4 import NVFP4MoEBank
 from engine.models.inkling2.config import Inkling2Config, load_inkling2_config
 
+_CTRL_MAP = {"attn": "q", "k": "k", "v": "v", "mlp": "mlp"}
+_CTRL_PROJ = {"down_weight": "down_proj.weight", "forget_weight": "forget_gate_proj.weight",
+              "gain_weight": "message_gate_proj.weight"}
+_ATTN_REMAP = {
+    "wq_du.weight": "q_proj.linear.weight",
+    "wk_dv.weight": "k_proj.linear.weight",
+    "wv_dv.weight": "v_proj.linear.weight",
+    "wo_ud.weight": "o_proj.linear.weight",
+    "gate_attn.weight": "o_proj.gate_proj.weight",
+    "attn_sink_proj.weight": "sink_proj.weight",
+    "wr_du.weight": "relative_position_bias.linear.weight",
+    "rel_logits_proj.proj": "relative_position_bias.proj",
+    "q_l2_clip.scale": "q_proj.norm.scale",
+    "rel_l2_clip.scale": "relative_position_bias.norm.scale",
+    "k_sconv.weight": "k_proj.sconv.conv1d.weight",
+    "v_sconv.weight": "v_proj.sconv.conv1d.weight",
+    "k_sconv.static_w": "k_proj.sconv.static_weight",
+    "v_sconv.static_w": "v_proj.sconv.static_weight",
+    "k_sconv.weight_proj": "k_proj.sconv.weight_proj.weight",
+    "v_sconv.weight_proj": "v_proj.sconv.weight_proj.weight",
+}
+_LAYER_SIMPLE_REMAP = {
+    "attn_norm.weight": "input_layernorm.weight",
+    "q_input_norm.weight": "q_input_layernorm.weight",
+    "k_input_norm.weight": "k_input_layernorm.weight",
+    "v_input_norm.weight": "v_input_layernorm.weight",
+    "mlp_norm.weight": "post_attention_layernorm.weight",
+    "attn_sconv.weight": "post_attention_convolution.conv1d.weight",
+    "mlp_sconv.weight": "post_mlp_convolution.conv1d.weight",
+    "mlp.gate.bias": "mlp.gate.e_score_correction_bias",
+}
+
 
 def canonical(key: str) -> str | None:
-    """Strip HF `model.language_model.` / `model.` prefixes; skip vision tower tensors (loaded by vision.py)."""
-    if key.startswith(("model.visual.", "vision_tower.", "visual.")):
+    """Strip HF prefixes and map real `thinkingmachines/Inkling-2-*` tensor names into TandemEngine canonical names.
+
+    Returns None for vision/audio/mtp tensors (loaded separately by `vision.py` and `load()`).
+    """
+    if key.startswith(("model.visual.", "vision_tower.", "visual.", "audio.", "model.audio.", "mtp.", "model.mtp.")):
         return None
-    if key.startswith("model.language_model."):
-        return key[len("model.language_model."):]
-    if key.startswith("model."):
-        return key[len("model."):]
+    for pre in ("model.llm.", "model.language_model.", "model."):
+        if key.startswith(pre):
+            key = key[len(pre):]
+            break
+
+    if key == "embed.weight":
+        return "embed_tokens.weight"
+    if key in ("embed_norm.weight", "embed.embed_norm.weight"):
+        return "embed_tokens.embed_norm.weight"
+    if key == "unembed.weight":
+        return "lm_head.weight"
+    if key == "attn_res.output_query":
+        return "final_input.query"
+    m = re.match(r"^attn_res\.attn_queries\.(\d+)$", key)
+    if m:
+        return f"layers.{int(m.group(1)) + 1}.attention_input.query"
+    m = re.match(r"^attn_res\.mlp_queries\.(\d+)$", key)
+    if m:
+        return f"layers.{int(m.group(1))}.mlp_input.query"
+
+    m = re.match(r"^layers\.(\d+)\.(.+)$", key)
+    if not m:
+        return key
+    li, rest = m.group(1), m.group(2)
+    if rest in _LAYER_SIMPLE_REMAP:
+        return f"layers.{li}.{_LAYER_SIMPLE_REMAP[rest]}"
+    if rest.startswith("attn."):
+        sub = rest[5:]
+        if sub in _ATTN_REMAP:
+            return f"layers.{li}.self_attn.{_ATTN_REMAP[sub]}"
+    mc = re.match(r"^controllers\.(attn|k|v|mlp)\.(down_weight|forget_weight|gain_weight)$", rest)
+    if mc:
+        kind = _CTRL_MAP[mc.group(1)]
+        proj = _CTRL_PROJ[mc.group(2)]
+        return f"layers.{li}.{kind}_message_gate.{proj}"
     return key
 
 
@@ -32,6 +98,7 @@ class PlainExperts:
     w2: torch.Tensor
     E: int
     clamp: tuple[float, float] | None = None
+    interleaved: bool = False
 
 
 @dataclass
@@ -45,10 +112,48 @@ class LoadedInkling2:
 def _pack_experts(cfg: Inkling2Config, raw_W: dict) -> tuple[dict, dict]:
     """Assemble per-layer MoE banks (NVFP4MoEBank, MXFP8MoEBank, or PlainExperts) while deduplicating raw dict."""
     W = dict(raw_W)
+    # Combine real HF middle_cycle_cross_pass_queries + kv_queries -> message_input.query [L_core, 4, H]
+    q_mc = W.pop("middle_cycle_cross_pass_queries", None)
+    kv_mc = W.pop("middle_cycle_cross_pass_kv_queries", None)
+    if q_mc is not None and kv_mc is not None and "message_input.query" not in W:
+        W["message_input.query"] = torch.stack((q_mc[0::2], kv_mc[0::2], kv_mc[1::2], q_mc[1::2]), dim=1).contiguous()
+
     experts: dict = {}
     for li in range(cfg.num_hidden_layers):
         p = f"layers.{li}.mlp.experts."
-        if p + "gate_up_proj" in W and isinstance(W[p + "gate_up_proj"], torch.Tensor):
+        if p + "w13_weight" in W and isinstance(W[p + "w13_weight"], torch.Tensor):
+            w13 = W.pop(p + "w13_weight")
+            w2 = W.pop(p + "w2_weight")
+            if w13.dtype == torch.uint8:
+                s13 = W.pop(p + "w13_weight_scale")
+                s2 = W.pop(p + "w2_weight_scale")
+                amax13 = W.pop(p + "w13_weight_amax").float()
+                denom13 = W.pop(p + "w13_weight_outer_scale_denominator").float()
+                amax2 = W.pop(p + "w2_weight_amax").float()
+                denom2 = W.pop(p + "w2_weight_outer_scale_denominator").float()
+                experts[li] = NVFP4MoEBank(
+                    w13=w13, w13_scale=s13, w13_scale_2=(amax13 / denom13),
+                    w2=w2, w2_scale=s2, w2_scale_2=(amax2 / denom2),
+                    E=cfg.n_routed_experts,
+                    clamp=(cfg.mlp_gate_softcap, cfg.mlp_up_softcap),
+                    interleaved=True,
+                )
+            elif w13.dtype == torch.float8_e4m3fn:
+                s13 = W.pop(p + "w13_weight_scale")
+                s2 = W.pop(p + "w2_weight_scale")
+                experts[li] = MXFP8MoEBank(
+                    w13=w13, w13_scale=s13, w2=w2, w2_scale=s2,
+                    E=cfg.n_routed_experts,
+                    clamp=(cfg.mlp_gate_softcap, cfg.mlp_up_softcap),
+                    interleaved=True,
+                )
+            else:
+                experts[li] = PlainExperts(
+                    w13=w13, w2=w2, E=cfg.n_routed_experts,
+                    clamp=(cfg.mlp_gate_softcap, cfg.mlp_up_softcap),
+                    interleaved=True,
+                )
+        elif p + "gate_up_proj" in W and isinstance(W[p + "gate_up_proj"], torch.Tensor):
             w13 = W.pop(p + "gate_up_proj")
             w2 = W.pop(p + "down_proj")
             if p + "gate_up_proj.weight_scale_inv" in W:
@@ -100,6 +205,7 @@ def host_loaded(cfg: Inkling2Config, tensors: dict, dtype: torch.dtype | None = 
         if dtype is not None and torch.is_floating_point(v) and v.dtype not in (torch.float8_e4m3fn, torch.float8_e8m0fnu):
             # Preserve fp32 parameters required by Inkling2Loop/Inkling2 unless explicitly cast.
             if any(sub in ck for sub in ("message_input", "attention_input", "mlp_input", "final_input",
+                                         "middle_cycle_cross_pass", "attn_res", "gate.bias",
                                          "gate_proj.weight", "gate.weight", "e_score_correction_bias",
                                          "post_attention_convolution", "post_mlp_convolution")):
                 canon[ck] = v

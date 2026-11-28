@@ -267,9 +267,9 @@ GOLDEN_FP4 = {
     # ENG-605 round 4 R4-D-1: the query-tiled MLA program's tiles (1, 2, 3), MLA_TILES (0, 2, 3) (no bit, no plan);
     # ENG-605 round 4 window D': MLA_TILE 2 (no bit; LingSante's device prompt plan names split_q2);
     # ENG-607 round 4 D4a-G: CAPS grid_only (the caches keep the grid; no bit, no plan)
-    "bailing_hybrid": "6e08e1d1cd9773cb6ef68a01216230cbada9db9bc69ff88e70710b7368ec9019",
+    "bailing_hybrid": "e3fd259cc2ddcc42cabda9309261d774ce630841ef6fc1627243ea5ba5e7639c",
     # Inkling 2 (inkling2_loop & inkling2): description + residual.attn_blocks + MXFP8 + DSpark + vision + sm_121a refs
-    "inkling2": "3c5e6480162bc34f95bff5e65ae6095c6a89b1b2998ee39c483d23ca514f3b0c",
+    "inkling2": "ecc635732d09c9ab655e7648ac727d3a11ad3763e3fcb99dc567d1b96504c305",
 }
 #: adapters the refactor may move once (the coordinator's OK, 2026-10-22): Flint's knobs leave the shared
 #: table and its kernels take the generic launch option

@@ -321,8 +321,17 @@ def _caps_holders(name: str, a) -> list:
         import engine.models.qwen3_5.adapter  # noqa: F401  (sets Qwen38Engine.caps)
         return [Qwen38Engine]
     mod = sys.modules.get(f"engine.models.{a.package.split('/')[-1]}.serving") if a.package else None
-    return [v for v in vars(mod).values() if isinstance(v, type) and isinstance(getattr(v, "caps", None), Capabilities)] \
+    out = [v for v in vars(mod).values() if isinstance(v, type) and isinstance(getattr(v, "caps", None), Capabilities)] \
         if mod else []
+    if not out and getattr(a, "serve", None):
+        serve_mod = sys.modules.get(a.serve.split(":", 1)[0])
+        if serve_mod is not None:
+            out = [
+                v for v in vars(serve_mod).values()
+                if isinstance(getattr(v, "caps", None), Capabilities)
+                or (hasattr(v, "serving") and isinstance(getattr(v.serving(), "caps", None), Capabilities))
+            ]
+    return out
 
 
 def test_reread_end_implies_prompt_rows_and_only_hy4_sets_it():

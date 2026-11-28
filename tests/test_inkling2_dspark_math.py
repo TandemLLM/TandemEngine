@@ -133,7 +133,7 @@ def test_dspark_head_with_target_taps_and_resume():
     drafter.sync(prompt, taps_cat, 0)
     nxt = int(lg[0].argmax().item())
     tree = drafter.propose_tree(prompt + [nxt], k=head.depth)
-    assert head._pos == len(prompt) - 1
+    assert head._pos == len(prompt)
     head.resume(2)
     assert head._pos == 2
 
