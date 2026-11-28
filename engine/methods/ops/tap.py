@@ -38,25 +38,64 @@ class TapSink:
     last row. `put` is the tap's write (from at most `hi`: a write from an earlier row, a rollback's, ends the
     sequence there); `get(key, a, b)` the rows a .. b (a view)."""
 
-    def __init__(self, keys, cap: int, hidden: int, device="cpu", dtype=torch.bfloat16):
+    def __init__(self, keys, cap: int, hidden: int, device="cpu", dtype=torch.bfloat16,
+                 ring: bool = False, on_chunk=None):
         self.keys = tuple(keys)
-        self.rows = {k: torch.zeros(int(cap), int(hidden), device=device, dtype=dtype) for k in self.keys}
+        self.cap = int(cap)
+        self.ring = bool(ring)
+        self.on_chunk = on_chunk
+        self.rows = {k: torch.zeros(self.cap, int(hidden), device=device, dtype=dtype) for k in self.keys}
         self.hi = {k: 0 for k in self.keys}
+
+    def write_range(self, key, start: int, h: torch.Tensor) -> None:
+        a, n = int(start), int(h.shape[0])
+        b = a + n
+        buf = self.rows[key]
+        if n == 0:
+            return
+        if self.ring:
+            if n > self.cap:
+                raise ValueError(f"tap {key!r}: range of {n} rows exceeds ring cap {self.cap}")
+            r0 = a % self.cap
+            if r0 + n <= self.cap:
+                buf[r0:r0 + n].copy_(h)
+            else:
+                first = self.cap - r0
+                buf[r0:].copy_(h[:first])
+                buf[:n - first].copy_(h[first:])
+        else:
+            if b > buf.shape[0]:
+                raise ValueError(f"tap {key!r}: rows to {b} past the sink's {buf.shape[0]}")
+            buf[a:b].copy_(h)
+        self.hi[key] = b
+
+    def get_range(self, key, a: int, b: int) -> torch.Tensor:
+        a, b = int(a), int(b)
+        n = b - a
+        if n <= 0:
+            return self.rows[key][:0]
+        if not self.ring:
+            return self.rows[key][a:b]
+        if n > self.cap:
+            raise ValueError(f"tap {key!r}: requested {n} rows exceeds ring cap {self.cap}")
+        r0 = a % self.cap
+        if r0 + n <= self.cap:
+            return self.rows[key][r0:r0 + n]
+        return torch.cat([self.rows[key][r0:], self.rows[key][:n - (self.cap - r0)]], dim=0)
 
     def put(self, key, start: int, h: torch.Tensor) -> None:
         a, b = int(start), int(start) + int(h.shape[0])
         buf = self.rows[key]
-        if b > buf.shape[0]:
+        if not self.ring and b > buf.shape[0]:
             raise ValueError(f"tap {key!r}: rows to {b} past the sink's {buf.shape[0]}")
         if a > self.hi[key]:
             raise ValueError(f"tap {key!r}: rows from {a} leave a gap after the {self.hi[key]} written")
-        buf[a:b].copy_(h)
-        self.hi[key] = b                    # rows past b were another path's: no longer the sequence's
+        self.write_range(key, start, h)
 
     def get(self, key, a: int, b: int) -> torch.Tensor:
         if b > self.hi[key]:
             raise ValueError(f"tap {key!r}: rows to {b} asked, {self.hi[key]} written")
-        return self.rows[key][a:b]
+        return self.get_range(key, a, b)
 
     def reset(self) -> None:
         for k in self.keys:
@@ -80,6 +119,8 @@ class Tap(Op):
         check_regime(regime)
         key = self.key
         if self.device_buf:
+            chunk = (regime == "chunk")
+
             def run_dev(ctx, h):
                 cap = torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
                 for p in ctx.parts:
@@ -87,13 +128,15 @@ class Tap(Op):
                     if sink is not None and key in sink.rows:
                         rows_h = h[p.sl] if len(ctx.parts) > 1 else h[:int(p.M)]
                         slot_col = p.d.get("slot")
-                        if slot_col is not None and slot_col.numel() >= rows_h.shape[0]:
-                            sink.rows[key].index_copy_(0, slot_col[:rows_h.shape[0]].long(), rows_h)
+                        if not chunk and slot_col is not None and slot_col.numel() >= rows_h.shape[0]:
+                            idx = slot_col[:rows_h.shape[0]].long()
+                            if sink.ring:
+                                idx = idx % sink.cap
+                            sink.rows[key].index_copy_(0, idx, rows_h)
+                            if not cap:
+                                sink.hi[key] = int(p.start) + int(rows_h.shape[0])
                         else:
-                            a = int(p.start)
-                            sink.rows[key][a:a + rows_h.shape[0]].copy_(rows_h)
-                        if not cap:
-                            sink.hi[key] = int(p.start) + int(rows_h.shape[0])
+                            sink.write_range(key, int(p.start), rows_h)
                 return h
             return [Step(self.name, f"{self.name}/{regime}", run_dev, Props(True, "R", True),
                          scalars={"key": str(key), "device_buf": True})]
@@ -131,7 +174,10 @@ class EndTap(Op):
                 if sink is not None and key in sink.rows:
                     rows_n = n[p.sl] if len(ctx.parts) > 1 else n[:int(p.M)]
                     if self.device_buf and "slot" in p.d and p.d["slot"].numel() >= rows_n.shape[0]:
-                        sink.rows[key].index_copy_(0, p.d["slot"][:rows_n.shape[0]].long(), rows_n)
+                        idx = p.d["slot"][:rows_n.shape[0]].long()
+                        if sink.ring:
+                            idx = idx % sink.cap
+                        sink.rows[key].index_copy_(0, idx, rows_n)
                         if not cap:
                             sink.hi[key] = int(p.start) + int(rows_n.shape[0])
                     else:

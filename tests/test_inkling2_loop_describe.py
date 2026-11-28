@@ -318,10 +318,64 @@ def test_quantized_moe_banks_nvfp4_and_mxfp8():
     assert w_dq.shape == (2 * I, H) and dequant_nvfp4_block16(p13[0], s13[0], s_outer).shape == (2 * I, H)
 
 
+def test_long_swa_selfcheck_past_window():
+    """Verify SWA past sliding_window_size (window=8, context=20) keeps bit-exactness across decode & verify."""
+    cfg, loaded, _ = build_tiny(loop=True, dtype=torch.float32)
+    model = D.describe(cfg, loaded, device="cpu", max_len=128, dtype=torch.float32)
+    rt = Runtime(model, device="cpu", max_len=128)
+    prompt = [((5 * i + 7) % 100) + 2 for i in range(20)]
+    res = self_check(rt, prompt, steps=8, widths=[2, 4, 8], log=None)
+    assert res["ok"], f"long SWA self_check failed: {res}"
+
+
+def test_cuda_loop_parity_bf16():
+    """Verify CUDA BF16 looped model (incl. distinct SWA pass-1/2 msg-gated inputs & W=8 ring) matches upstream."""
+    if not torch.cuda.is_available():
+        return
+    from engine.models.inkling2 import names as N
+    cfg, loaded, raw = build_tiny(loop=True, dtype=torch.bfloat16)
+    # Give router biases crisp separation so 1-ULP BF16 rounding never flips a near-tie random expert.
+    bias_step = torch.arange(cfg.n_routed_experts, dtype=torch.float32) * 0.5
+    for li in range(cfg.num_hidden_layers):
+        bk = f"layers.{li}.mlp.gate.e_score_correction_bias"
+        loaded.W[bk].add_(bias_step)
+        raw[bk].add_(bias_step)
+    toks = [((5 * i + 7) % 100) + 2 for i in range(20)]
+    want_logits = _upstream_forward(cfg, raw, torch.tensor(toks, dtype=torch.long))
+    loaded_c = N.LoadedInkling2(
+        W={k: v.cuda() for k, v in loaded.W.items()},
+        experts={k: N.PlainExperts(v.w13.cuda(), v.w2.cuda(), v.E, v.clamp, v.interleaved)
+                 for k, v in loaded.experts.items()},
+    )
+    model = D.describe(cfg, loaded_c, device="cuda", max_len=128, dtype=torch.bfloat16)
+    rt = Runtime(model, device="cuda", max_len=128)
+
+    st_chunk = rt.new_state(128)
+    got_chunk = rt.prompt(st_chunk, toks, head="last", chunk=6)[0].cpu()
+    cos_chunk = F.cosine_similarity(got_chunk.float().unsqueeze(0), want_logits[-1:].float()).item()
+    diff_chunk = (got_chunk.float() - want_logits[-1].float()).abs().max().item()
+    assert cos_chunk > 0.999 and diff_chunk < 0.08, f"CUDA chunk parity fail: cos={cos_chunk}, diff={diff_chunk}"
+
+    st_dec = rt.new_state(128)
+    dec_logits = []
+    for tok in toks:
+        dec_logits.append(rt.decode(tok, st_dec)["logits"][0].cpu().clone())
+        st_dec.length += 1
+    dec_t = torch.stack(dec_logits, dim=0)
+    cos_dec = F.cosine_similarity(dec_t.float(), want_logits.float(), dim=-1).min().item()
+    diff_dec = (dec_t.float() - want_logits.float()).abs().max().item()
+    assert cos_dec > 0.999 and diff_dec < 0.08, f"CUDA decode parity fail: cos={cos_dec}, diff={diff_dec}"
+
+    res = self_check(rt, toks, steps=8, widths=[2, 4, 8], log=None)
+    assert res["ok"], f"CUDA loop self_check failed: {res}"
+
+
 if __name__ == "__main__":
     test_tree_window_src_matches_chain_window()
     test_loop_and_non_loop_parity_fp32()
     test_selfcheck_and_pass_isolation()
     test_chunk_equals_row_offgrid_long_context()
     test_quantized_moe_banks_nvfp4_and_mxfp8()
+    test_long_swa_selfcheck_past_window()
+    test_cuda_loop_parity_bf16()
     print("test_inkling2_loop_describe: all passed")

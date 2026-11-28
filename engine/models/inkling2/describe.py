@@ -42,15 +42,19 @@ _R = Props(True, "R", True)
 _G = Props(False, "G", False)
 
 
-def _norm_rms_fp32(x: torch.Tensor, weight: torch.Tensor | None, eps: float) -> torch.Tensor:
+def _norm_rms_fp32(x: torch.Tensor, weight: torch.Tensor | None, eps: float,
+                   out_dtype: torch.dtype | None = None) -> torch.Tensor:
+    dt = out_dtype or torch.float32
     if x.is_cuda:
         from tools.k_attn_res import rms_norm_row
-        return rms_norm_row(x, weight, eps, out_dtype=torch.float32)
+        return rms_norm_row(x, weight, eps, out_dtype=dt)
     if x.shape[0] > 1 and x.dim() >= 2:
-        return torch.cat([_norm_rms_fp32(x[i:i + 1], weight, eps) for i in range(x.shape[0])], dim=0)
+        return torch.cat([_norm_rms_fp32(x[i:i + 1], weight, eps, out_dtype=dt) for i in range(x.shape[0])], dim=0)
     xf = x.float()
     y = xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + eps)
-    return y * weight.float() if weight is not None else y
+    if weight is not None:
+        y = y * weight.float()
+    return y if dt == torch.float32 else y.to(dt)
 
 
 def host_rows(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor | None = None, f32: bool = False) -> torch.Tensor:
@@ -70,6 +74,9 @@ def dev_rows(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor | None = None, 
     """Row-invariant CUDA linear for small row counts (`M <= BLOCK_ROWS`) so decode and verify match bit-for-bit."""
     xc = x.contiguous()
     if xc.dtype == torch.bfloat16 and w.dtype == torch.bfloat16:
+        if (xc.shape[1] & 7) == 0:
+            from tools.k_nvfp4_moe import bf16_linear_rows_cuda
+            return bf16_linear_rows_cuda(xc, w, out=out, f32=f32)
         from tools.k_attn_res import linear_rows
         return linear_rows(xc, w, out=out, f32=f32)
     from tools import k_gemv_tile as KT
@@ -233,7 +240,7 @@ class Inkling2EmbedOp(Op):
         def run(ctx, x=None):
             xs = [F.embedding(p.d["tok"], self.embed_w) for p in ctx.parts]
             raw = xs[0] if len(xs) == 1 else torch.cat(xs, dim=0)
-            return _norm_rms_fp32(raw, self.norm_w, self.eps).to(self.dtype)
+            return _norm_rms_fp32(raw, self.norm_w, self.eps, out_dtype=self.dtype)
 
         return [Step(self.name, f"{self.name}/{regime}", run, _R, launches=("embedding", "rms_norm"),
                      scalars={"vocab": int(self.embed_w.shape[0])})]
@@ -286,7 +293,10 @@ class Inkling2HeadOp(Op):
                         rows_n = n[q.sl] if len(parts) > 1 else n[:int(q.M)]
                         slot_col = q.d.get("slot")
                         if slot_col is not None and slot_col.numel() >= rows_n.shape[0]:
-                            sink.rows[tap_key].index_copy_(0, slot_col[:rows_n.shape[0]].long(), rows_n)
+                            idx = slot_col[:rows_n.shape[0]].long()
+                            if sink.ring:
+                                idx = idx % sink.cap
+                            sink.rows[tap_key].index_copy_(0, idx, rows_n)
                             if not cap:
                                 sink.hi[tap_key] = int(q.start) + int(rows_n.shape[0])
                         else:
@@ -315,11 +325,10 @@ class Inkling2HeadOp(Op):
                     if sink is not None and tap_key in sink.rows:
                         a = int(q.start)
                         b = a + int(nq.shape[0])
-                        buf = sink.rows[tap_key]
-                        if b > buf.shape[0]:
-                            raise ValueError(f"tap {tap_key!r}: rows to {b} past the sink's {buf.shape[0]}")
-                        buf[a:b].copy_(nq)
-                        sink.hi[tap_key] = b
+                        sink.write_range(tap_key, a, nq)
+                        cb = getattr(sink, "on_chunk", None)
+                        if cb is not None:
+                            cb(a, b)
                 mode = q.rb.get("head", "last")
                 q.rb["hidden"] = nq
                 q.rb["logits"] = None if mode == "none" else step(ctx, nq[-1:] if mode == "last" else nq)
@@ -332,7 +341,8 @@ class Inkling2AttnOp(Op):
     name = "inkling2.attn"
     stateful = True
 
-    def __init__(self, visit: VisitSpec, cfg: Inkling2Config, W: dict, formats=(), dtype: torch.dtype = torch.bfloat16):
+    def __init__(self, visit: VisitSpec, cfg: Inkling2Config, W: dict, formats=(), dtype: torch.dtype = torch.bfloat16,
+                 pack_cache: dict | None = None):
         self.visit = visit
         self.cfg = cfg
         self.dtype = dtype
@@ -376,51 +386,77 @@ class Inkling2AttnOp(Op):
             self.vs_w = W[sa + "v_proj.sconv.conv1d.weight"]
             self.ks_static = self.ks_proj = self.vs_static = self.vs_proj = None
 
-        # Pack same-input BF16 CUDA projections into contiguous weight banks (zero-copy views keep weights() intact).
+        # Pack same-input BF16 CUDA projections once per physical layer; keep (q_in, k_in, v_in) separate on msg passes.
         self._w_all_in = self._w_qrsg = self._w_kk = self._w_vv = None
+        pc = pack_cache if pack_cache is not None else {}
         if self.wq.is_cuda and dtype == torch.bfloat16:
             if not self.is_global and all(
                 torch.is_tensor(t) and t.dtype == torch.bfloat16
-                for t in (self.wq, self.wk, self.wv, self.wrel, self.wsink, self.wo_gate)
+                for t in (self.wq, self.wrel, self.wsink, self.wo_gate, self.wk, self.wv)
             ):
-                pack = (self.wq, self.wk, self.wv, self.wrel, self.wsink, self.wo_gate)
-                cat = torch.cat(pack, dim=0).contiguous()
-                sizes = [t.shape[0] for t in pack]
-                self.wq, self.wk, self.wv, self.wrel, self.wsink, self.wo_gate = cat.split(sizes, dim=0)
-                for key, view in zip(
-                    ("q_proj.linear.weight", "k_proj.linear.weight", "v_proj.linear.weight",
-                     "relative_position_bias.linear.weight", "sink_proj.weight", "o_proj.gate_proj.weight"),
-                    (self.wq, self.wk, self.wv, self.wrel, self.wsink, self.wo_gate),
-                ):
-                    W[sa + key] = view
-                self._w_all_in = (cat, sizes)
+                cached = pc.get((li, "swa"))
+                if cached is None:
+                    pack = (self.wq, self.wrel, self.wsink, self.wo_gate, self.wk, self.wv)
+                    cat = torch.cat(pack, dim=0).contiguous()
+                    sizes = [t.shape[0] for t in pack]
+                    views = cat.split(sizes, dim=0)
+                    for key, view in zip(
+                        ("q_proj.linear.weight", "relative_position_bias.linear.weight",
+                         "sink_proj.weight", "o_proj.gate_proj.weight",
+                         "k_proj.linear.weight", "v_proj.linear.weight"),
+                        views,
+                    ):
+                        W[sa + key] = view
+                    qrsg_rows = sum(sizes[:4])
+                    cached = pc[(li, "swa")] = (cat, sizes, sizes[:4], qrsg_rows, views)
+                cat, sizes, sizes_qrsg, qrsg_rows, views = cached
+                self.wq, self.wrel, self.wsink, self.wo_gate, self.wk, self.wv = views
+                if visit.msg_slot is None:
+                    self._w_all_in = (cat, sizes)
+                else:
+                    self._w_qrsg = (cat[:qrsg_rows], sizes_qrsg)
             elif self.is_global:
                 if all(torch.is_tensor(t) and t.dtype == torch.bfloat16
                        for t in (self.wq, self.wrel, self.wsink, self.wo_gate)):
-                    p_q = (self.wq, self.wrel, self.wsink, self.wo_gate)
-                    c_q = torch.cat(p_q, dim=0).contiguous()
-                    s_q = [t.shape[0] for t in p_q]
-                    self.wq, self.wrel, self.wsink, self.wo_gate = c_q.split(s_q, dim=0)
-                    for key, view in zip(
-                        ("q_proj.linear.weight", "relative_position_bias.linear.weight",
-                         "sink_proj.weight", "o_proj.gate_proj.weight"),
-                        (self.wq, self.wrel, self.wsink, self.wo_gate),
-                    ):
-                        W[sa + key] = view
+                    c_q_entry = pc.get((li, "qrsg"))
+                    if c_q_entry is None:
+                        p_q = (self.wq, self.wrel, self.wsink, self.wo_gate)
+                        c_q = torch.cat(p_q, dim=0).contiguous()
+                        s_q = [t.shape[0] for t in p_q]
+                        vq = c_q.split(s_q, dim=0)
+                        for key, view in zip(
+                            ("q_proj.linear.weight", "relative_position_bias.linear.weight",
+                             "sink_proj.weight", "o_proj.gate_proj.weight"),
+                            vq,
+                        ):
+                            W[sa + key] = view
+                        c_q_entry = pc[(li, "qrsg")] = (c_q, s_q, vq)
+                    c_q, s_q, vq = c_q_entry
+                    self.wq, self.wrel, self.wsink, self.wo_gate = vq
                     self._w_qrsg = (c_q, s_q)
                 if all(torch.is_tensor(t) and t.dtype == torch.bfloat16 for t in (self.wk, self.ks_proj)):
-                    c_k = torch.cat((self.wk, self.ks_proj), dim=0).contiguous()
-                    s_k = [self.wk.shape[0], self.ks_proj.shape[0]]
-                    self.wk, self.ks_proj = c_k.split(s_k, dim=0)
-                    W[sa + "k_proj.linear.weight"] = self.wk
-                    W[sa + "k_proj.sconv.weight_proj.weight"] = self.ks_proj
+                    c_k_entry = pc.get((li, "kk"))
+                    if c_k_entry is None:
+                        c_k = torch.cat((self.wk, self.ks_proj), dim=0).contiguous()
+                        s_k = [self.wk.shape[0], self.ks_proj.shape[0]]
+                        vk = c_k.split(s_k, dim=0)
+                        W[sa + "k_proj.linear.weight"] = vk[0]
+                        W[sa + "k_proj.sconv.weight_proj.weight"] = vk[1]
+                        c_k_entry = pc[(li, "kk")] = (c_k, s_k, vk)
+                    c_k, s_k, vk = c_k_entry
+                    self.wk, self.ks_proj = vk
                     self._w_kk = (c_k, s_k)
                 if all(torch.is_tensor(t) and t.dtype == torch.bfloat16 for t in (self.wv, self.vs_proj)):
-                    c_v = torch.cat((self.wv, self.vs_proj), dim=0).contiguous()
-                    s_v = [self.wv.shape[0], self.vs_proj.shape[0]]
-                    self.wv, self.vs_proj = c_v.split(s_v, dim=0)
-                    W[sa + "v_proj.linear.weight"] = self.wv
-                    W[sa + "v_proj.sconv.weight_proj.weight"] = self.vs_proj
+                    c_v_entry = pc.get((li, "vv"))
+                    if c_v_entry is None:
+                        c_v = torch.cat((self.wv, self.vs_proj), dim=0).contiguous()
+                        s_v = [self.wv.shape[0], self.vs_proj.shape[0]]
+                        vv = c_v.split(s_v, dim=0)
+                        W[sa + "v_proj.linear.weight"] = vv[0]
+                        W[sa + "v_proj.sconv.weight_proj.weight"] = vv[1]
+                        c_v_entry = pc[(li, "vv")] = (c_v, s_v, vv)
+                    c_v, s_v, vv = c_v_entry
+                    self.wv, self.vs_proj = vv
                     self._w_vv = (c_v, s_v)
 
         self.k_name, self.v_name = f"k.{vi}", f"v.{vi}"
@@ -615,7 +651,7 @@ class Inkling2AttnOp(Op):
         def run(ctx, x):
             q_in, k_in, v_in = x if isinstance(x, tuple) else (x, x, x)
             if all_p is not None:
-                q_all, k_all, v_all, r_all, sink_all, gate_all = all_p(q_in).split(self._w_all_in[1], dim=-1)
+                q_all, r_all, sink_all, gate_all, k_all, v_all = all_p(q_in).split(self._w_all_in[1], dim=-1)
                 ks_dyn_all = vs_dyn_all = None
             else:
                 if qrsg_p is not None:
@@ -657,7 +693,7 @@ class Inkling2AttnOp(Op):
                                                 write=ctx.write, update_in_place=chunk)
                 qh = self._norm_q(q_all[sl], pos)
                 kh = _l2_clip(kc_raw.view(p.M, self.hk, self.D), self.qk_clip)
-                vh = _norm_rms_fp32(vc_raw.view(p.M, self.hk, self.D), None, self.eps).to(kh.dtype)
+                vh = _norm_rms_fp32(vc_raw.view(p.M, self.hk, self.D), None, self.eps, out_dtype=kh.dtype)
                 rh = self._norm_rel(r_all[sl], pos)
                 k_new = kh.transpose(0, 1)  # [Hk, M, D]
                 v_new = vh.transpose(0, 1)
@@ -779,14 +815,18 @@ class Inkling2AttnOp(Op):
                         mask = torch.cat([m_past, m_blk], dim=1) if m_past.shape[1] > 0 else m_blk
 
                     o_part = self._attend(qh, k_vis, v_vis, rh, sink_all[sl], pos, kv_pos, mask_vis=mask)
-                g_sl = gate_all[sl].float()
-                if not o_part.is_cuda and o_part.shape[0] > 1:
+                g_sl = gate_all[sl]
+                if o_part.is_cuda and o_part.dtype == torch.bfloat16 and g_sl.dtype == torch.bfloat16:
+                    from tools.k_nvfp4_moe import gate_mul_bf16_cuda
+                    o_part = gate_mul_bf16_cuda(o_part, g_sl)
+                elif not o_part.is_cuda and o_part.shape[0] > 1:
+                    g_f = g_sl.float()
                     o_part = torch.cat([
-                        (o_part[i:i + 1].float() * torch.sigmoid(g_sl[i:i + 1])).to(self.dtype)
+                        (o_part[i:i + 1].float() * torch.sigmoid(g_f[i:i + 1])).to(self.dtype)
                         for i in range(o_part.shape[0])
                     ], dim=0)
                 else:
-                    o_part = (o_part.float() * torch.sigmoid(g_sl)).to(self.dtype)
+                    o_part = (o_part.float() * torch.sigmoid(g_sl.float())).to(self.dtype)
                 attn_outs.append(o_part)
 
             o_cat = attn_outs[0] if len(attn_outs) == 1 else torch.cat(attn_outs, dim=0)
@@ -955,6 +995,7 @@ def describe(cfg: Inkling2Config, loaded: N.LoadedInkling2, device="cpu", max_le
 
     visits = cfg.visit_schedule()
     sites: list[Site] = []
+    pack_cache: dict = {}
     for v in visits:
         li = v.phys_layer
         p = f"layers.{li}."
@@ -978,7 +1019,7 @@ def describe(cfg: Inkling2Config, loaded: N.LoadedInkling2, device="cpu", max_le
             "save_prelude": v.save_prelude, "pass_reset": v.pass_reset, "keep_residual": True,
         }
         attn_close = {"seal_block": v.is_block_boundary, "cast_dtype": None}
-        sites.append(Site(Inkling2AttnOp(v, cfg, W, formats=formats, dtype=dtype),
+        sites.append(Site(Inkling2AttnOp(v, cfg, W, formats=formats, dtype=dtype, pack_cache=pack_cache),
                           open=attn_open, close=attn_close, pre=pre_ops))
 
         mlp_gate = (_msg_gate_dict(W, li, "mlp"),) if has_msg else None

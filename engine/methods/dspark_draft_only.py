@@ -333,11 +333,14 @@ class NonCausalBlockDrafter:
         return F.linear(F.silu(gate.float()).to(x.dtype) * up, self._w(layer_idx, p + "down_proj.weight"))
 
     def forward_block(self, block_emb: torch.Tensor, positions: torch.Tensor, kv_cache: list,
-                      mask_embed_pos: int = 0) -> torch.Tensor:
+                      mask_embed_pos: int = 0, ctx_len: int | None = None,
+                      k_bufs: list[torch.Tensor] | None = None,
+                      v_bufs: list[torch.Tensor] | None = None) -> torch.Tensor:
         """Run all L non-causal draft layers on `[B, H]` block embeddings against `(k_ctx, v_ctx)` cache."""
         x = block_emb
         rep = self.hq // self.hk
         B = x.shape[0]
+        use_bufs = (k_bufs is not None and v_bufs is not None and ctx_len is not None and len(k_bufs) == self.L)
         for i in range(self.L):
             h = _rms_norm(x, self._w(i, "input_layernorm.weight"), self.eps)
             q, k, v = self._qkv_proj(i, h)
@@ -352,24 +355,39 @@ class NonCausalBlockDrafter:
             k = _apply_rope(k, positions, self.theta)
             k_blk, v_blk = k.transpose(0, 1), v.transpose(0, 1)
 
-            k_ctx, v_ctx = kv_cache[i]
-            if k_ctx.numel():
-                if i in self.local_ids and k_ctx.shape[1] > max(0, self.window - B):
-                    keep_ctx = max(0, self.window - B)
-                    k_ctx = k_ctx[:, -keep_ctx:] if keep_ctx else k_ctx[:, :0]
-                    v_ctx = v_ctx[:, -keep_ctx:] if keep_ctx else v_ctx[:, :0]
-                k_all = torch.cat([k_ctx, k_blk], dim=1)
-                v_all = torch.cat([v_ctx, v_blk], dim=1)
+            if use_bufs and k_bufs[i].shape[1] >= int(ctx_len) + B:
+                end_p = int(ctx_len) + B
+                kb, vb = k_bufs[i], v_bufs[i]
+                kb[:, ctx_len:end_p].copy_(k_blk)
+                vb[:, ctx_len:end_p].copy_(v_blk)
+                start_p = max(0, end_p - self.window) if i in self.local_ids else 0
+                k_all, v_all = kb[:, start_p:end_p], vb[:, start_p:end_p]
             else:
-                k_all, v_all = k_blk, v_blk
+                k_ctx, v_ctx = kv_cache[i]
+                if k_ctx.numel():
+                    if i in self.local_ids and k_ctx.shape[1] > max(0, self.window - B):
+                        keep_ctx = max(0, self.window - B)
+                        k_ctx = k_ctx[:, -keep_ctx:] if keep_ctx else k_ctx[:, :0]
+                        v_ctx = v_ctx[:, -keep_ctx:] if keep_ctx else v_ctx[:, :0]
+                    k_all = torch.cat([k_ctx, k_blk], dim=1)
+                    v_all = torch.cat([v_ctx, v_blk], dim=1)
+                else:
+                    k_all, v_all = k_blk, v_blk
 
-            attn_out = F.scaled_dot_product_attention(
-                q.transpose(0, 1).unsqueeze(0),
-                k_all.repeat_interleave(rep, dim=0).unsqueeze(0),
-                v_all.repeat_interleave(rep, dim=0).unsqueeze(0),
-                scale=self.D ** -0.5,
-                is_causal=False,
-            )[0].transpose(0, 1).contiguous().view(B, -1)
+            q_sdpa = q.transpose(0, 1).unsqueeze(0)
+            if q.is_cuda:
+                attn_out = F.scaled_dot_product_attention(
+                    q_sdpa, k_all.unsqueeze(0), v_all.unsqueeze(0),
+                    scale=self.D ** -0.5, is_causal=False, enable_gqa=True,
+                )[0].transpose(0, 1).contiguous().view(B, -1)
+            else:
+                attn_out = F.scaled_dot_product_attention(
+                    q_sdpa,
+                    k_all.repeat_interleave(rep, dim=0).unsqueeze(0),
+                    v_all.repeat_interleave(rep, dim=0).unsqueeze(0),
+                    scale=self.D ** -0.5,
+                    is_causal=False,
+                )[0].transpose(0, 1).contiguous().view(B, -1)
             x = x + F.linear(attn_out, self._w(i, "self_attn.o_proj.weight"))
             h2 = _rms_norm(x, self._w(i, "post_attention_layernorm.weight"), self.eps)
             x = x + self._mlp(i, h2)
@@ -439,6 +457,20 @@ class RNNMarkovHead:
         best_pos = seed_vals.argmax()
         best_id = top_idx[best_pos]
         best_val = seed_vals[best_pos]
+
+        if s0.is_cuda:
+            from tools.k_nvfp4_moe import cs_prune_top1_fast
+            seed_val = best_val
+            best_id, best_val = cs_prune_top1_fast(s0, self.fold_w, self.row_norm, u, best_id, seed_val, u_norm)
+            if self.softcap > 0:
+                s_eff = torch.tanh(seed_vals / self.softcap) * self.softcap
+                b_eff = torch.tanh(best_val / self.softcap) * self.softcap
+            else:
+                s_eff, b_eff = seed_vals, best_val
+            lse = torch.logsumexp(s_eff, dim=-1)
+            lse = torch.where(best_val > seed_val, torch.logaddexp(lse, b_eff), lse)
+            best_prob = torch.exp(b_eff - lse).clamp(min=1e-6, max=1.0)
+            return best_id, best_val, best_prob
 
         upper = s0 + self.row_norm * u_norm
         cand = torch.nonzero(upper >= (best_val - 1e-4), as_tuple=False).view(-1)

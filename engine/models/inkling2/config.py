@@ -61,6 +61,7 @@ class Inkling2Config:
     final_logit_softcapping: float
     vocab_size: int
     unpadded_vocab_size: int
+    padded_vocab_size: int
     max_position_embeddings: int
     local_layer_ids: tuple[int, ...]
     eos_token_id: int
@@ -182,8 +183,8 @@ def config_from_dict(raw: dict, path: str = "", gen: dict | None = None,
     head_dim = int(t.get("head_dim", 128))
     num_heads = int(t["num_attention_heads"])
     num_kv = int(t.get("num_key_value_heads", num_heads))
-    vocab = int(t["vocab_size"])
-    unpadded = int(t.get("unpadded_vocab_size") or t.get("unembed_vocab_size") or vocab)
+    padded_vocab = int(t["vocab_size"])
+    unpadded = int(t.get("unpadded_vocab_size") or t.get("unembed_vocab_size") or padded_vocab)
     sw = int(t.get("sliding_window_size") or t.get("sliding_window") or 1024)
     n_exp = int(t.get("n_routed_experts") or t.get("num_local_experts") or 128)
 
@@ -225,8 +226,9 @@ def config_from_dict(raw: dict, path: str = "", gen: dict | None = None,
         mlp_gate_softcap=float(t.get("mlp_gate_softcap", 4.0)),
         mlp_up_softcap=float(t.get("mlp_up_softcap", 25.0)),
         final_logit_softcapping=float(t.get("final_logit_softcapping", 30.0)),
-        vocab_size=vocab,
+        vocab_size=unpadded,
         unpadded_vocab_size=unpadded,
+        padded_vocab_size=padded_vocab,
         max_position_embeddings=int(t.get("max_position_embeddings", t.get("model_max_length", 1048576))),
         local_layer_ids=local_ids,
         eos_token_id=eos,

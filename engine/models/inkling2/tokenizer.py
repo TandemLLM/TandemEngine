@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 
 from server.stream import CLOSE_THINK, OPEN_THINK
@@ -88,6 +89,51 @@ class Inkling2Tokenizer:
     def __getattr__(self, name: str):
         return getattr(self._tok, name)
 
+    def __len__(self) -> int:
+        return len(self._tok)
+
+    @staticmethod
+    def _canonical_messages(messages):
+        """Parse stringified OpenAI tool_call JSON arguments into dicts for `chat_template.jinja`."""
+        if not isinstance(messages, (list, tuple)):
+            return messages
+        out = None
+        for idx, msg in enumerate(messages):
+            if not isinstance(msg, dict) or msg.get("role") != "assistant":
+                if out is not None:
+                    out.append(msg)
+                continue
+            tcs = msg.get("tool_calls")
+            if not isinstance(tcs, list):
+                if out is not None:
+                    out.append(msg)
+                continue
+            new_tcs = None
+            for j, tc in enumerate(tcs):
+                fn = tc.get("function") if isinstance(tc, dict) else None
+                args = fn.get("arguments") if isinstance(fn, dict) else None
+                if isinstance(args, str):
+                    if new_tcs is None:
+                        new_tcs = list(tcs[:j])
+                    raw = args.strip()
+                    try:
+                        parsed = json.loads(raw) if raw else {}
+                    except ValueError:
+                        parsed = args
+                    if isinstance(parsed, dict):
+                        new_tcs.append({**tc, "function": {**fn, "arguments": parsed}})
+                    else:
+                        new_tcs.append(tc)
+                elif new_tcs is not None:
+                    new_tcs.append(tc)
+            if new_tcs is not None:
+                if out is None:
+                    out = list(messages[:idx])
+                out.append({**msg, "tool_calls": new_tcs})
+            elif out is not None:
+                out.append(msg)
+        return out if out is not None else messages
+
     @staticmethod
     def _to_native_tags(text: str) -> str:
         # Inkling-2's template enforces effort natively (`Thinking effort level: 0`); injecting `<think></think>`
@@ -107,8 +153,14 @@ class Inkling2Tokenizer:
             kwargs = {**kwargs, "text": self._to_native_tags(kwargs["text"])}
         return self._tok(*args, **kwargs)
 
-    def apply_chat_template(self, *args, **kwargs):
-        return self._tok.apply_chat_template(*args, **kwargs)
+    def apply_chat_template(self, messages, *args, **kwargs):
+        kw = dict(kwargs)
+        if kw.get("enable_thinking") is False or kw.get("reasoning_effort") == "off":
+            kw["reasoning_effort"] = "none"
+        elif kw.get("reasoning_effort") is None and kw.get("enable_thinking") is True:
+            kw["reasoning_effort"] = "medium"
+        kw.pop("enable_thinking", None)
+        return self._tok.apply_chat_template(self._canonical_messages(messages), *args, **kw)
 
     def encode(self, text, *args, **kwargs):
         if isinstance(text, str):

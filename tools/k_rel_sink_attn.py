@@ -81,18 +81,18 @@ if HAVE_TRITON:
         NA: tl.constexpr, SPLIT: tl.constexpr, NS: tl.constexpr,
         BN: tl.constexpr, BD: tl.constexpr, BR: tl.constexpr,
     ):
-        r = tl.program_id(0)
-        h = tl.program_id(1)
-        s = tl.program_id(2)
+        r = tl.program_id(0).to(tl.int64)
+        h = tl.program_id(1).to(tl.int64)
+        s = tl.program_id(2).to(tl.int64)
         hk = h // REP
 
-        total_kv = tl.load(CTL + r * s_ctl)
-        L = tl.load(CTL + r * s_ctl + 1)
+        total_kv = tl.load(CTL + r * s_ctl).to(tl.int64)
+        L = tl.load(CTL + r * s_ctl + 1).to(tl.int64)
         q_pos = tl.load(POS + r).to(tl.int64)
 
-        kv_lo = tl.maximum(0, total_kv - WINDOW) if WINDOW > 0 else 0
+        kv_lo = tl.maximum(tl.full((), 0, tl.int64), total_kv - WINDOW) if WINDOW > 0 else tl.full((), 0, tl.int64)
         s_start = kv_lo + s * SPLIT
-        s_end = tl.minimum(total_kv, s_start + SPLIT)
+        s_end = total_kv if NS == 1 else tl.minimum(total_kv, s_start + SPLIT)
 
         d_offs = tl.arange(0, BD)
         d_mask = d_offs < D
@@ -248,13 +248,13 @@ if HAVE_TRITON:
         REL_EXTENT: tl.constexpr, WINDOW: tl.constexpr,
         BM: tl.constexpr, BN: tl.constexpr, BD: tl.constexpr,
     ):
-        bm = tl.program_id(0)
-        h = tl.program_id(1)
+        bm = tl.program_id(0).to(tl.int64)
+        h = tl.program_id(1).to(tl.int64)
         hk = h // REP
         m0 = bm * BM
-        offs_m = m0 + tl.arange(0, BM)
+        offs_m = m0 + tl.arange(0, BM).to(tl.int64)
         mask_m = offs_m < M
-        d_offs = tl.arange(0, BD)
+        d_offs = tl.arange(0, BD).to(tl.int64)
         d_mask = d_offs < D
 
         q_pos = tl.load(QPOS + offs_m, mask=mask_m, other=-1).to(tl.int64)
@@ -275,11 +275,11 @@ if HAVE_TRITON:
         l_i = tl.zeros([BM], dtype=tl.float32)
         acc = tl.zeros([BM, BD], dtype=tl.float32)
 
-        offs_n0 = tl.arange(0, BN)
+        offs_n0 = tl.arange(0, BN).to(tl.int64)
         for j0 in range(j_lo, j_hi, BN):
             offs_n = j0 + offs_n0
             valid_n = offs_n < j_hi
-            kv_pos = KV_START + offs_n.to(tl.int64)
+            kv_pos = KV_START + offs_n
 
             k_blk = tl.load(
                 KC + hk * s_kch + offs_n[None, :] * s_kcr + d_offs[:, None],
@@ -362,7 +362,10 @@ def rel_sink_attn_rows(
     d_rel = rel_h.shape[-1]
     BD = max(16, triton.next_power_of_2(D))
     BR = max(16, triton.next_power_of_2(d_rel))
-    ns = int(ns) if not window else 1
+    if window > 0:
+        ns = max(1, (int(window) + SPLIT_KV - 1) // SPLIT_KV) if bufs is not None else 1
+    else:
+        ns = int(ns)
     has_blk = (window > 0)
     kb = k_blk if has_blk else k_cache
     vb = v_blk if has_blk else v_cache

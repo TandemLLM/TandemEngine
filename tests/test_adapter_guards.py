@@ -269,7 +269,9 @@ GOLDEN_FP4 = {
     # ENG-607 round 4 D4a-G: CAPS grid_only (the caches keep the grid; no bit, no plan)
     "bailing_hybrid": "e3fd259cc2ddcc42cabda9309261d774ce630841ef6fc1627243ea5ba5e7639c",
     # Inkling 2 (inkling2_loop & inkling2): description + residual.attn_blocks + MXFP8 + DSpark + vision + sm_121a refs
-    "inkling2": "067709090e16517bbbb02c81401f4ac6e17a0ab97e1bd2cdcbaebaa48be0ecca",
+    # Updated for SWA loop (q_in,k_in,v_in) pack_cache split, fused zero-stack AttnRes/msg_mix/BF16 linear_rows CUDA,
+    # vectorized deterministic Triton MoE prefill, ring TapSink + paged DSpark KV, and vocab_size == unpadded_vocab_size.
+    "inkling2": "0eb4ebca6526f0bcf5f98ae2ef485ce026eb1c2ee993e942dd10bbee89bf6715",
 }
 #: adapters the refactor may move once (the coordinator's OK, 2026-10-22): Flint's knobs leave the shared
 #: table and its kernels take the generic launch option

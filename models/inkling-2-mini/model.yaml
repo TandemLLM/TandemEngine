@@ -70,7 +70,7 @@ profiles:
   format: nvfp4
   bpw: 4.5
   disk_gb: 20.19
-  weights_gib: 19.07
+  weights_gib: 18.18
   drafters_gib: 0.60
   hf_repo: thinkingmachines/Inkling-2-Mini
   hf_private: false
@@ -86,10 +86,10 @@ profiles:
     source: 'Upstream official checkpoint (thinkingmachines/Inkling-2-Mini); bit-exact self_check (35 cases,
       first difference None on CUDA sm_121a) with zero re-quantization.'
   assets_required: []
-  note: 'Served at 262,144 tokens on DGX Spark GB10 with 8 lanes: 20.49 GiB allocated at base load (19.07 GiB weights),
-    25.19 GiB with slot-0 DSpark TapSink, 59.27 GiB allocated / 59.46 GiB reserved across 8 full-window lanes
-    leaving 55.26 GiB MemAvailable. Plain decode 31.74 tok/s (L=128); StairCut-calibrated DSpark+lookup up to
-    35.62 tok/s with exact greedy bit-equality; prefill 1792.9 tok/s (M=4096).'
+  note: 'Served at 262,144 tokens on DGX Spark GB10 with 8 lanes: 18.184 GiB deduplicated weights (pack_cache),
+    26.90 GiB allocated / 28.03 GiB reserved across 8 full-window lanes with kv_pool, paged DSpark KV, and ring TapSink,
+    leaving 85.15 GiB MemAvailable. Plain decode 36.02 tok/s (L=128) / 31.20 tok/s (L=4096) / 30.35 tok/s (L=10358);
+    verify M=8 52.26 ms; prefill 2746.6 tok/s (M=4096) / 2594.2 tok/s (M=10358); deterministic self_check across 262k.'
   hf_revision: main
   max_window: 262144
 measurements:
@@ -102,11 +102,12 @@ measurements:
 memory:
   parts:
   - id: engine
-    label: Engine state, SWA 1k-ring buffers, conv sections, and DSpark TapSink (slot 0)
-    gib: 6.12
+    label: Engine state, SWA 1k-ring buffers, conv sections, and DSpark ring TapSink (slot 0)
+    gib: 1.90
     kind: fixed
-    source: 'Measured on DGX Spark GB10 at max_len=262,144 (2026-11-28): 25.19 GiB total allocated after slot-0
-      DSpark build less 19.071 GiB weights = 6.12 GiB (1.42 GiB SWA/conv state + 4.70 GiB TapSink+DSpark).'
+    source: 'Measured on DGX Spark GB10 live 8-lane server at max_len=262,144 with kv_pool=on (2026-11-28): 18.184 GiB
+      deduplicated weights, 0.16 GiB SWA/conv state, ring TapSink(8192) + paged DSpark KV; 26.902 GiB total allocated
+      across all 8 lanes leaving 85.15 GiB MemAvailable.'
   - id: allocator
     label: Allocator reserve
     gib: 1.3
@@ -327,7 +328,7 @@ parallelism:
   kv_hard_floor_gb: 10
   kv_bytes_per_token: 32768
   typical_fill_tokens: 32768
-  side_slot_const_gib: 4.87
+  side_slot_const_gib: 1.27
   knobs:
     slots: QSE_PARALLEL
     window: MAX_LEN

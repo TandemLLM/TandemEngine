@@ -1,0 +1,15 @@
+{
+  "model": "inkling-2-mini",
+  "label": "Inkling-2-Mini",
+  "packs": ["inkling2-mini-*"],
+  "context_limit": 262144,
+  "max_output": 32768,
+  "effort_default": "medium",
+  "capabilities": {
+    "thinking": true,
+    "tools": true,
+    "vision": true,
+    "structured": true,
+    "parallel_tool_calls": true
+  }
+}

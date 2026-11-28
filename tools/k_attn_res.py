@@ -317,7 +317,7 @@ def linear_rows(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor | None = Non
         return y
     assert HAVE_TRITON and x.is_cuda, "linear_rows requires CUDA + Triton"
     xc, wc = x.contiguous(), w.contiguous()
-    BN = 32 if N < 64 else 64
+    BN = 32 if N < 64 else (128 if N >= 8192 else 64)
     _linear_rows_kernel[(triton.cdiv(M, 16), triton.cdiv(N, BN))](
         xc, wc, y, M, N, K, xc.stride(0), wc.stride(0), y.stride(0),
         BM=16, BN=BN, BK=64, F32=bool(f32), num_warps=4, num_stages=2,

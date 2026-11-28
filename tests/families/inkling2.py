@@ -63,7 +63,7 @@ def tiny_dict(loop: bool = True, vocab: int = 128, unpadded_vocab: int = 120) ->
 def make_weights(cfg: Inkling2Config, seed: int = 42, dtype: torch.dtype = torch.float32) -> dict[str, torch.Tensor]:
     g = torch.Generator(device="cpu").manual_seed(seed)
     H = cfg.hidden_size
-    V = cfg.vocab_size
+    V = cfg.padded_vocab_size
     Vu = cfg.unpadded_vocab_size
     I = cfg.moe_intermediate_size
     E = cfg.n_routed_experts

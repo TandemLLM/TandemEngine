@@ -34,15 +34,19 @@ def _unweighted_rms(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     return xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + eps)
 
 
-def _rms_norm(x: torch.Tensor, weight: torch.Tensor | None, eps: float) -> torch.Tensor:
+def _rms_norm(x: torch.Tensor, weight: torch.Tensor | None, eps: float,
+              out_dtype: torch.dtype | None = None) -> torch.Tensor:
+    dt = out_dtype or torch.float32
     if x.is_cuda:
         from tools.k_attn_res import rms_norm_row
-        return rms_norm_row(x, weight, eps, out_dtype=torch.float32)
+        return rms_norm_row(x, weight, eps, out_dtype=dt)
     if x.shape[0] > 1 and x.dim() >= 2:
-        return torch.cat([_rms_norm(x[i:i + 1], weight, eps) for i in range(x.shape[0])], dim=0)
+        return torch.cat([_rms_norm(x[i:i + 1], weight, eps, out_dtype=dt) for i in range(x.shape[0])], dim=0)
     xf = x.float()
     y = xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + eps)
-    return y * weight.float() if weight is not None else y
+    if weight is not None:
+        y = y * weight.float()
+    return y if dt == torch.float32 else y.to(dt)
 
 
 def _linear(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
@@ -52,41 +56,66 @@ def _linear(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
 
 
 def block_attn_res(blocks: list[torch.Tensor], partial: torch.Tensor, query: torch.Tensor,
-                   normalize_values: bool = True, eps: float = 1e-6) -> tuple[torch.Tensor, ...]:
-    """Depth-wise attention over [blocks..., partial] in fp32 with unweighted RMSNorm on stacked states.
-
-    `query`: [H] or [Q, H]. Returns Q tensors of shape [M, H] in fp32.
-    """
+                   normalize_values: bool = True, eps: float = 1e-6,
+                   norms: tuple[torch.Tensor, ...] | None = None,
+                   out_dtype: torch.dtype | None = None) -> tuple[torch.Tensor, ...]:
+    """Depth-wise attention over [blocks..., partial] in fp32 (with optional fused trailing RMSNorm + cast)."""
     if not partial.is_cuda and partial.shape[0] > 1:
         rows = [
             torch.stack(
                 block_attn_res([b[i:i + 1] for b in blocks], partial[i:i + 1], query,
-                               normalize_values=normalize_values, eps=eps),
+                               normalize_values=normalize_values, eps=eps, norms=norms, out_dtype=out_dtype),
                 dim=0,
             )
             for i in range(partial.shape[0])
         ]
         # rows[i] has shape [Q, 1, H] -> cat along row dim=1 -> [Q, M, H] -> unbind(0)
         return torch.cat(rows, dim=1).unbind(0)
-    stacked = torch.stack(list(blocks) + [partial], dim=-2)
-    q = query.float().view(-1, stacked.shape[-1])
+    states = list(blocks) + [partial]
+    q = query.float().view(-1, partial.shape[-1])
+    Q = int(q.shape[0])
+    H = int(partial.shape[-1])
+    if partial.is_cuda and len(states) <= 12 and Q in (1, 3) and H <= 4096 and (out_dtype in (None, torch.float32, torch.bfloat16)):
+        from tools.k_nvfp4_moe import attn_res_blocks_cuda
+        ns = []
+        if norms is not None:
+            ns = list(norms) if isinstance(norms, tuple) else [norms]
+        return attn_res_blocks_cuda(
+            states, q, normalize_values=normalize_values, eps=eps, norms=ns,
+            out_bf16=(out_dtype == torch.bfloat16),
+        )
+    stacked = torch.stack(states, dim=-2)
     if partial.is_cuda:
         from tools.k_attn_res import attn_res_row
-        return attn_res_row(stacked, q, normalize_values=normalize_values, eps=eps).unbind(-2)
-    vals = _unweighted_rms(stacked.float(), eps=eps) if normalize_values else stacked.float()
-    logits = torch.matmul(vals, q.t()) * (stacked.shape[-1] ** -0.5)
-    weights = F.softmax(logits.transpose(-1, -2), dim=-1)
-    out = torch.matmul(weights, vals)
-    return out.unbind(-2)
+        xs = attn_res_row(stacked, q, normalize_values=normalize_values, eps=eps).unbind(-2)
+    else:
+        vals = _unweighted_rms(stacked.float(), eps=eps) if normalize_values else stacked.float()
+        logits = torch.matmul(vals, q.t()) * (stacked.shape[-1] ** -0.5)
+        weights = F.softmax(logits.transpose(-1, -2), dim=-1)
+        out = torch.matmul(weights, vals)
+        xs = out.unbind(-2)
+    if norms is not None:
+        ns = norms if isinstance(norms, tuple) else (norms,)
+        if len(ns) == 1:
+            ns = ns * len(xs)
+        return tuple(_rms_norm(xi, ni, eps, out_dtype=out_dtype or torch.float32) for xi, ni in zip(xs, ns))
+    if out_dtype is not None and out_dtype != torch.float32:
+        return tuple(xi.to(out_dtype) for xi in xs)
+    return xs
 
 
-def _message_gate(h: torch.Tensor, msg: torch.Tensor, gate: dict, eps: float, row_linear=None) -> torch.Tensor:
-    """Rank-r cross-pass message mixing: (1 - tanh(forget)) * h + tanh(gain) * msg."""
+def _message_gate(h: torch.Tensor, msg: torch.Tensor, gate: dict, eps: float, row_linear=None,
+                  norm_w: torch.Tensor | None = None, out_dtype: torch.dtype | None = None) -> torch.Tensor:
+    """Rank-r cross-pass message mixing: (1 - tanh(forget)) * h + tanh(gain) * msg (optionally + RMSNorm)."""
     if not h.is_cuda and h.shape[0] > 1:
-        return torch.cat([_message_gate(h[i:i + 1], msg[i:i + 1], gate, eps) for i in range(h.shape[0])], dim=0)
+        return torch.cat([
+            _message_gate(h[i:i + 1], msg[i:i + 1], gate, eps, norm_w=norm_w, out_dtype=out_dtype)
+            for i in range(h.shape[0])
+        ], dim=0)
     down_w = gate["down"]
     if h.is_cuda:
-        from tools.k_attn_res import msg_mix_row, rms_cat2
+        from tools.k_attn_res import rms_cat2
+        from tools.k_nvfp4_moe import msg_mix_rms_cuda
         cat = rms_cat2(h, msg, eps=eps, out_dtype=down_w.dtype)
         use_row = h.shape[0] <= 32 and row_linear is not None
         fg_w = gate.get("_fg")
@@ -94,17 +123,23 @@ def _message_gate(h: torch.Tensor, msg: torch.Tensor, gate: dict, eps: float, ro
             fg_w = gate["_fg"] = torch.cat([gate["forget"], gate["gain"]], dim=0).contiguous()
         if use_row:
             lat = row_linear(cat, down_w, f32=False)
-            fg = row_linear(lat, fg_w, f32=True)
+            fg = row_linear(lat, fg_w, f32=False)
         else:
             lat = F.linear(cat, down_w)
-            fg = F.linear(lat, fg_w).float()
-        return msg_mix_row(h, msg, fg)
+            fg = F.linear(lat, fg_w)
+        out_bf16 = (out_dtype == torch.bfloat16) if out_dtype is not None else False
+        return msg_mix_rms_cuda(h, msg, fg, norm_w=norm_w, eps=eps, out_bf16=out_bf16)
     hf, mf = h.float(), msg.float()
     cat = torch.cat([_unweighted_rms(hf, eps=eps), _unweighted_rms(mf, eps=eps)], dim=-1)
     lat = _linear(cat.to(down_w.dtype), down_w).float()
     forget = torch.tanh(_linear(lat, gate["forget"].float()))
     gain = torch.tanh(_linear(lat, gate["gain"].float()))
-    return (1.0 - forget) * hf + gain * mf
+    res = (1.0 - forget) * hf + gain * mf
+    if norm_w is not None:
+        res = _rms_norm(res, norm_w, eps, out_dtype=out_dtype)
+    elif out_dtype is not None:
+        res = res.to(out_dtype)
+    return res
 
 
 @register
@@ -208,38 +243,43 @@ class ResidualAttnBlocks(Residual):
                 "messages": messages,
             }
             carry = partial if keep_residual else None
+            has_msg = (messages is not None and msg_gates is not None and msg_slot is not None)
+            ns = ((norms if isinstance(norms, tuple) else (norms,)) if norms is not None else None)
+
+            if not has_msg:
+                if query is None:
+                    if norms is not None:
+                        x_out = tuple(_rms_norm(partial, ni, eps, out_dtype=out_dt) for ni in ns)
+                        x_out = x_out[0] if len(x_out) == 1 else x_out
+                    else:
+                        x_out = partial if partial.dtype == out_dt else partial.to(out_dt)
+                else:
+                    xs = block_attn_res(blocks, partial, query, normalize_values=norm_vals, eps=eps,
+                                        norms=norms, out_dtype=out_dt)
+                    x_out = xs[0] if len(xs) == 1 else xs
+                return x_out, carry, s_next
 
             if query is None:
-                xs = (partial.float(),)
+                xs = (partial,)
             else:
                 xs = block_attn_res(blocks, partial, query, normalize_values=norm_vals, eps=eps)
 
-            if messages is not None and msg_gates is not None and msg_slot is not None:
-                slot_msgs = messages[:, msg_slot].unbind(-2)
-                gates = msg_gates if isinstance(msg_gates, tuple) else (msg_gates,)
-                if msg_unbind:
-                    q_msg, k_msg, v_msg, _ = slot_msgs
-                    h_base = xs[0] if len(xs) == 1 else None
-                    hx = (h_base, h_base, h_base) if h_base is not None else xs
-                    xs = (_message_gate(hx[0], q_msg, gates[0], eps, row_linear=row_linear),
-                          _message_gate(hx[1], k_msg, gates[1], eps, row_linear=row_linear),
-                          _message_gate(hx[2], v_msg, gates[2], eps, row_linear=row_linear))
-                else:
-                    mlp_msg = slot_msgs[3]
-                    xs = (_message_gate(xs[0], mlp_msg, gates[0], eps, row_linear=row_linear),)
-
-            if norms is not None:
-                ns = norms if isinstance(norms, tuple) else (norms,)
-                if len(xs) == 1 and len(ns) == 1:
-                    x_out = _rms_norm(xs[0], ns[0], eps).to(out_dt)
-                else:
-                    if len(ns) == 1:
-                        ns = ns * len(xs)
-                    if len(xs) == 1:
-                        xs = xs * len(ns)
-                    x_out = tuple(_rms_norm(xi, ni, eps).to(out_dt) for xi, ni in zip(xs, ns))
+            slot_msgs = messages[:, msg_slot].unbind(-2)
+            gates = msg_gates if isinstance(msg_gates, tuple) else (msg_gates,)
+            if msg_unbind:
+                q_msg, k_msg, v_msg, _ = slot_msgs
+                h_base = xs[0] if len(xs) == 1 else None
+                hx = (h_base, h_base, h_base) if h_base is not None else xs
+                n_tup = ((ns * 3) if (ns is not None and len(ns) == 1) else (ns or (None, None, None)))
+                x_out = (
+                    _message_gate(hx[0], q_msg, gates[0], eps, row_linear=row_linear, norm_w=n_tup[0], out_dtype=out_dt),
+                    _message_gate(hx[1], k_msg, gates[1], eps, row_linear=row_linear, norm_w=n_tup[1], out_dtype=out_dt),
+                    _message_gate(hx[2], v_msg, gates[2], eps, row_linear=row_linear, norm_w=n_tup[2], out_dtype=out_dt),
+                )
             else:
-                x_out = xs[0].to(out_dt) if len(xs) == 1 else tuple(xi.to(out_dt) for xi in xs)
+                mlp_msg = slot_msgs[3]
+                n0 = ns[0] if ns is not None else None
+                x_out = _message_gate(xs[0], mlp_msg, gates[0], eps, row_linear=row_linear, norm_w=n0, out_dtype=out_dt)
             return x_out, carry, s_next
 
         n_q = 0 if query is None else (1 if query.dim() == 1 else int(query.shape[0]))
@@ -256,14 +296,23 @@ class ResidualAttnBlocks(Residual):
 
         def run(ctx, s, y, carry):
             blocks = list(s["blocks"])
-            yf = y.float()
             if seal_block:
                 blocks.append(carry)
-                partial = yf
+                if y.is_cuda and cast_dtype in (None, torch.bfloat16, torch.float32):
+                    from tools.k_nvfp4_moe import residual_add_cuda
+                    partial = residual_add_cuda(None, y, out_bf16=(cast_dtype == torch.bfloat16))
+                else:
+                    partial = y.float()
+                    if cast_dtype is not None:
+                        partial = partial.to(cast_dtype)
+            elif y.is_cuda and cast_dtype in (None, torch.bfloat16, torch.float32):
+                from tools.k_nvfp4_moe import residual_add_cuda
+                partial = residual_add_cuda(carry, y, out_bf16=(cast_dtype == torch.bfloat16))
             else:
+                yf = y.float()
                 partial = yf if carry is None else carry.float() + yf
-            if cast_dtype is not None:
-                partial = partial.to(cast_dtype)
+                if cast_dtype is not None:
+                    partial = partial.to(cast_dtype)
             return {**s, "blocks": blocks, "partial": partial}
 
         return Step(self.name, f"{self.name}.close/{regime}", run, _R, launches=("residual_close",),
@@ -278,12 +327,12 @@ class ResidualAttnBlocks(Residual):
 
         def run(ctx, s):
             if query is not None:
-                h = block_attn_res(s["blocks"], s["partial"], query, normalize_values=norm_vals, eps=eps)[0]
-            else:
-                h = s["partial"].float()
+                return block_attn_res(s["blocks"], s["partial"], query, normalize_values=norm_vals, eps=eps,
+                                      norms=norm, out_dtype=out_dt)[0]
+            h = s["partial"]
             if norm is not None:
-                h = _rms_norm(h, norm, eps)
-            return h.to(out_dt)
+                return _rms_norm(h, norm, eps, out_dtype=out_dt)
+            return h if h.dtype == out_dt else h.to(out_dt)
 
         return Step(self.name, f"{self.name}.end/{regime}", run, _R, launches=("final_attn_res",),
                     scalars={"has_query": query is not None, "has_norm": norm is not None})
