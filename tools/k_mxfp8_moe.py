@@ -327,6 +327,10 @@ def _load_mxfp8_ext():
         );
     }
     """
+    import os as _os, sys as _sys
+    for _d in (_os.path.dirname(_os.path.realpath(_sys.executable)), _os.path.dirname(_sys.executable), "/usr/local/cuda/bin"):
+        if _d and _d not in _os.environ.get("PATH", "").split(_os.pathsep) and _os.path.isdir(_d):
+            _os.environ["PATH"] = f"{_d}{_os.pathsep}{_os.environ.get('PATH', '')}"
     return load_inline(
         name="k_mxfp8_moe_sm121a_v4",
         cpp_sources=(

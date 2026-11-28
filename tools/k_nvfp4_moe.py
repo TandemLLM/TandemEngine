@@ -371,6 +371,9 @@ def _load_sm121a_ext():
         return act;
     }
     """
+    for _d in (os.path.dirname(os.path.realpath(sys.executable)), os.path.dirname(sys.executable), "/usr/local/cuda/bin"):
+        if _d and _d not in os.environ.get("PATH", "").split(os.pathsep) and os.path.isdir(_d):
+            os.environ["PATH"] = f"{_d}{os.pathsep}{os.environ.get('PATH', '')}"
     return load_inline(
         name="k_nvfp4_moe_sm121a_v4",
         cpp_sources=(
