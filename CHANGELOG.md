@@ -2,6 +2,24 @@
 
 Releases of TandemEngine, TandemLLM's inference engine (TandemLLM up to 0.15.4; TandemApp's releases are in its own repository). Speed numbers are the benchmark row `serve-single-i256-o256-v1` (one request at a time, 256 prompt tokens, 256 generated, thinking off, greedy), mean tok/s with the lookup store off unless noted. [docs/measurement.md](docs/measurement.md) explains the row. Every release produces the same text as the one before it, except where an entry says otherwise.
 
+## 0.18.0, 2026-11-29
+
+### Models
+
+- Inkling-2-Mini (`engine/models/inkling2`, [docs/inkling-2-mini.md](docs/inkling-2-mini.md)): Thinking Machines Lab's multimodal looped mixture-of-experts model (26.4B physical parameters across 24 layers expanded to 48 logical visits via a 3x middle loop with Block Attention Residuals, 40 sliding-window 1k visits and 8 global full-attention visits with dynamic sinks and content-conditioned relative position bias, 4 stateful k=4 short convolutions per visit, 128 native NVFP4/MXFP8 experts with top-8 routing, and a bundled 23-layer BF16 vision tower). Serves up to 8 concurrent chats at 262,144 tokens on the shared KV pool with two public profiles (`inkling2-mini-derisked-nvfp4` default, loading `Blackfrost-AI/Inkling-2-Mini-Derisked`, and `inkling2-mini-nvfp4`, loading `thinkingmachines/Inkling-2-Mini`), both fetching the 0.99 GB standalone DFlash2 drafter `incoai/Inkling-2-Mini-DFlash2` automatically and sharing the same SM121a kernel flags.
+- SM121a hardware MMA MoE and chunk prefill kernels (`tools/k_sm121_mma.py`, `tandem_sm121_mma_v24`): unified single-launch big-first expert scheduling with fused Four-Over-Six NVFP4 SwiGLU quantization and async MXFP8 scale prefetch, passing all 99 load-time `self_check` cases across rows 1 to 96 with `first_diff: None`. Chunk prefill replaces the long-context global attention Triton fallback with a two-split FlashInfer HND prefix pass plus an `ldmatrix`/`cp.async` tail and sliding-window kernel with a fused gate epilogue, paired with fused zero-copy `sconv+norm+add`, single-pass MsgGate RMSNorm, direct slot-major `pass_reset`, and `QWEN38_INKLING2_PREFILL_DENSE` (`fp8`/`nvfp4`/`bf16`, default `fp8`).
+- DFlash2 block-diffusion drafting and multi-lane serving (`engine/models/inkling2/dflash2_head.py`): batch-keyed CUDA graphs (batches 2 through 8 pre-captured), sync-free pinned staging, depth-1 branching tree specs (`QWEN38_INKLING2_DFLASH2_TREE=auto`), NVFP4 MMA drafter projections, canonical multi-lane joint verify slot ordering, and deferred cold-tuple graph capture out of first-round TTFT.
+- `channel_json` tool-call format (`server/api/toolformats/channel_json.py`, `contracts/engine-api-v1/toolcalls/channel_json.json`): parses Inkling-2 channel JSON invocations across single, parallel, streaming, and back-to-back tool-call transitions, with detokenizer boundary fixes and contract fixtures.
+- Measured on one NVIDIA DGX Spark (`inkling2-mini-derisked-nvfp4`, `--max-len 262144`, 8 lanes, `X-Tandem: raw`, `cache_prompt: false`, 2026-11-29): cold HTTP prefill reaches 6,028.4 tok/s at 4k (0.71 s TTFT), 6,561.1 tok/s at 8k (1.28 s), 6,354.1 tok/s at 16k (2.63 s), 6,051.8 tok/s at 32k (5.47 s), 5,480.4 tok/s at 64k (12.02 s), and 4,585.0 tok/s at 128k (28.18 s). Concurrent prose decode with DFlash2 (temperature 0.7, `top_k` 20, thinking on) reaches 74.0 tok/s (1 stream), 103.0 tok/s (2 streams, 53.2/stream), 137.4 tok/s (4 streams, 36.1/stream), and 200.6 tok/s (8 streams, 26.5/stream).
+
+### Architecture
+
+- Generic `engine/methods` ops, formats, passes, and serving framework (`engine/methods/ops/`, `engine/methods/passes/`, `engine/methods/formats/`, `engine/methods/serving/`): modular op/pass graph capture, staging, plan digests, and shared `sm_121a` reference kernels backing new model families without duplicating the serving loop.
+
+### Known limits
+
+- Inkling-2-Mini's Setup Guide `parallel` weight-card table (`tools/parallel_card.py`) is not populated yet; served prefill and concurrent decode figures are recorded in `models/inkling-2-mini/model.yaml` and [docs/inkling-2-mini.md](docs/inkling-2-mini.md).
+
 ## 0.17.3, 2026-11-28
 
 ### Hy4-flash
