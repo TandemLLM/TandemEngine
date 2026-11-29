@@ -1230,6 +1230,36 @@ def rel_sink_attn_rows_multi(
     return out
 
 
+_FI_PREFIX_WS: dict[torch.device, list] = {}
+
+
+def _run_fi_global_prefix(
+    qh: torch.Tensor, k_pre: torch.Tensor, v_pre: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Zero-copy FlashInfer FA2 (HND layout, causal=False, return_lse=True) with cached plan across all global layers."""
+    import flashinfer
+
+    M, Hq, D = qh.shape
+    Hk, L_pre, _ = k_pre.shape
+    dev = qh.device
+    entry = _FI_PREFIX_WS.get(dev)
+    if entry is None:
+        ws = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device=dev)
+        wrapper = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(ws, kv_layout="HND", backend="fa2")
+        entry = _FI_PREFIX_WS[dev] = [ws, wrapper, None]
+    _, wrapper, last_key = entry
+    plan_key = (M, L_pre, Hq, Hk, D, qh.dtype, k_pre.dtype)
+    if last_key != plan_key:
+        qo_indptr = torch.tensor([0, M], dtype=torch.int32)
+        kv_indptr = torch.tensor([0, L_pre], dtype=torch.int32)
+        wrapper.plan(
+            qo_indptr, kv_indptr, Hq, Hk, D,
+            causal=False, q_data_type=qh.dtype, kv_data_type=k_pre.dtype,
+        )
+        entry[2] = plan_key
+    return wrapper.run(qh, k_pre, v_pre, return_lse=True)
+
+
 def rel_sink_attn_chunk(
     qh: torch.Tensor,
     k_vis: torch.Tensor,
@@ -1241,8 +1271,11 @@ def rel_sink_attn_chunk(
     kv_start: int = 0,
     window: int = 0,
     rel_extent: int = 1024,
+    q_start: int | None = None,
+    gate: torch.Tensor | None = None,
+    amax_out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Multi-phase tiled Triton FlashAttention2 + RelPosBias + Dynamic Sink for chunk prefill."""
+    """SM121a two-split FlashInfer FA2 prefix + fused RelPosBias/Sink/Gate attention (with Triton fallback)."""
     M, Hq, D = qh.shape
     if M == 0:
         return torch.empty(0, Hq * D, dtype=qh.dtype, device=qh.device)
@@ -1250,13 +1283,35 @@ def rel_sink_attn_chunk(
     Hk, kv_len, _ = k_vis.shape
     rep = Hq // Hk
     rel_extent = int(rel_extent)
-    if M >= 128 and D == 128 and rel_h.shape[-1] == 16 and qh.dtype == torch.bfloat16 and (window > 0 or kv_len <= 16384):
+    if (
+        M >= 128
+        and D == 128
+        and rel_h.shape[-1] == 16
+        and qh.dtype == torch.bfloat16
+        and (rel_extent % 8) == 0
+        and (rel_proj.stride(-1) == 1)
+    ):
         from tools.k_sm121_mma import is_sm12x_cuda, rel_sink_attn_chunk_sm121_cuda
         if is_sm12x_cuda(qh.device):
-            return rel_sink_attn_chunk_sm121_cuda(
-                qh, k_vis, v_vis, rel_h, rel_proj, sinks, q_pos,
-                kv_start=kv_start, window=window, rel_extent=rel_extent,
-            )
+            o_pre = lse_pre = None
+            k_tail, v_tail, kv_start_tail = k_vis, v_vis, int(kv_start)
+            if window == 0:
+                qs = int(q_start) if q_start is not None else int(q_pos[0].item())
+                l_pre = ((qs - int(kv_start) - rel_extent + 1) // 64) * 64
+                if l_pre >= 1024 and l_pre < kv_len:
+                    try:
+                        o_pre, lse_pre = _run_fi_global_prefix(qh, k_vis[:, :l_pre, :], v_vis[:, :l_pre, :])
+                        k_tail = k_vis[:, l_pre:, :]
+                        v_tail = v_vis[:, l_pre:, :]
+                        kv_start_tail = int(kv_start) + l_pre
+                    except Exception:  # noqa: BLE001
+                        o_pre = lse_pre = None
+            if window > 0 or o_pre is not None or kv_len <= 16384:
+                return rel_sink_attn_chunk_sm121_cuda(
+                    qh, k_tail, v_tail, rel_h, rel_proj, sinks, q_pos,
+                    kv_start=kv_start_tail, window=window, rel_extent=rel_extent,
+                    o_pre=o_pre, lse_pre=lse_pre, gate=gate, amax_out=amax_out,
+                )
     BD = max(16, triton.next_power_of_2(D))
     scale_l2 = (float(D) ** -0.5) * _LOG2E
 
@@ -1293,6 +1348,11 @@ def rel_sink_attn_chunk(
             BM=bm, BN=bn, BD=BD,
             num_warps=warps, num_stages=stages,
         )
+        if gate is not None:
+            from tools.k_nvfp4_moe import gate_mul_bf16_cuda
+            out = gate_mul_bf16_cuda(out, gate)
+        if amax_out is not None:
+            amax_out.copy_(out.abs().amax().float().view(1))
         return out
 
     if buf is None:
@@ -1316,6 +1376,11 @@ def rel_sink_attn_chunk(
             BM=bm, BN=bn, BD=BD,
             num_warps=warps, num_stages=stages,
         )
+    if gate is not None:
+        from tools.k_nvfp4_moe import gate_mul_bf16_cuda
+        out = gate_mul_bf16_cuda(out, gate)
+    if amax_out is not None:
+        amax_out.copy_(out.abs().amax().float().view(1))
     return out
 
 

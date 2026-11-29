@@ -269,9 +269,10 @@ GOLDEN_FP4 = {
     # ENG-607 round 4 D4a-G: CAPS grid_only (the caches keep the grid; no bit, no plan)
     "bailing_hybrid": "e3fd259cc2ddcc42cabda9309261d774ce630841ef6fc1627243ea5ba5e7639c",
     # Inkling 2 (inkling2_loop & inkling2): description + residual.attn_blocks + MXFP8 + DSpark/DFlash2 + vision + sm_121a
-    # Updated for SM121a hardware MMA kernels (v21 fused-quant MoE, M=1..96 row-invariant dense/attn), batch-keyed packed
-    # DFlash2 CUDA graphs, canonicalized joint verify, and native channel_json tool-call decoding.
-    "inkling2": "173a17af25e956e4846e276bf640376d0e45db9fb982e91f264b4ee78e827f1b",
+    # Updated for SM121a hardware MMA kernels (v24 chunk prefill: two-split FlashInfer HND global prefix + ldmatrix/async
+    # tail/SWA with fused gate, zero-copy sconv+norm+add, 1-pass MsgGate+RMSNorm, direct slot-major pass_reset, async
+    # MXFP8 MoE prefill scales, and FP8/NVFP4 dense prefill knob), batch-keyed packed DFlash2 graphs, and channel_json.
+    "inkling2": "6935fb70a05be36d9b363656847add687e7ac8332e5754ac296792ad1790bfbc",
 }
 #: adapters the refactor may move once (the coordinator's OK, 2026-10-22): Flint's knobs leave the shared
 #: table and its kernels take the generic launch option

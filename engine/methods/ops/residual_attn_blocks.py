@@ -290,8 +290,21 @@ class ResidualAttnBlocks(Residual):
                 else:
                     logits = torch.matmul(prev_vals, q_flat.t()) * (H ** -0.5)
                     weights = F.softmax(logits.transpose(-1, -2), dim=-1)
-                    # Store slot-major [L_loop, 4, M, H] contiguous so every msg slice is zero-copy contiguous!
-                    messages = torch.matmul(weights, prev_vals).view(partial.shape[0], L_loop, 4, H).to(out_dt).permute(1, 2, 0, 3).contiguous()
+                    if (
+                        prev_vals.is_cuda
+                        and out_dt == torch.bfloat16
+                        and (H & 7) == 0
+                        and prev_vals.shape[1] <= 8
+                        and weights.shape[1] <= 64
+                    ):
+                        from tools.k_sm121_mma import is_sm12x_cuda, pass_reset_messages_chunk_cuda
+                        if is_sm12x_cuda(prev_vals.device):
+                            messages = pass_reset_messages_chunk_cuda(prev_vals, weights, L_loop)
+                        else:
+                            messages = torch.matmul(weights, prev_vals).view(partial.shape[0], L_loop, 4, H).to(out_dt).permute(1, 2, 0, 3).contiguous()
+                    else:
+                        # Store slot-major [L_loop, 4, M, H] contiguous so every msg slice is zero-copy contiguous!
+                        messages = torch.matmul(weights, prev_vals).view(partial.shape[0], L_loop, 4, H).to(out_dt).permute(1, 2, 0, 3).contiguous()
                 blocks, partial = list(saved_prelude[0]), saved_prelude[1]
 
             s_next = {
@@ -439,6 +452,19 @@ class ResidualAttnBlocks(Residual):
 
         def run(ctx, s, y, carry):
             blocks = list(s["blocks"])
+            if isinstance(y, tuple) and len(y) == 5 and y[0] == "_sconv_add":
+                _, raw_y, sec, w_conv, inv_scale = y
+                from tools.k_sm121_mma import sconv_static_chunk_vec8_add_cuda
+                if seal_block:
+                    blocks.append(carry)
+                    partial = sconv_static_chunk_vec8_add_cuda(
+                        raw_y, sec, w_conv, inv_scale, None, out_bf16=(cast_dtype == torch.bfloat16)
+                    )
+                else:
+                    partial = sconv_static_chunk_vec8_add_cuda(
+                        raw_y, sec, w_conv, inv_scale, carry, out_bf16=(cast_dtype == torch.bfloat16)
+                    )
+                return {**s, "blocks": blocks, "partial": partial}
             if seal_block:
                 blocks.append(carry)
                 if y.is_cuda and cast_dtype in (None, torch.bfloat16, torch.float32):
