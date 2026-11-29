@@ -1059,6 +1059,27 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../inkling-2-mini/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Inkling-2-Mini
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -3476,6 +3497,46 @@
 <td><code>engine/models/hy4_flash/serving.py</code></td>
 </tr>
 <tr>
+<td><code>QWEN38_INKLING2_DENSE_FP8</code></td>
+<td><code>1</code></td>
+<td><code>engine/models/inkling2/describe.py</code></td>
+</tr>
+<tr>
+<td><code>QWEN38_INKLING2_DFLASH2_CKPT</code></td>
+<td><code>none</code></td>
+<td><code>engine/models/inkling2/dflash2_head.py</code></td>
+</tr>
+<tr>
+<td><code>QWEN38_INKLING2_DFLASH2_EMBED_NORM</code></td>
+<td><code>1</code></td>
+<td><code>engine/models/inkling2/dflash2_head.py</code></td>
+</tr>
+<tr>
+<td><code>QWEN38_INKLING2_DFLASH2_HEAD</code></td>
+<td><code>nvfp4</code></td>
+<td><code>engine/models/inkling2/dflash2_head.py</code></td>
+</tr>
+<tr>
+<td><code>QWEN38_INKLING2_DFLASH2_NVFP4</code></td>
+<td><code>fp8</code></td>
+<td><code>engine/models/inkling2/dflash2_head.py</code></td>
+</tr>
+<tr>
+<td><code>QWEN38_INKLING2_DFLASH2_TREE</code></td>
+<td><code>auto</code></td>
+<td><code>engine/models/inkling2/dflash2_head.py</code></td>
+</tr>
+<tr>
+<td><code>QWEN38_INKLING2_GRAPHS</code></td>
+<td><code>1</code></td>
+<td><code>engine/models/inkling2/describe.py</code></td>
+</tr>
+<tr>
+<td><code>QWEN38_INKLING2_PREFILL_DENSE</code></td>
+<td><code>fp8</code></td>
+<td><code>engine/models/inkling2/describe.py</code></td>
+</tr>
+<tr>
 <td><code>QWEN38_JOINT_ATTN_GROUP</code></td>
 <td><code>1</code></td>
 <td><code>engine/models/qwen3_5/attn_group.py</code></td>
@@ -4239,7 +4300,7 @@
 </tr>
 <tr>
 <td><code>QSE_ASSETS</code></td>
-<td><code>engine/models/qwen3_5/community.py, ops/profiles/_flashnext.env, ops/profiles/_flint.env</code> and 18 more</td>
+<td><code>engine/models/qwen3_5/community.py, ops/profiles/_flashnext.env, ops/profiles/_flint.env</code> and 21 more</td>
 </tr>
 <tr>
 <td><code>QSE_BACKENDS</code></td>
@@ -4343,15 +4404,15 @@
 </tr>
 <tr>
 <td><code>QSE_DISK_CACHE</code></td>
-<td><code>engine/models/nemotron_h/community.py, engine/models/qwen3_5/community.py, ops/engines.sh</code> and 12 more</td>
+<td><code>engine/models/nemotron_h/community.py, engine/models/qwen3_5/community.py, ops/engines.sh</code> and 13 more</td>
 </tr>
 <tr>
 <td><code>QSE_ENGINE_ALLOC_CONF</code></td>
-<td><code>engine/cache.py, ops/profiles/_flashnext.env, ops/profiles/_hy4.env</code> and 1 more</td>
+<td><code>engine/cache.py, ops/profiles/_flashnext.env, ops/profiles/_hy4.env</code> and 2 more</td>
 </tr>
 <tr>
 <td><code>QSE_ENGINE_FLAGS</code></td>
-<td><code>engine/models/nemotron_h/community.py, engine/models/qwen3_5/community.py, ops/engines.sh</code> and 11 more</td>
+<td><code>engine/models/nemotron_h/community.py, engine/models/qwen3_5/community.py, ops/engines.sh</code> and 14 more</td>
 </tr>
 <tr>
 <td><code>QSE_ENGINE_PORT</code></td>
@@ -4427,7 +4488,7 @@
 </tr>
 <tr>
 <td><code>QSE_HEALTH_TTL_MS</code></td>
-<td><code>ops/profiles/_flashnext.env, ops/profiles/_hy4.env, server/app.py</code> and 1 more</td>
+<td><code>ops/profiles/_flashnext.env, ops/profiles/_hy4.env, ops/profiles/_inkling2.env</code> and 2 more</td>
 </tr>
 <tr>
 <td><code>QSE_HY4_BPW</code></td>
@@ -4451,7 +4512,7 @@
 </tr>
 <tr>
 <td><code>QSE_KV_POOL</code></td>
-<td><code>engine/kvpool.py, ops/engines.sh, ops/profiles/_flashnext.env</code> and 8 more</td>
+<td><code>engine/kvpool.py, ops/engines.sh, ops/profiles/_flashnext.env</code> and 9 more</td>
 </tr>
 <tr>
 <td><code>QSE_KV_POOL_MIN_ROWS</code></td>
@@ -4511,7 +4572,7 @@
 </tr>
 <tr>
 <td><code>QSE_MEM_NEED_GIB</code></td>
-<td><code>ops/profiles/flashnext-2.05.env, ops/profiles/flashnext-3.05.env, ops/profiles/flashnext-4.05.env</code> and 29 more</td>
+<td><code>ops/profiles/_inkling2.env, ops/profiles/flashnext-2.05.env, ops/profiles/flashnext-3.05.env</code> and 32 more</td>
 </tr>
 <tr>
 <td><code>QSE_MEM_WAIT_S</code></td>
@@ -4599,7 +4660,7 @@
 </tr>
 <tr>
 <td><code>QSE_PAGE_CACHE_DROP</code></td>
-<td><code>engine/models/nemotron_h/community.py, ops/profiles/_flashnext.env, ops/profiles/_flint.env</code> and 7 more</td>
+<td><code>engine/models/nemotron_h/community.py, ops/profiles/_flashnext.env, ops/profiles/_flint.env</code> and 10 more</td>
 </tr>
 <tr>
 <td><code>QSE_PAGE_CACHE_KEEP</code></td>
@@ -4607,7 +4668,7 @@
 </tr>
 <tr>
 <td><code>QSE_PARALLEL</code></td>
-<td><code>ops/engines.sh, ops/profiles/_flashnext.env, ops/profiles/_flint.env</code> and 7 more</td>
+<td><code>ops/engines.sh, ops/profiles/_flashnext.env, ops/profiles/_flint.env</code> and 8 more</td>
 </tr>
 <tr>
 <td><code>QSE_PARALLEL_AUTO_N</code></td>
@@ -4702,6 +4763,10 @@
 <td><code>server/app.py</code></td>
 </tr>
 <tr>
+<td><code>QSE_PREFILL_BURST_GRACE_MS</code></td>
+<td><code>ops/profiles/inkling2-mini-derisked-nvfp4.env, ops/profiles/inkling2-mini-nvfp4.env, server/app.py</code></td>
+</tr>
+<tr>
 <td><code>QSE_PREFILL_BURST_WAIT_S</code></td>
 <td><code>server/app.py</code></td>
 </tr>
@@ -4759,7 +4824,7 @@
 </tr>
 <tr>
 <td><code>QSE_ROUND_RUNNER</code></td>
-<td><code>server/round_runner.py</code></td>
+<td><code>ops/profiles/inkling2-mini-derisked-nvfp4.env, ops/profiles/inkling2-mini-nvfp4.env, server/round_runner.py</code></td>
 </tr>
 <tr>
 <td><code>QSE_ROUND_WALK</code></td>
@@ -4767,11 +4832,11 @@
 </tr>
 <tr>
 <td><code>QSE_RUNNER_BUSY_WORK</code></td>
-<td><code>ops/profiles/_flashnext.env, ops/profiles/_hy4.env, server/api/live.py</code> and 2 more</td>
+<td><code>ops/profiles/_flashnext.env, ops/profiles/_hy4.env, ops/profiles/_inkling2.env</code> and 3 more</td>
 </tr>
 <tr>
 <td><code>QSE_RUNNER_COMMIT_MULTI</code></td>
-<td><code>server/round_runner.py</code></td>
+<td><code>ops/profiles/inkling2-mini-derisked-nvfp4.env, ops/profiles/inkling2-mini-nvfp4.env, server/round_runner.py</code></td>
 </tr>
 <tr>
 <td><code>QSE_RUNNER_COUNTERS</code></td>
@@ -4779,11 +4844,11 @@
 </tr>
 <tr>
 <td><code>QSE_RUNNER_GC</code></td>
-<td><code>engine/cache.py, ops/profiles/_flashnext.env, ops/profiles/_hy4.env</code> and 2 more</td>
+<td><code>engine/cache.py, ops/profiles/_flashnext.env, ops/profiles/_hy4.env</code> and 3 more</td>
 </tr>
 <tr>
 <td><code>QSE_RUNNER_GC_FULL_ROUNDS</code></td>
-<td><code>ops/profiles/_flashnext.env, ops/profiles/_hy4.env, server/round_runner.py</code></td>
+<td><code>ops/profiles/_flashnext.env, ops/profiles/_hy4.env, ops/profiles/_inkling2.env</code> and 1 more</td>
 </tr>
 <tr>
 <td><code>QSE_RUNNER_HOST_BLOCKS</code></td>
@@ -4803,7 +4868,7 @@
 </tr>
 <tr>
 <td><code>QSE_RUNNER_LANE_PLAIN</code></td>
-<td><code>engine/models/nemotron_h/serving.py, server/round_runner.py</code></td>
+<td><code>engine/models/nemotron_h/serving.py, ops/profiles/inkling2-mini-derisked-nvfp4.env, ops/profiles/inkling2-mini-nvfp4.env</code> and 1 more</td>
 </tr>
 <tr>
 <td><code>QSE_RUNNER_LANE_PROBE</code></td>
@@ -4811,11 +4876,11 @@
 </tr>
 <tr>
 <td><code>QSE_RUNNER_MTP_PACK</code></td>
-<td><code>server/round_runner.py</code></td>
+<td><code>ops/profiles/inkling2-mini-derisked-nvfp4.env, ops/profiles/inkling2-mini-nvfp4.env, server/round_runner.py</code></td>
 </tr>
 <tr>
 <td><code>QSE_RUNNER_PIPE</code></td>
-<td><code>engine/models/flashnext/engine.py, engine/models/hy4_flash/dfly.py, engine/models/hy4_flash/serving.py</code> and 3 more</td>
+<td><code>engine/models/flashnext/engine.py, engine/models/hy4_flash/dfly.py, engine/models/hy4_flash/serving.py</code> and 5 more</td>
 </tr>
 <tr>
 <td><code>QSE_RUNNER_PRICED_CUT</code></td>
@@ -4831,7 +4896,7 @@
 </tr>
 <tr>
 <td><code>QSE_RUNNER_ROWCOPY</code></td>
-<td><code>engine/rowcopy.py, server/round_runner.py</code></td>
+<td><code>engine/rowcopy.py, ops/profiles/inkling2-mini-derisked-nvfp4.env, ops/profiles/inkling2-mini-nvfp4.env</code> and 1 more</td>
 </tr>
 <tr>
 <td><code>QSE_RUNNER_SUPERVISED</code></td>
@@ -4935,31 +5000,31 @@
 </tr>
 <tr>
 <td><code>QSE_WEIGHTS</code></td>
-<td><code>engine/models/flashnext/corrector.py, engine/models/flashnext/coupled.py, engine/models/flashnext/serving.py</code> and 22 more</td>
+<td><code>engine/models/flashnext/corrector.py, engine/models/flashnext/coupled.py, engine/models/flashnext/serving.py</code> and 25 more</td>
 </tr>
 <tr>
 <td><code>QSE_WEIGHTS_ALSO</code></td>
-<td><code>ops/profiles/_flashnext.env, ops/profiles/_hy4.env, ops/use-profile.sh</code></td>
+<td><code>ops/profiles/_flashnext.env, ops/profiles/_hy4.env, ops/profiles/_inkling2.env</code> and 3 more</td>
 </tr>
 <tr>
 <td><code>QSE_WEIGHTS_DIR</code></td>
-<td><code>engine/models/nemotron_h/community.py, engine/models/qwen3_5/community.py, ops/profiles/_exl3.env</code> and 13 more</td>
+<td><code>engine/models/nemotron_h/community.py, engine/models/qwen3_5/community.py, ops/profiles/_exl3.env</code> and 16 more</td>
 </tr>
 <tr>
 <td><code>QSE_WEIGHTS_FILES</code></td>
-<td><code>engine/models/nemotron_h/community.py, engine/models/qwen3_5/community.py, ops/profiles/_exl3.env</code> and 10 more</td>
+<td><code>engine/models/nemotron_h/community.py, engine/models/qwen3_5/community.py, ops/profiles/_exl3.env</code> and 11 more</td>
 </tr>
 <tr>
 <td><code>QSE_WEIGHTS_GB</code></td>
-<td><code>engine/models/nemotron_h/community.py, engine/models/qwen3_5/community.py, ops/profiles/exl3-2.5.env</code> and 37 more</td>
+<td><code>engine/models/nemotron_h/community.py, engine/models/qwen3_5/community.py, ops/profiles/_inkling2.env</code> and 40 more</td>
 </tr>
 <tr>
 <td><code>QSE_WEIGHTS_HF</code></td>
-<td><code>engine/models/nemotron_h/community.py, engine/models/qwen3_5/community.py, ops/profiles/_exl3.env</code> and 29 more</td>
+<td><code>engine/models/nemotron_h/community.py, engine/models/qwen3_5/community.py, ops/profiles/_exl3.env</code> and 32 more</td>
 </tr>
 <tr>
 <td><code>QSE_WEIGHTS_REVISION</code></td>
-<td><code>engine/models/nemotron_h/community.py, engine/models/qwen3_5/community.py, ops/profiles/_flashnext.env</code> and 32 more</td>
+<td><code>engine/models/nemotron_h/community.py, engine/models/qwen3_5/community.py, ops/profiles/_flashnext.env</code> and 34 more</td>
 </tr>
 <tr>
 <td><code>QSE_WREN_MODEL</code></td>
