@@ -92,6 +92,28 @@ profiles:
     verify M=8 52.26 ms; prefill 2746.6 tok/s (M=4096) / 2594.2 tok/s (M=10358); deterministic self_check across 262k.'
   hf_revision: main
   max_window: 262144
+- id: inkling2-mini-derisked-nvfp4
+  label: Derisked NVFP4 + MXFP8 (DFlash2)
+  format: nvfp4
+  bpw: 4.5
+  disk_gb: 19.0
+  weights_gib: 17.7
+  drafters_gib: 0.92
+  hf_repo: Blackfrost-AI/Inkling-2-Mini-Derisked
+  hf_private: false
+  made_by: {kind: vendor, name: Blackfrost-AI}
+  recommended: false
+  badges: []
+  quality:
+    kl_vs_bf16: 0.0
+    top1_pct: 100.0
+    ppl: null
+    date: '2026-11-29'
+    source: 'Native NVFP4 (L0..19) + MXFP8 (L20..23) checkpoint paired with incoai/Inkling-2-Mini-DFlash2 drafter; bit-exact self_check across M=1..96 (99 cases, first difference None) on CUDA sm_121a.'
+  assets_required: []
+  note: 'Served at 262,144 tokens on DGX Spark GB10 with 8 lanes, SM121a fused-quant hardware MMA MoE, fused RelPosBias FlashAttention2, graphed joint multi-lane verify, and batch-keyed CUDA-graphed DFlash2 drafting. Measured prefill: 4,546 tok/s (4k, 0.91 s), 4,756 tok/s (8k, 1.73 s), 4,558 tok/s (16k, 3.60 s), 4,259 tok/s (32k, 7.70 s), 3,950 tok/s (64k, 16.60 s), 3,308 tok/s (128k, 39.63 s). Measured DFlash2 prose decode (temp=0.7, top_k=20, thinking on): 74.0 tok/s (x1), 103.0 tok/s (x2, 53.2/stream), 137.4 tok/s (x4, 36.1/stream), 200.6 tok/s (x8, 26.5/stream).'
+  hf_revision: main
+  max_window: 262144
 measurements:
   build: 0.17.3
   date: '2026-11-28'

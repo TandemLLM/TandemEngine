@@ -8,7 +8,7 @@ import torch.nn.functional as F
 from engine.methods.dspark_draft_only import DFlareFuse, NonCausalBlockDrafter, RNNMarkovHead
 from engine.methods.ops.tap import TapSink
 
-_RING_TAP_CAP = 8192
+_RING_TAP_CAP = 8448
 
 
 class Inkling2DSparkHead:

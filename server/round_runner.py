@@ -499,6 +499,14 @@ class Runner:
                     self._hand_off()
                     self.cv.wait(timeout=0.005)
                     continue
+                burst = getattr(self.pool, "burst", None)
+                jrem = burst.joining_wait() if burst is not None else 0.0
+                if jrem > 0.0:
+                    # Hold round start briefly (<=50ms cap) so joint-prefill siblings finish handing
+                    # their tasks to the runner before round 1 grabs the GPU turn.
+                    self._hand_off()
+                    self.cv.wait(timeout=min(jrem, 0.002))
+                    continue
             if turn is not None:
                 self._acquire(turn)
             try:
@@ -1180,10 +1188,30 @@ class Runner:
             # SPD-233: the family's rows at this many lanes (`joint_policy` "rows_at"), never above the cap
             rows = min(meet.max_rows, max(2 * len(group),
                                           (getattr(meet, "rows_at", None) or {}).get(len(group), meet.max_rows)))
+            def _sub_q(x, kp):
+                sub = x.subset(kp)
+                if x.q is not None and any(v is not None for v in x.q):
+                    q_new = [None] * len(sub.tokens)
+                    old_cur, new_cur = 0, 0
+                    while True:
+                        qc_old = next((c for c in range(old_cur + 1, len(x.tokens))
+                                       if x.parents[c] == old_cur and x.q[c] is not None), None)
+                        if qc_old is None:
+                            break
+                        qc_new = next((c for c in range(new_cur + 1, len(sub.tokens))
+                                       if sub.parents[c] == new_cur and sub.tokens[c] == x.tokens[qc_old]), None)
+                        if qc_new is None:
+                            break
+                        q_new[qc_new] = x.q[qc_old]
+                        old_cur, new_cur = qc_old, qc_new
+                    if any(v is not None for v in q_new):
+                        sub.q = q_new
+                return sub
+
             if sum(len(x.parents) for x in trees) > rows or (
                     cap is not None and any(len(x.parents) > cap for x in trees)) or meet.joint_for(len(group)):
                 keeps = slots_mod.joint_cut(trees, rows, cap)
-                trees = [x.subset(kp) if len(kp) < len(x.tokens) else x for x, kp in zip(trees, keeps)]
+                trees = [_sub_q(x, kp) if len(kp) < len(x.tokens) else x for x, kp in zip(trees, keeps)]
             if PRICED_CUT and len(group) > 1:
                 # SPD-225: the rows where the round's expected tokens a ms are the most (an exploring round:
                 # a random row budget), on the pass prices measured at these lanes
@@ -1201,7 +1229,7 @@ class Runner:
                         pr.rows_kept += sum(len(kp) for kp in keeps)
                     else:
                         pr.explored += 1
-                    trees = [x.subset(kp) if len(kp) < len(x.tokens) else x for x, kp in zip(trees, keeps)]
+                    trees = [_sub_q(x, kp) if len(kp) < len(x.tokens) else x for x, kp in zip(trees, keeps)]
             # SPD-223: no tree deeper than the family's joint kernels carry (a 32-deep lookup chain past
             # the grouped GDN's 16 levels: a ValueError eager, an illegal address from a joint graph)
             trees = [slots_mod.depth_cut(x, getattr(meet, "max_depth", None)) for x in trees]
@@ -1368,7 +1396,9 @@ class Runner:
         d = t.drafter
         if hasattr(d, "sync"):
             from engine import rowcopy
-            if rowcopy.active():
+            if getattr(getattr(d, "head", None), "ignores_streams", False):
+                hidden = t.eng.hidden_post_norm[0, :len(path)]
+            elif rowcopy.active():
                 hidden = rowcopy.rows_of(t.eng.hidden_post_norm[0], path)
                 if not getattr(d, "hidden_free", False):
                     rowcopy.flush()             # this drafter's sync reads the hidden rows at once
@@ -1416,7 +1446,9 @@ class Runner:
         d = t.drafter
         if hasattr(d, "sync"):
             from engine import rowcopy
-            if rowcopy.active():
+            if getattr(getattr(d, "head", None), "ignores_streams", False):
+                hidden = t.eng.hidden_post_norm[0, :len(path)]
+            elif rowcopy.active():
                 hidden = rowcopy.rows_of(t.eng.hidden_post_norm[0], path)
                 if not getattr(d, "hidden_free", False):
                     rowcopy.flush()             # this drafter's sync reads the hidden rows at once

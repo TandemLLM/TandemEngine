@@ -39,6 +39,8 @@ def lane_drafter(e2, head, drafter0, make_cut=None):
     cut = make_cut(prices, c0.siblings) if make_cut is not None else StairCut(prices, siblings=c0.siblings)
     d2 = MTPTreeDrafter(e2, head, cut, ng, freeze=getattr(drafter0, "freeze", False))
     d2.mtp_look_backoff = getattr(drafter0, "mtp_look_backoff", 0)
+    d2.wants_rows = bool(getattr(drafter0, "wants_rows", False))
+    d2.hidden_free = bool(getattr(drafter0, "hidden_free", False))
     d2.capture_all()
     return d2
 

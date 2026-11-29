@@ -56,8 +56,9 @@ class Way:
 
 
 class Burst:
-    def __init__(self, wait_s: float = 10.0, clock=time.monotonic):
+    def __init__(self, wait_s: float = 10.0, clock=time.monotonic, grace_ms: float = 0.0):
         self.wait_s = float(wait_s)
+        self.grace_s = max(0.0, float(grace_ms) / 1e3)
         self.clock = clock
         self.cv = threading.Condition()
         self.pending: set = set()          # members that have not prefilled yet
@@ -72,6 +73,9 @@ class Burst:
         self.ways_of: dict = {}            # member -> its way (`arrive`), for `holds`
         self.holds = collections.deque(maxlen=8)
         self.log = None                    # a line per hold (server/app.py prints it)
+        self._gracing = False              # leader candidate waiting grace_s; blocks follower steal
+        self.joining: set = set()          # members of a just-finished joint prefill entering the runner
+        self._join_until = 0.0
         self.stats = {"bursts": 0, "members": 0, "max_members": 0, "timeouts": 0, "wait_ms": 0.0,
                       "joint": 0, "joint_rows": 0, "held": 0, "held_own": 0, "asked": 0}
 
@@ -200,6 +204,9 @@ class Burst:
     def leave(self, who) -> None:
         """A member that ends without `prefilled` (an error, a refusal): the others stop waiting for it."""
         with self.cv:
+            if who in self.joining:
+                self.joining.discard(who)
+                self.cv.notify_all()
             if who in self.pending:
                 self.pending.discard(who)
                 if not self.pending and self.done:
@@ -210,6 +217,25 @@ class Burst:
                         self.results[m] = (False, None)
                     self.jobs = {}
                     self._close()
+
+    def joined(self, who) -> None:
+        """Member `who` finished its post-prefill handoff into the round runner (or exited)."""
+        with self.cv:
+            if who in self.joining:
+                self.joining.discard(who)
+                self.cv.notify_all()
+
+    def joining_wait(self) -> float:
+        """Seconds remaining before the round runner starts while siblings from a just-finished joint
+        prefill hand their tasks to it (0.0 when all have joined or the safety window elapsed)."""
+        with self.cv:
+            if not self.joining:
+                return 0.0
+            rem = self._join_until - self.clock()
+            if rem <= 0.0:
+                self.joining.clear()
+                return 0.0
+            return rem
 
     def join(self, who, job, run, release=None, acquire=None, rows: int = 0):
         """Member `who` at its prefill, holding the GPU turn. `job`: what `run(jobs)` takes for it (a list
@@ -228,6 +254,20 @@ class Burst:
             if job is not None:
                 self.jobs[who] = job
                 self.stats["joint_rows"] += int(rows)
+            if (self.grace_s > 0.0 and job is not None
+                    and not self.pending and self.incoming == 0 and not self._gracing):
+                n0 = len(self.jobs)
+                self._gracing = True
+                try:
+                    end_g = self.clock() + self.grace_s
+                    while not self.pending and self.incoming == 0 and len(self.jobs) == n0:
+                        rem = end_g - self.clock()
+                        if rem <= 0:
+                            break
+                        self.cv.wait(rem)
+                finally:
+                    self._gracing = False
+                    self.cv.notify_all()
             if self.pending or (self.incoming > 0 and (job is not None or self.jobs)):
                 if job is None:
                     return False, None             # alone; the waiting members stay for the others
@@ -246,7 +286,7 @@ class Burst:
         try:
             with self.cv:
                 while who not in self.results:
-                    if who in self.jobs and not self.pending and self.incoming == 0:
+                    if who in self.jobs and not self.pending and self.incoming == 0 and not self._gracing:
                         batch = self.jobs              # nobody else is coming: this member runs them
                         self.jobs = {}
                         break
@@ -290,6 +330,8 @@ class Burst:
             for m, r in zip(batch, out):
                 if m != who:
                     self.results[m] = (True, r)
+            self.joining.update(batch.keys())
+            self._join_until = self.clock() + 0.05
             self.stats["joint"] += 1
             self._close()
         return (True, out[list(batch).index(who)]) if who in batch else (False, None)

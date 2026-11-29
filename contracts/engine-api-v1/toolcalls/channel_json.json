@@ -1,0 +1,239 @@
+{
+ "version": "1.3",
+ "form": "channel_json",
+ "about": "Tool-call fixtures in the channel_json form (engine API 1.3): check.py runs them; both parser copies must answer every case's want. tool_sets are the tools a case's request offered.",
+ "tool_sets": {
+  "edit": [
+   {
+    "type": "function",
+    "function": {
+     "name": "write_file",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string"
+       },
+       "content": {
+        "type": "string"
+       },
+       "n": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "path",
+       "content"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "glob",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string"
+       },
+       "pattern": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "pattern"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "get_time",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   }
+  ]
+ },
+ "cases": [
+  {
+   "id": "one-call",
+   "text": "Writing it.<|message_model|>write_file<|content_invoke_tool_json|>{\"name\":\"write_file\",\"args\":{\"path\":\"/tmp/a b.txt\",\"content\":\"line one\\nline two\",\"n\":3}}<|end_message|>",
+   "eos": true,
+   "tools": "edit",
+   "names": true,
+   "types": "schema",
+   "stream": [
+    1,
+    3,
+    7,
+    0
+   ],
+   "want": {
+    "content": "Writing it.",
+    "calls": [
+     {
+      "name": "write_file",
+      "arguments": "{\"path\": \"/tmp/a b.txt\", \"content\": \"line one\\nline two\", \"n\": 3}"
+     }
+    ],
+    "renames": [],
+    "stream": {
+     "content": "Writing it.",
+     "calls": [
+      {
+       "name": "write_file",
+       "arguments": "{\"path\": \"/tmp/a b.txt\", \"content\": \"line one\\nline two\", \"n\": 3}"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "two-calls-text-after",
+   "text": "Checking.<|message_model|>glob<|content_invoke_tool_json|>{\"name\":\"glob\",\"args\":{\"path\":\"/workspace\",\"pattern\":\"*\"}}<|end_message|><|message_model|>get_time<|content_invoke_tool_json|>{\"name\":\"get_time\",\"args\":{}}<|end_message|> Done.",
+   "eos": true,
+   "tools": "edit",
+   "names": true,
+   "types": "schema",
+   "stream": [
+    1,
+    3,
+    7,
+    0
+   ],
+   "want": {
+    "content": "Checking. Done.",
+    "calls": [
+     {
+      "name": "glob",
+      "arguments": "{\"path\": \"/workspace\", \"pattern\": \"*\"}"
+     },
+     {
+      "name": "get_time",
+      "arguments": "{}"
+     }
+    ],
+    "renames": [],
+    "stream": {
+     "content": "Checking. Done.",
+     "calls": [
+      {
+       "name": "glob",
+       "arguments": "{\"path\": \"/workspace\", \"pattern\": \"*\"}"
+      },
+      {
+       "name": "get_time",
+       "arguments": "{}"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "malformed-stays-text",
+   "text": "Oops.<|message_model|>glob<|content_invoke_tool_json|>{not json<|end_message|> After.",
+   "eos": true,
+   "tools": "edit",
+   "names": true,
+   "types": "schema",
+   "stream": [
+    1,
+    5,
+    0
+   ],
+   "want": {
+    "content": "Oops.<|message_model|>glob<|content_invoke_tool_json|>{not json<|end_message|> After.",
+    "calls": [],
+    "renames": [],
+    "stream": {
+     "content": "Oops.<|message_model|>glob<|content_invoke_tool_json|>{not json<|end_message|> After.",
+     "calls": []
+    }
+   }
+  },
+  {
+   "id": "unclosed-at-eos",
+   "text": "<|message_model|>get_time<|content_invoke_tool_json|>{\"name\":\"get_time\",\"args\":{}}",
+   "eos": true,
+   "tools": "edit",
+   "names": true,
+   "types": "schema",
+   "stream": [
+    1,
+    4,
+    0
+   ],
+   "want": {
+    "content": "",
+    "calls": [
+     {
+      "name": "get_time",
+      "arguments": "{}"
+     }
+    ],
+    "renames": [],
+    "stream": {
+     "content": "",
+     "calls": [
+      {
+       "name": "get_time",
+       "arguments": "{}"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "arg-repair",
+   "text": "<|message_model|>write_file<|content_invoke_tool_json|>{\"name\":\"write_file\",\"args\":{\"file_path\":\"/tmp/x.py\",\"text\":\"hi\"}}<|end_message|>",
+   "eos": true,
+   "tools": "edit",
+   "names": true,
+   "types": "schema",
+   "repair": true,
+   "stream": [
+    1,
+    5,
+    0
+   ],
+   "want": {
+    "content": "",
+    "calls": [
+     {
+      "name": "write_file",
+      "arguments": "{\"path\": \"/tmp/x.py\", \"content\": \"hi\"}"
+     }
+    ],
+    "renames": [
+     {
+      "kind": "argument",
+      "tool": "write_file",
+      "from": "file_path",
+      "to": "path"
+     },
+     {
+      "kind": "argument",
+      "tool": "write_file",
+      "from": "text",
+      "to": "content"
+     }
+    ],
+    "stream": {
+     "content": "",
+     "calls": [
+      {
+       "name": "write_file",
+       "arguments": "{\"path\": \"/tmp/x.py\", \"content\": \"hi\"}"
+      }
+     ]
+    }
+   }
+  }
+ ]
+}

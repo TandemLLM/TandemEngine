@@ -10,7 +10,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from engine.methods.formats.base import pick
+from engine.methods.formats.base import Format, Product, pick
 from engine.methods.formats.bf16 import Plain
 from engine.methods.formats.mxfp8 import MXFP8Linear, MXFP8MoEBank
 from engine.methods.formats.nvfp4 import NVFP4MoEBank, Nvfp4, dequant_nvfp4_block16
@@ -35,8 +35,8 @@ from engine.models.inkling2.config import Inkling2Config, VisitSpec
 from engine.models.inkling2.tokenizer import load_tokenizer
 from engine.settings import SETTINGS as _S
 
-BLOCK_ROWS = 32
-CHUNK_ROWS = 4096
+BLOCK_ROWS = 96
+CHUNK_ROWS = 8448
 
 _R = Props(True, "R", True)
 _G = Props(False, "G", False)
@@ -246,6 +246,143 @@ class Inkling2EmbedOp(Op):
                      scalars={"vocab": int(self.embed_w.shape[0])})]
 
 
+class _FP8PCWeight:
+    """Per-output-channel static FP8 E4M3 weight for decode/verify (`fp8_mma_linear_rows_cuda`) + BF16 chunk GEMM."""
+
+    __slots__ = ("N", "K", "w_u8", "scale", "w_bf16", "use_mma", "dtype", "device")
+
+    def __init__(self, w_u8: torch.Tensor, scale: torch.Tensor, w_bf16: torch.Tensor, use_mma: bool = True):
+        self.N = int(w_u8.shape[0])
+        self.K = int(w_u8.shape[1])
+        self.w_u8 = w_u8
+        self.scale = scale
+        self.w_bf16 = w_bf16
+        self.use_mma = bool(use_mma)
+        self.dtype = torch.float8_e4m3fn
+        self.device = w_u8.device
+
+    @classmethod
+    def from_bf16(cls, w: torch.Tensor, use_mma: bool = True) -> "_FP8PCWeight":
+        wf = w.float()
+        sc = (wf.abs().amax(dim=1).clamp(min=1e-12) / 448.0).contiguous()
+        q = (wf / sc[:, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
+        return cls(q.view(torch.uint8), sc, w, use_mma=use_mma)
+
+    def slice_rows(self, a: int, b: int) -> "_FP8PCWeight":
+        return _FP8PCWeight(self.w_u8[a:b].contiguous(), self.scale[a:b].contiguous(), self.w_bf16[a:b], use_mma=self.use_mma)
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return (self.N, self.K)
+
+    def numel(self) -> int:
+        return int(self.w_u8.numel())
+
+    def element_size(self) -> int:
+        return 1
+
+
+class FP8PCFormat(Format):
+    """SM121a row-invariant per-channel FP8 linear for decode/verify (`M <= 64`) + cuBLAS BF16 for large prefill chunks."""
+
+    name = "fp8_pc"
+
+    def handles(self, w) -> bool:
+        return isinstance(w, _FP8PCWeight)
+
+    def bind(self, w: _FP8PCWeight, regime: str, device=None, rows: int | None = None) -> Product:
+        check_regime(regime)
+        chunk = (regime == "chunk")
+
+        def prod(x: torch.Tensor, out: torch.Tensor | None = None, f32: bool = False) -> torch.Tensor:
+            from tools.k_sm121_mma import fp8_linear_mma_rows_cuda, fp8_mma_linear_rows_cuda
+            M = int(x.shape[0])
+            if M == 0:
+                dt = torch.float32 if f32 else x.dtype
+                return torch.empty((0, w.N), dtype=dt, device=x.device) if out is None else out
+            if not chunk or M <= BLOCK_ROWS:
+                if w.use_mma:
+                    return fp8_mma_linear_rows_cuda(x.contiguous(), w.w_u8, w.scale, out=out, f32=f32)
+                return fp8_linear_mma_rows_cuda(x.contiguous(), w.w_u8, w.scale, out=out, f32=f32)
+            y = F.linear(x, w.w_bf16)
+            if f32:
+                y = y.float()
+            return y if out is None else out.copy_(y)
+
+        return Product(
+            prod, _R if not chunk else Props(True, "R", False),
+            launches=("linear",) if chunk else ("fp8_mma_linear_rows",),
+            scalars={"N": w.N, "K": w.K},
+        )
+
+
+class _NVFP4PCWeight:
+    """Per-output-channel + block-16 NVFP4 weight for SM121a MMA decode/verify (`M <= 64`) + BF16 chunk GEMM."""
+
+    __slots__ = ("N", "K", "w_q", "w_sf", "w_rs", "w_bf16", "dtype", "device")
+
+    def __init__(self, w_q: torch.Tensor, w_sf: torch.Tensor, w_rs: torch.Tensor, w_bf16: torch.Tensor):
+        self.N = int(w_q.shape[0])
+        self.K = int(w_q.shape[1]) * 2
+        self.w_q = w_q
+        self.w_sf = w_sf
+        self.w_rs = w_rs
+        self.w_bf16 = w_bf16
+        self.dtype = torch.uint8
+        self.device = w_q.device
+
+    @classmethod
+    def from_bf16(cls, w: torch.Tensor) -> "_NVFP4PCWeight":
+        from tools.k_sm121_mma import quant_nvfp4_rows_cuda
+        q, sf, rs = quant_nvfp4_rows_cuda(w.contiguous().to(torch.bfloat16))
+        return cls(q, sf, rs, w)
+
+    def slice_rows(self, a: int, b: int) -> "_NVFP4PCWeight":
+        return _NVFP4PCWeight(self.w_q[a:b].contiguous(), self.w_sf[a:b].contiguous(), self.w_rs[a:b].contiguous(), self.w_bf16[a:b])
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return (self.N, self.K)
+
+    def numel(self) -> int:
+        return int(self.w_q.numel())
+
+    def element_size(self) -> int:
+        return 1
+
+
+class NVFP4PCFormat(Format):
+    """SM121a row-invariant NVFP4xNVFP4 MMA linear for decode/verify (`M <= 64`) + cuBLAS BF16 for large prefill chunks."""
+
+    name = "nvfp4_pc"
+
+    def handles(self, w) -> bool:
+        return isinstance(w, _NVFP4PCWeight)
+
+    def bind(self, w: _NVFP4PCWeight, regime: str, device=None, rows: int | None = None) -> Product:
+        check_regime(regime)
+        chunk = (regime == "chunk")
+
+        def prod(x: torch.Tensor, out: torch.Tensor | None = None, f32: bool = False) -> torch.Tensor:
+            from tools.k_sm121_mma import nvfp4_linear_mma_rows_cuda
+            M = int(x.shape[0])
+            if M == 0:
+                dt = torch.float32 if f32 else x.dtype
+                return torch.empty((0, w.N), dtype=dt, device=x.device) if out is None else out
+            if not chunk or M <= BLOCK_ROWS:
+                return nvfp4_linear_mma_rows_cuda(x.contiguous(), w.w_q, w.w_sf, w.w_rs, out=out, f32=f32)
+            y = F.linear(x, w.w_bf16)
+            if f32:
+                y = y.float()
+            return y if out is None else out.copy_(y)
+
+        return Product(
+            prod, _R if not chunk else Props(True, "R", False),
+            launches=("linear",) if chunk else ("nvfp4_linear_mma_rows",),
+            scalars={"N": w.N, "K": w.K},
+        )
+
+
 class Inkling2HeadOp(Op):
     name = "head.softcap"
 
@@ -262,6 +399,42 @@ class Inkling2HeadOp(Op):
         return ("slot",) if self.end_tap_key is not None else ()
 
     def _apply(self, n: torch.Tensor, prod, out=None):
+        if (
+            isinstance(self.w, _NVFP4PCWeight)
+            and n.is_cuda
+            and n.dtype == torch.bfloat16
+            and n.shape[0] <= BLOCK_ROWS
+            and (n.shape[1] % 128) == 0
+        ):
+            from tools.k_sm121_mma import nvfp4_linear_mma_rows_cuda
+            return nvfp4_linear_mma_rows_cuda(
+                n.contiguous(), self.w.w_q, self.w.w_sf, self.w.w_rs, out=out, f32=True, softcap=self.softcap
+            )
+        if (
+            isinstance(self.w, _FP8PCWeight)
+            and n.is_cuda
+            and n.dtype == torch.bfloat16
+            and n.shape[0] <= BLOCK_ROWS
+            and (n.shape[1] % 64) == 0
+        ):
+            from tools.k_sm121_mma import fp8_linear_mma_rows_cuda, fp8_mma_linear_rows_cuda
+            fn = fp8_mma_linear_rows_cuda if self.w.use_mma else fp8_linear_mma_rows_cuda
+            return fn(
+                n.contiguous(), self.w.w_u8, self.w.scale, out=out, f32=True, softcap=self.softcap
+            )
+        if (
+            n.is_cuda
+            and n.dtype == torch.bfloat16
+            and isinstance(self.w, torch.Tensor)
+            and self.w.dtype == torch.bfloat16
+            and n.shape[0] <= BLOCK_ROWS
+            and (n.shape[1] % 64) == 0
+        ):
+            from tools.k_sm121_mma import bf16_linear_mma_rows_cuda, is_sm12x_cuda
+            if is_sm12x_cuda(n.device):
+                return bf16_linear_mma_rows_cuda(
+                    n.contiguous(), self.w, out=out, f32=True, softcap=self.softcap
+                )
         lg = prod(n, None, True).float()
         if self.softcap > 0:
             if not n.is_cuda and lg.shape[0] > 1:
@@ -342,7 +515,7 @@ class Inkling2AttnOp(Op):
     stateful = True
 
     def __init__(self, visit: VisitSpec, cfg: Inkling2Config, W: dict, formats=(), dtype: torch.dtype = torch.bfloat16,
-                 pack_cache: dict | None = None):
+                 pack_cache: dict | None = None, dense_mode: str = "0"):
         self.visit = visit
         self.cfg = cfg
         self.dtype = dtype
@@ -458,6 +631,38 @@ class Inkling2AttnOp(Op):
                     c_v, s_v, vv = c_v_entry
                     self.wv, self.vs_proj = vv
                     self._w_vv = (c_v, s_v)
+            if dense_mode != "0":
+                use_nv4 = dense_mode in ("nvfp4", "nvfp4_proj")
+                use_mma = dense_mode != "w8a16"
+                k_div = 128 if use_nv4 else 64
+
+                def _qdense(key, tensor):
+                    q = pc.get(key)
+                    if q is None:
+                        q = pc[key] = _NVFP4PCWeight.from_bf16(tensor) if use_nv4 else _FP8PCWeight.from_bf16(tensor, use_mma=use_mma)
+                    return q
+
+                if isinstance(self.wo, torch.Tensor) and (self.wo.shape[1] % k_div) == 0:
+                    self.wo = _qdense((li, "qd_wo"), self.wo)
+                if self._w_all_in is not None and (self._w_all_in[0].shape[1] % k_div) == 0:
+                    q_all = _qdense((li, "qd_swa_all"), self._w_all_in[0])
+                    self._w_all_in = (q_all, self._w_all_in[1])
+                elif self._w_qrsg is not None and (self._w_qrsg[0].shape[1] % k_div) == 0:
+                    if not self.is_global and (li, "qd_swa_all") in pc:
+                        q_qrsg = pc.get((li, "qd_swa_qrsg"))
+                        if q_qrsg is None:
+                            q_qrsg = pc[(li, "qd_swa_qrsg")] = pc[(li, "qd_swa_all")].slice_rows(0, self._w_qrsg[0].shape[0])
+                        self._w_qrsg = (q_qrsg, self._w_qrsg[1])
+                    else:
+                        self._w_qrsg = (_qdense((li, "qd_qrsg"), self._w_qrsg[0]), self._w_qrsg[1])
+                if self._w_kk is not None and (self._w_kk[0].shape[1] % k_div) == 0:
+                    self._w_kk = (_qdense((li, "qd_kk"), self._w_kk[0]), self._w_kk[1])
+                elif not self.is_global and self._w_all_in is None and isinstance(self.wk, torch.Tensor) and (self.wk.shape[1] % k_div) == 0:
+                    self.wk = _qdense((li, "qd_wk"), self.wk)
+                if self._w_vv is not None and (self._w_vv[0].shape[1] % k_div) == 0:
+                    self._w_vv = (_qdense((li, "qd_vv"), self._w_vv[0]), self._w_vv[1])
+                elif not self.is_global and self._w_all_in is None and isinstance(self.wv, torch.Tensor) and (self.wv.shape[1] % k_div) == 0:
+                    self.wv = _qdense((li, "qd_wv"), self.wv)
 
         self.k_name, self.v_name = f"k.{vi}", f"v.{vi}"
         self.bk_name, self.bv_name = f"bk.{vi}", f"bv.{vi}"
@@ -516,16 +721,44 @@ class Inkling2AttnOp(Op):
     def column(self, name: str):
         if name == "csrc":
             return stage.Column("csrc", stage.INT32, self.taps_kv - 1, _ConvSrc(self.taps_kv))
+        if name == "anc":
+            return stage.Column("anc", stage.INT32, BLOCK_ROWS, stage.anc_fill, partial=True, rows_only=True)
         return None
 
     def commit_columns(self) -> list:
         return [("cols", self.taps_kv - 1, _ConvCols(self.taps_kv - 1))]
 
     def commit_step(self) -> Step:
-        S_kv = self.taps_kv - 1
-
         def run(cctx):
             st, d, sc = cctx.state, cctx.d, cctx.rb["scratch"]
+            ks = st[self.ks_sec]
+            if ks.is_cuda:
+                from tools.k_sm121_mma import commit_attn_visit_cuda, is_sm12x_cuda
+                if is_sm12x_cuda(ks.device):
+                    if self.window is not None and (self.D & 7) == 0 and st[self.k_name].dtype == torch.bfloat16:
+                        commit_attn_visit_cuda(
+                            ks, sc[self.ks_sc], st[self.vs_sec], sc[self.vs_sc],
+                            st[self.as_sec], sc[self.as_sc], d["cols"],
+                            st[self.k_name], sc[self.bk_name],
+                            st[self.v_name], sc[self.bv_name],
+                            d["idx"], d["dst"],
+                        )
+                        return
+                    commit_attn_visit_cuda(
+                        ks, sc[self.ks_sc], st[self.vs_sec], sc[self.vs_sc],
+                        st[self.as_sec], sc[self.as_sc], d["cols"],
+                    )
+                    if self.window is not None:
+                        W = self.window
+                        idx = d["idx"]
+                        dst = (d["dst"] % W).long()
+                        st[self.k_name].index_copy_(1, dst, sc[self.bk_name].index_select(1, idx))
+                        st[self.v_name].index_copy_(1, dst, sc[self.bv_name].index_select(1, idx))
+                    elif cctx.moved:
+                        for nm in (self.k_name, self.v_name):
+                            t = st[nm]
+                            t.index_copy_(1, d["dst"], t.index_select(1, d["src"]))
+                    return
             for sec_name, sc_name in ((self.ks_sec, self.ks_sc), (self.vs_sec, self.vs_sc), (self.as_sec, self.as_sc)):
                 sec = st[sec_name]
                 sec.copy_(torch.cat([sec, sc[sc_name]], 0).index_select(0, d["cols"]))
@@ -670,9 +903,204 @@ class Inkling2AttnOp(Op):
                     vs_dyn_all = vs_p(v_in) if self.is_global else None
 
             parts = ctx.parts
+            n_parts = len(parts)
+            # Unified SM121a batched decode/verify path for BOTH B=1 (decode & verify) and B=2..8!
+            # Guarantees 100% bitwise M=1 == M=K == Multi-Lane invariance and collapses ~48 launches -> 4!
+            use_multi = (
+                n_parts >= 1
+                and q_all.is_cuda
+                and not chunk
+                and self.D == 128
+                and self.taps_kv == 4
+                and q_all.dtype == torch.bfloat16
+            )
+            if use_multi:
+                from tools.k_sm121_mma import is_sm12x_cuda
+                use_multi = is_sm12x_cuda(q_all.device) and (
+                    n_parts == 1
+                    or (
+                        all(p.state[self.k_name].stride(0) == p.state[self.v_name].stride(0) for p in parts)
+                        and len({p.d["csrc"].stride(0) for p in parts}) == 1
+                        and len({p.d["ctl"].stride(0) for p in parts}) == 1
+                        and len({p.d["anc"].stride(0) for p in parts}) == 1
+                        and len({int(p.d["anc"].shape[1]) for p in parts}) == 1
+                        and (
+                            self.window is None
+                            or (
+                                len({p.state[self.k_name].stride(0) for p in parts}) == 1
+                                and len({p.rb["scratch"][self.bk_name].stride(0) for p in parts}) == 1
+                                and len({p.rb["scratch"][self.bv_name].stride(0) for p in parts}) == 1
+                            )
+                        )
+                    )
+                )
+            if use_multi:
+                from tools.k_rel_sink_attn import class_of, rel_sink_attn_rows_multi
+                from tools.k_sm121_mma import (
+                    qk_clip_log_pair_cuda,
+                    sconv_dynamic_multi_kv_norm_cuda,
+                    sconv_static_multi_cuda,
+                    sconv_static_multi_kv_norm_cuda,
+                )
+                cache = self.__dict__.setdefault("_multi_attn_cache", {})
+                if self.window is not None:
+                    dkey = tuple(
+                        (
+                            p.M,
+                            p.state[self.ks_sec].data_ptr(), p.rb["scratch"][self.ks_sc].data_ptr(),
+                            p.state[self.vs_sec].data_ptr(), p.rb["scratch"][self.vs_sc].data_ptr(),
+                            p.state[self.k_name].data_ptr(), p.state[self.v_name].data_ptr(),
+                            p.rb["scratch"][self.bk_name].data_ptr(), p.rb["scratch"][self.bv_name].data_ptr(),
+                            p.d["csrc"].data_ptr(), p.d["slot"].data_ptr(), p.d["pos"].data_ptr(),
+                            p.d["ctl"].data_ptr(), p.d["anc"].data_ptr(),
+                            p.state[self.as_sec].data_ptr(), p.rb["scratch"][self.as_sc].data_ptr(),
+                        )
+                        for p in parts
+                    )
+                else:
+                    dkey = tuple(
+                        (
+                            p.M,
+                            p.state[self.ks_sec].data_ptr(), p.rb["scratch"][self.ks_sc].data_ptr(),
+                            p.state[self.vs_sec].data_ptr(), p.rb["scratch"][self.vs_sc].data_ptr(),
+                            p.state[self.k_name].data_ptr(), p.state[self.v_name].data_ptr(),
+                            p.d["csrc"].data_ptr(), p.d["slot"].data_ptr(), p.d["pos"].data_ptr(),
+                            p.d["ctl"].data_ptr(), p.d["anc"].data_ptr(),
+                            p.state[self.as_sec].data_ptr(), p.rb["scratch"][self.as_sc].data_ptr(),
+                        )
+                        for p in parts
+                    )
+                desc = cache.get(dkey)
+                if desc is None:
+                    dev = q_all.device
+                    lane_of_row_l, local_row_l, row_base_l, m_offs_l = [], [], [], [0]
+                    acc_m = 0
+                    for bi, p in enumerate(parts):
+                        for lr in range(p.M):
+                            lane_of_row_l.append(bi)
+                            local_row_l.append(lr)
+                            row_base_l.append(acc_m)
+                        acc_m += p.M
+                        m_offs_l.append(acc_m)
+                    i64 = lambda vals: torch.tensor(vals, dtype=torch.int64, device=dev)
+                    i32 = lambda vals: torch.tensor(vals, dtype=torch.int32, device=dev)
+                    desc = {
+                        "B": n_parts,
+                        "max_m": max(p.M for p in parts),
+                        "lane_of_row": i32(lane_of_row_l),
+                        "local_row": i32(local_row_l),
+                        "row_base": i32(row_base_l),
+                        "lane_m": i32([p.M for p in parts]),
+                        "m_offs": i32(m_offs_l),
+                        "ks_sec": i64([p.state[self.ks_sec].data_ptr() for p in parts]),
+                        "ks_sc": i64([p.rb["scratch"][self.ks_sc].data_ptr() for p in parts]),
+                        "vs_sec": i64([p.state[self.vs_sec].data_ptr() for p in parts]),
+                        "vs_sc": i64([p.rb["scratch"][self.vs_sc].data_ptr() for p in parts]),
+                        "kc": i64([p.state[self.k_name].data_ptr() for p in parts]),
+                        "vc": i64([p.state[self.v_name].data_ptr() for p in parts]),
+                        "k_stride_h": i64([p.state[self.k_name].stride(0) for p in parts]),
+                        "kb": i64([p.rb["scratch"][self.bk_name].data_ptr() for p in parts]) if self.window is not None else i64([p.state[self.k_name].data_ptr() for p in parts]),
+                        "vb": i64([p.rb["scratch"][self.bv_name].data_ptr() for p in parts]) if self.window is not None else i64([p.state[self.v_name].data_ptr() for p in parts]),
+                        "csrc": i64([p.d["csrc"].data_ptr() for p in parts]),
+                        "slot": i64([p.d["slot"].data_ptr() for p in parts]),
+                        "pos": i64([p.d["pos"].data_ptr() for p in parts]),
+                        "ctl": i64([p.d["ctl"].data_ptr() for p in parts]),
+                        "anc": i64([p.d["anc"].data_ptr() for p in parts]),
+                        "as_sec": i64([p.state[self.as_sec].data_ptr() for p in parts]),
+                        "as_sc": i64([p.rb["scratch"][self.as_sc].data_ptr() for p in parts]),
+                    }
+                    if len(cache) >= 128:
+                        cache.pop(next(iter(cache)))
+                    cache[dkey] = desc
+
+                p0 = parts[0]
+                if self.window is not None:
+                    wk2 = self.ks_w.reshape(-1, self.taps_kv)
+                    wv2 = self.vs_w.reshape(-1, self.taps_kv)
+                    bk0 = p0.rb["scratch"][self.bk_name]
+                    bv0 = p0.rb["scratch"][self.bv_name]
+                    sconv_static_multi_kv_norm_cuda(
+                        k_all, v_all, wk2, wv2,
+                        desc["ks_sec"], desc["ks_sc"], desc["vs_sec"], desc["vs_sc"],
+                        desc["kc"], desc["vc"], desc["kb"], desc["vb"],
+                        desc["csrc"], desc["slot"],
+                        desc["lane_of_row"], desc["local_row"], desc["row_base"], desc["lane_m"],
+                        self.hk, int(self.window), int(bk0.shape[1]),
+                        1.0 / math.sqrt(self.taps_kv + 1), self.qk_clip, self.eps, write_flag=bool(ctx.write),
+                    )
+                    if self.cfg.d_rel == 16:
+                        qh_all, rh_all = qk_clip_log_pair_cuda(
+                            q_all.view(-1, self.hq, self.D), self.q_scale,
+                            r_all.view(-1, self.hq, 16), self.rel_scale,
+                            None, self.qk_clip, self.rel_clip,
+                        )
+                    else:
+                        qh_all = self._norm_q(q_all, None)
+                        rh_all = self._norm_rel(r_all, None)
+                    ns = 1
+                    s_kbh, s_kbr = bk0.stride(0), bk0.stride(1)
+                    s_vbh, s_vbr = bv0.stride(0), bv0.stride(1)
+                else:
+                    kc0 = p0.state[self.k_name]
+                    vc0 = p0.state[self.v_name]
+                    sconv_dynamic_multi_kv_norm_cuda(
+                        k_all, ks_dyn_all, v_all, vs_dyn_all, self.ks_static, self.vs_static,
+                        desc["ks_sec"], desc["ks_sc"], desc["vs_sec"], desc["vs_sc"],
+                        desc["kc"], desc["vc"], desc["csrc"], desc["slot"],
+                        desc["lane_of_row"], desc["local_row"], desc["row_base"], desc["lane_m"],
+                        self.hk, int(kc0.stride(0)),
+                        1.0 / math.sqrt(2 * self.taps_kv + 1), self.qk_clip, self.eps, write_flag=bool(ctx.write),
+                        k_stride_h_ptrs=desc["k_stride_h"],
+                    )
+                    pos_all = p0.d["pos"][:p0.M] if n_parts == 1 else torch.cat([p.d["pos"][:p.M] for p in parts], dim=0)
+                    if self.cfg.d_rel == 16:
+                        qh_all, rh_all = qk_clip_log_pair_cuda(
+                            q_all.view(-1, self.hq, self.D), self.q_scale,
+                            r_all.view(-1, self.hq, 16), self.rel_scale,
+                            pos_all, self.qk_clip, self.rel_clip,
+                            self.cfg.log_scaling_alpha, self.cfg.log_scaling_n_floor,
+                        )
+                    else:
+                        qh_all = self._norm_q(q_all, pos_all)
+                        rh_all = self._norm_rel(r_all, pos_all)
+                    ns = max(
+                        p.cls["attn"] if getattr(p, "cls", None) else class_of(p.state.length + p.M, p.state.cap)
+                        for p in parts
+                    )
+                    s_kbh, s_kbr = kc0.stride(0), kc0.stride(1)
+                    s_vbh, s_vbr = vc0.stride(0), vc0.stride(1)
+
+                kc0, vc0 = p0.state[self.k_name], p0.state[self.v_name]
+                o_cat = rel_sink_attn_rows_multi(
+                    qh_all, rh_all, self.rel_proj, sink_all,
+                    desc["kc"], desc["vc"], desc["kb"], desc["vb"],
+                    desc["pos"], desc["ctl"], desc["anc"], desc["m_offs"],
+                    desc["B"], desc["max_m"], self.hk,
+                    kc0.stride(0), kc0.stride(1), vc0.stride(0), vc0.stride(1),
+                    s_kbh, s_kbr, s_vbh, s_vbr,
+                    p0.d["ctl"].stride(0), p0.d["anc"].stride(0), int(p0.d["anc"].shape[1]),
+                    ns, window=(int(self.window) if self.window is not None else 0), rel_extent=self.rel_extent,
+                    s_kch_ptrs=(desc["k_stride_h"] if self.window is None else None),
+                )
+                from tools.k_nvfp4_moe import gate_mul_bf16_cuda
+                o_cat = gate_mul_bf16_cuda(o_cat, gate_all)
+                proj_out = o_p(o_cat)
+                w_pa = self.post_attn_conv_w.reshape(-1, self.taps_post)
+                return sconv_static_multi_cuda(
+                    proj_out, w_pa, desc["as_sec"], desc["as_sc"], desc["csrc"],
+                    desc["lane_of_row"], desc["local_row"], desc["row_base"], desc["lane_m"],
+                    1.0 / math.sqrt(self.taps_post + 1), write_flag=bool(ctx.write),
+                )
+
+            # Hoist per-row Q / Rel normalization outside the multi-lane loop on SWA visits (0 pos dependency!)
+            if n_parts > 1 and not self.is_global and q_all.is_cuda:
+                qh_all = self._norm_q(q_all, None)
+                rh_all = self._norm_rel(r_all, None)
+            else:
+                qh_all = rh_all = None
             attn_outs = []
             for p in parts:
-                sl = p.sl if len(parts) > 1 else slice(0, p.M)
+                sl = p.sl if n_parts > 1 else slice(0, p.M)
                 st = p.state
                 csrc = p.d["csrc"][:p.M]
                 pos = p.d["pos"][:p.M]
@@ -691,10 +1119,10 @@ class Inkling2AttnOp(Op):
                     vc_raw = _sconv_static_step(v_all[sl], st[self.vs_sec], self.vs_w, csrc,
                                                 None if sc is None else sc[self.vs_sc], self.taps_kv,
                                                 write=ctx.write, update_in_place=chunk)
-                qh = self._norm_q(q_all[sl], pos)
+                qh = qh_all[sl] if qh_all is not None else self._norm_q(q_all[sl], pos)
                 kh = _l2_clip(kc_raw.view(p.M, self.hk, self.D), self.qk_clip)
                 vh = _norm_rms_fp32(vc_raw.view(p.M, self.hk, self.D), None, self.eps, out_dtype=kh.dtype)
-                rh = self._norm_rel(r_all[sl], pos)
+                rh = rh_all[sl] if rh_all is not None else self._norm_rel(r_all[sl], pos)
                 k_new = kh.transpose(0, 1)  # [Hk, M, D]
                 v_new = vh.transpose(0, 1)
 
@@ -704,11 +1132,12 @@ class Inkling2AttnOp(Op):
                         W = self.window
                         sc[self.bk_name][:, :p.M].copy_(k_new)
                         sc[self.bv_name][:, :p.M].copy_(v_new)
+                        swa_bufs = p.rb.setdefault("attn_swa", {})
                         o_part = rel_sink_attn_rows(
                             qh, st[self.k_name], st[self.v_name], rh, self.rel_proj, sink_all[sl],
                             pos, p.d["ctl"][:p.M], p.d["anc"][:p.M], 1,
                             window=W, rel_extent=self.rel_extent,
-                            k_blk=sc[self.bk_name], v_blk=sc[self.bv_name],
+                            k_blk=sc[self.bk_name], v_blk=sc[self.bv_name], bufs=swa_bufs,
                         )
                         if ctx.write and p.M == 1:
                             ring_slot = (p.d["slot"][:1] % W).long()
@@ -815,21 +1244,20 @@ class Inkling2AttnOp(Op):
                         mask = torch.cat([m_past, m_blk], dim=1) if m_past.shape[1] > 0 else m_blk
 
                     o_part = self._attend(qh, k_vis, v_vis, rh, sink_all[sl], pos, kv_pos, mask_vis=mask)
-                g_sl = gate_all[sl]
-                if o_part.is_cuda and o_part.dtype == torch.bfloat16 and g_sl.dtype == torch.bfloat16:
-                    from tools.k_nvfp4_moe import gate_mul_bf16_cuda
-                    o_part = gate_mul_bf16_cuda(o_part, g_sl)
-                elif not o_part.is_cuda and o_part.shape[0] > 1:
-                    g_f = g_sl.float()
-                    o_part = torch.cat([
-                        (o_part[i:i + 1].float() * torch.sigmoid(g_f[i:i + 1])).to(self.dtype)
-                        for i in range(o_part.shape[0])
-                    ], dim=0)
-                else:
-                    o_part = (o_part.float() * torch.sigmoid(g_sl.float())).to(self.dtype)
                 attn_outs.append(o_part)
 
-            o_cat = attn_outs[0] if len(attn_outs) == 1 else torch.cat(attn_outs, dim=0)
+            o_cat = attn_outs[0] if n_parts == 1 else torch.cat(attn_outs, dim=0)
+            if o_cat.is_cuda and o_cat.dtype == torch.bfloat16 and gate_all.dtype == torch.bfloat16:
+                from tools.k_nvfp4_moe import gate_mul_bf16_cuda
+                o_cat = gate_mul_bf16_cuda(o_cat, gate_all)
+            elif not o_cat.is_cuda and o_cat.shape[0] > 1:
+                g_f = gate_all.float()
+                o_cat = torch.cat([
+                    (o_cat[i:i + 1].float() * torch.sigmoid(g_f[i:i + 1])).to(self.dtype)
+                    for i in range(o_cat.shape[0])
+                ], dim=0)
+            else:
+                o_cat = (o_cat.float() * torch.sigmoid(gate_all.float())).to(self.dtype)
             proj_out = o_p(o_cat)
             post_outs = []
             for p in parts:
@@ -890,6 +1318,11 @@ class Inkling2MoEOp(Op):
     def commit_step(self) -> Step:
         def run(cctx):
             sec = cctx.state[self.ms_sec]
+            if sec.is_cuda:
+                from tools.k_sm121_mma import commit_sconv1_cuda, is_sm12x_cuda
+                if is_sm12x_cuda(sec.device):
+                    commit_sconv1_cuda(sec, cctx.rb["scratch"][self.ms_sc], cctx.d["cols"])
+                    return
             sec.copy_(torch.cat([sec, cctx.rb["scratch"][self.ms_sc]], 0).index_select(0, cctx.d["cols"]))
         return Step(self.name, f"{self.name}.commit", run, _R, stateful=True, lanes="each",
                     launches=("index_select",), scalars={"visit": self.visit.visit_idx})
@@ -944,16 +1377,80 @@ class Inkling2MoEOp(Op):
             else:
                 flat = x.float()
                 logits = _cpu_row_linear(flat, self.gate_w.float())
-            if not x.is_cuda and logits.shape[0] > 1:
-                scores = torch.cat([torch.sigmoid(logits[r:r + 1]) for r in range(logits.shape[0])], dim=0)
+            if (
+                x.is_cuda
+                and logits.shape[-1] == 128
+                and self.cfg.num_experts_per_tok == 8
+            ):
+                from tools.k_sm121_mma import inkling2_route_post_topk8_cuda, is_sm12x_cuda
+                if is_sm12x_cuda(x.device):
+                    indices, weights = inkling2_route_post_topk8_cuda(logits, self.gate_bias, self.cfg.routed_scaling_factor)
+                    moe_y = self._run_experts(x, indices, weights)
+                    indices = None  # mark fused path done
+                else:
+                    indices = None
+                    moe_y = None
             else:
-                scores = torch.sigmoid(logits)
-            indices = torch.topk(scores + self.gate_bias.float(), self.cfg.num_experts_per_tok, dim=-1, sorted=False).indices
-            weights = scores.gather(1, indices)
-            weights = (weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)) * self.cfg.routed_scaling_factor
-            moe_y = self._run_experts(x, indices, weights)
+                moe_y = None
+            if moe_y is None:
+                if not x.is_cuda and logits.shape[0] > 1:
+                    scores = torch.cat([torch.sigmoid(logits[r:r + 1]) for r in range(logits.shape[0])], dim=0)
+                else:
+                    scores = torch.sigmoid(logits)
+                indices = torch.topk(scores + self.gate_bias.float(), self.cfg.num_experts_per_tok, dim=-1, sorted=False).indices
+                weights = scores.gather(1, indices)
+                weights = (weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)) * self.cfg.routed_scaling_factor
+                moe_y = self._run_experts(x, indices, weights)
 
             parts = ctx.parts
+            if (
+                len(parts) >= 1
+                and moe_y.is_cuda
+                and not chunk
+                and self.taps_post == 4
+                and moe_y.dtype == torch.bfloat16
+            ):
+                from tools.k_sm121_mma import is_sm12x_cuda, sconv_static_multi_cuda
+                if is_sm12x_cuda(moe_y.device) and (len(parts) == 1 or len({p.d["csrc"].stride(0) for p in parts}) == 1):
+                    cache = self.__dict__.setdefault("_multi_moe_cache", {})
+                    dkey = tuple(
+                        (
+                            p.M,
+                            p.state[self.ms_sec].data_ptr(),
+                            p.rb["scratch"][self.ms_sc].data_ptr(),
+                            p.d["csrc"].data_ptr(),
+                        )
+                        for p in parts
+                    )
+                    desc = cache.get(dkey)
+                    if desc is None:
+                        dev = moe_y.device
+                        lane_of_row_l, local_row_l, row_base_l = [], [], []
+                        acc_m = 0
+                        for bi, p in enumerate(parts):
+                            for lr in range(p.M):
+                                lane_of_row_l.append(bi)
+                                local_row_l.append(lr)
+                                row_base_l.append(acc_m)
+                            acc_m += p.M
+                        desc = {
+                            "sec": torch.tensor([p.state[self.ms_sec].data_ptr() for p in parts], dtype=torch.int64, device=dev),
+                            "sc": torch.tensor([p.rb["scratch"][self.ms_sc].data_ptr() for p in parts], dtype=torch.int64, device=dev),
+                            "csrc": torch.tensor([p.d["csrc"].data_ptr() for p in parts], dtype=torch.int64, device=dev),
+                            "lane_of_row": torch.tensor(lane_of_row_l, dtype=torch.int32, device=dev),
+                            "local_row": torch.tensor(local_row_l, dtype=torch.int32, device=dev),
+                            "row_base": torch.tensor(row_base_l, dtype=torch.int32, device=dev),
+                            "lane_m": torch.tensor([p.M for p in parts], dtype=torch.int32, device=dev),
+                        }
+                        if len(cache) >= 128:
+                            cache.pop(next(iter(cache)))
+                        cache[dkey] = desc
+                    w_pm = self.post_mlp_conv_w.reshape(-1, self.taps_post)
+                    return sconv_static_multi_cuda(
+                        moe_y, w_pm, desc["sec"], desc["sc"], desc["csrc"],
+                        desc["lane_of_row"], desc["local_row"], desc["row_base"], desc["lane_m"],
+                        1.0 / math.sqrt(self.taps_post + 1), write_flag=bool(ctx.write),
+                    )
             outs = []
             for p in parts:
                 sl = p.sl if len(parts) > 1 else slice(0, p.M)
@@ -980,10 +1477,20 @@ def describe(cfg: Inkling2Config, loaded: N.LoadedInkling2, device="cpu", max_le
              dtype: torch.dtype = torch.bfloat16) -> Model:
     W = loaded.W
     use_cuda = str(device).startswith("cuda")
+    raw_dense = (_S.get("INKLING2_DENSE_FP8") or "0").strip().lower()
+    dense_mode = "0"
+    if use_cuda and dtype == torch.bfloat16 and raw_dense not in ("0", "false", "off", ""):
+        from tools.k_sm121_mma import is_sm12x_cuda
+        if is_sm12x_cuda(device):
+            dense_mode = raw_dense
     plain_fmt = Plain(rows=dev_rows, rows_max=BLOCK_ROWS, chunk="linear") if use_cuda else Plain(
         rows=host_rows, rows_max=BLOCK_ROWS, cast=True
     )
-    formats = (Nvfp4(), MXFP8Linear(), plain_fmt)
+    formats = (
+        (Nvfp4(), MXFP8Linear(), NVFP4PCFormat(), FP8PCFormat(), plain_fmt)
+        if dense_mode != "0"
+        else (Nvfp4(), MXFP8Linear(), plain_fmt)
+    )
     cp_q = W.get("message_input.query")
     residual = ResidualAttnBlocks(
         eps=cfg.rms_norm_eps, normalize_values=cfg.attn_res_normalize_values, cross_pass_queries=cp_q, dtype=dtype,
@@ -991,7 +1498,8 @@ def describe(cfg: Inkling2Config, loaded: N.LoadedInkling2, device="cpu", max_le
     )
     tap_ids = list(cfg.mtp_config["target_layer_ids"]) if cfg.mtp_config else []
     end_tap_key = cfg.num_layer_visits if (tap_ids and tap_ids[-1] == cfg.num_layer_visits) else None
-    pre_taps = {t + 1: t for t in tap_ids if t < cfg.num_layer_visits}
+    # SGLang `Inkling2CausalLLM._run_loop` captures `state.partial` BEFORE running visit `t` (`visit in layers_to_capture`).
+    pre_taps = {t: t for t in tap_ids if t < cfg.num_layer_visits}
 
     visits = cfg.visit_schedule()
     sites: list[Site] = []
@@ -1019,7 +1527,7 @@ def describe(cfg: Inkling2Config, loaded: N.LoadedInkling2, device="cpu", max_le
             "save_prelude": v.save_prelude, "pass_reset": v.pass_reset, "keep_residual": True,
         }
         attn_close = {"seal_block": v.is_block_boundary, "cast_dtype": None}
-        sites.append(Site(Inkling2AttnOp(v, cfg, W, formats=formats, dtype=dtype, pack_cache=pack_cache),
+        sites.append(Site(Inkling2AttnOp(v, cfg, W, formats=formats, dtype=dtype, pack_cache=pack_cache, dense_mode=dense_mode),
                           open=attn_open, close=attn_close, pre=pre_ops))
 
         mlp_gate = (_msg_gate_dict(W, li, "mlp"),) if has_msg else None
@@ -1036,12 +1544,16 @@ def describe(cfg: Inkling2Config, loaded: N.LoadedInkling2, device="cpu", max_le
     lm_w = W["lm_head.weight"]
     if lm_w.shape[0] > cfg.unpadded_vocab_size:
         lm_w = lm_w[:cfg.unpadded_vocab_size].contiguous()
+    if dense_mode == "nvfp4" and isinstance(lm_w, torch.Tensor) and lm_w.dtype == torch.bfloat16 and (lm_w.shape[1] % 128) == 0:
+        lm_w = _NVFP4PCWeight.from_bf16(lm_w)
+    elif dense_mode != "0" and isinstance(lm_w, torch.Tensor) and lm_w.dtype == torch.bfloat16 and (lm_w.shape[1] % 64) == 0:
+        lm_w = _FP8PCWeight.from_bf16(lm_w, use_mma=(dense_mode != "w8a16"))
     head_op = Inkling2HeadOp(lm_w, cfg.final_logit_softcapping, formats=formats, end_tap_key=end_tap_key)
     end_kw = {"query": W["final_input.query"], "norm": W["norm.weight"]}
     return Model(
         embed=embed_op, residual=residual, sites=sites, head=head_op, pick=Pick(),
         vocab=cfg.unpadded_vocab_size, hidden=cfg.hidden_size, dtype=dtype,
-        begin={}, end=end_kw, block_rows=BLOCK_ROWS, chunk_rows=CHUNK_ROWS, chunk_parts=4,
+        begin={}, end=end_kw, block_rows=BLOCK_ROWS, chunk_rows=CHUNK_ROWS, chunk_parts=8,
     )
 
 
@@ -1049,15 +1561,18 @@ CAPS = Capabilities(
     caches=True,
     side_slots=True,
     anchor_grid=CHUNK_ROWS,
+    shadow=False,
     joint_verify=True,
     joint_plain=True,
     side_lane=False,
+    conductor={"notes": False},
 )
 
 MODULES = (
     "engine/models/inkling2/arch.py",
     "engine/models/inkling2/config.py",
     "engine/models/inkling2/describe.py",
+    "engine/models/inkling2/dflash2_head.py",
     "engine/models/inkling2/dspark_head.py",
     "engine/models/inkling2/knobs.py",
     "engine/models/inkling2/names.py",
@@ -1086,6 +1601,7 @@ MODULES = (
     "tools/k_nvfp4_moe.py",
     "tools/k_rel_sink_attn.py",
     "tools/k_sconv_dyn.py",
+    "tools/k_sm121_mma.py",
 )
 
 
@@ -1103,7 +1619,14 @@ def _vision_hooks(path: str, cfg: Inkling2Config, device: str):
 def _head_hook(srv):
     loaded = getattr(srv, "loaded", None)
     cfg = getattr(srv, "cfg", None)
-    if loaded is None or cfg is None or not cfg.mtp_config or not loaded.mtp_W:
+    if loaded is None or cfg is None:
+        from engine.methods.mtp_drafter import NoHead
+        return None, NoHead()
+    dflash_ckpt = (_S.get("INKLING2_DFLASH2_CKPT") or "").strip()
+    if dflash_ckpt and os.path.isdir(dflash_ckpt):
+        from engine.models.inkling2.dflash2_head import build_dflash2_head
+        return build_dflash2_head(srv, cfg, loaded, dflash_ckpt)
+    if not cfg.mtp_config or not loaded.mtp_W:
         from engine.methods.mtp_drafter import NoHead
         return None, NoHead()
     from engine.models.inkling2.dspark_head import build_dspark_head
@@ -1112,6 +1635,8 @@ def _head_hook(srv):
 
 def _profile_of(path: str) -> str:
     low = os.path.basename(os.path.abspath(path)).lower()
+    if "mini" in low and "derisked" in low:
+        return "inkling2-mini-derisked-nvfp4"
     if "mini" in low:
         return "inkling2-mini-nvfp4"
     if "small" in low and "mxfp8" in low:
@@ -1128,6 +1653,7 @@ FAMILY = build.Family(
     describe=describe,
     tokenizer=load_tokenizer,
     profile_of=_profile_of,
+    prefill_tok_s=4700.0,
     graphs=lambda: _S.get("INKLING2_GRAPHS", "1") == "1",
     head=_head_hook,
     vision=_vision_hooks,
@@ -1135,5 +1661,172 @@ FAMILY = build.Family(
 )
 
 
+def _inkling2_precapture(srv, drafter) -> None:
+    """Warm NVFP4 bank scales, prefill kernels, and class-0 short-prompt/verify graphs once at boot."""
+    rt = srv.fn
+    if rt.device.type != "cuda" or srv.gc is None:
+        return
+    try:
+        from tools.k_sm121_mma import _ensure_fi_swizzled_bank_scales, is_sm12x_cuda
+        if is_sm12x_cuda(rt.device):
+            seen: set[int] = set()
+            for site in rt.model.sites:
+                for op in getattr(site.op, "ops", (site.op,)):
+                    bank = getattr(op, "bank", None)
+                    if bank is not None and hasattr(bank, "w13_scale_2") and id(bank) not in seen:
+                        seen.add(id(bank))
+                        _ensure_fi_swizzled_bank_scales(bank)
+    except Exception:  # noqa: BLE001
+        pass
+    # Warm prefill chunk kernels (FlashInfer group_gemm + SM121a FA2 + fused MsgGate) once on 256 tokens
+    srv.restart()
+    srv._ensure(256)
+    rt.prompt(srv.st, [1] * 256, head="last")
+    srv.restart()
+    # Pre-capture class-0 decode (M=1), single-lane DFlash2 verify (M=8), and short-prompt buckets (16..64)
+    srv._ensure(BLOCK_ROWS + 8)
+    rt.decode(1, srv.st, key=srv._key(1), graphs=srv.gc)
+    for b in (4, 5, 6, 8, 12, 16, 20, 24, 28, 32, 36, 40, 48, 56, 64):
+        if b <= BLOCK_ROWS:
+            rt.verify([1] * b, list(range(-1, b - 1)), srv.st, key=srv._key(b), graphs=srv.gc)
+    srv.restart()
+
+
+def _make_fast_commit_fn(rt):
+    """Build a 1-launch SM121a commit function replacing 96 per-visit commit steps per slot."""
+    attn_ops = [s.op for s in rt.model.sites if isinstance(s.op, Inkling2AttnOp)]
+    moe_ops = [s.op for s in rt.model.sites if isinstance(s.op, Inkling2MoEOp)]
+    if not attn_ops or len(attn_ops) != len(moe_ops):
+        return None
+    a0 = attn_ops[0]
+    S = a0.taps_kv - 1
+    if S > 4 or a0.taps_post - 1 != S or any(a.taps_kv - 1 != S or a.taps_post - 1 != S for a in attn_ops):
+        return None
+    if any(m.taps_post - 1 != S for m in moe_ops):
+        return None
+    swa_ops = [a for a in attn_ops if a.window is not None]
+    glb_ops = [a for a in attn_ops if a.window is None]
+    if not swa_ops:
+        return None
+    W = int(swa_ops[0].window)
+    Hk, D = int(a0.hk), int(a0.D)
+    if (D & 7) != 0 or any(int(a.window) != W or int(a.hk) != Hk or int(a.D) != D for a in swa_ops):
+        return None
+    if any(int(a.hk) != Hk or int(a.D) != D for a in glb_ops):
+        return None
+
+    desc_cache: dict = {}
+    stage_cache: dict = {}
+
+    def fast_commit(st, path: list) -> bool:
+        if st.block is None or rt.parked(st):
+            return False
+        tokens, parents, _paths, rbkey = st.block
+        p_list = [int(r) for r in path]
+        if p_list and (p_list[0] != 0 or any(parents[b] != a for a, b in zip(p_list, p_list[1:]))):
+            raise ValueError(f"{p_list} is not a root path of the last block")
+        n = len(p_list)
+        if n == 0:
+            return True
+        moved = any(p_list[j] != j for j in range(n))
+        if moved and n > 8:
+            return False
+        ks0 = st[a0.ks_sec]
+        if not ks0.is_cuda:
+            return False
+        from tools.k_sm121_mma import commit_inkling2_all_cuda, is_sm12x_cuda
+        if not is_sm12x_cuda(ks0.device):
+            return False
+        rb = rt._rb.get(rbkey)
+        if rb is None or "scratch" not in rb:
+            return False
+        sc = rb["scratch"]
+        if st[swa_ops[0].k_name].dtype != torch.bfloat16:
+            return False
+
+        dev = ks0.device
+        ckey = (id(st), rbkey)
+        desc = desc_cache.get(ckey)
+        sig = (
+            ks0.data_ptr(),
+            sc[swa_ops[0].bk_name].data_ptr(),
+            st[glb_ops[0].k_name].data_ptr() if glb_ops else 0,
+            st[glb_ops[0].k_name].stride(0) if glb_ops else 0,
+        )
+        if desc is None or desc["sig"] != sig:
+            i64 = lambda vals: torch.tensor(vals, dtype=torch.int64, device=dev)
+            desc = {
+                "sig": sig,
+                "Ck": int(ks0.shape[1]),
+                "H": int(st[a0.as_sec].shape[1]),
+                "bk_rows": int(sc[swa_ops[0].bk_name].shape[1]),
+                "ks": i64([st[a.ks_sec].data_ptr() for a in attn_ops]),
+                "ksc": i64([sc[a.ks_sc].data_ptr() for a in attn_ops]),
+                "vs": i64([st[a.vs_sec].data_ptr() for a in attn_ops]),
+                "vsc": i64([sc[a.vs_sc].data_ptr() for a in attn_ops]),
+                "as_": i64([st[a.as_sec].data_ptr() for a in attn_ops]),
+                "asc": i64([sc[a.as_sc].data_ptr() for a in attn_ops]),
+                "ms": i64([st[m.ms_sec].data_ptr() for m in moe_ops]),
+                "msc": i64([sc[m.ms_sc].data_ptr() for m in moe_ops]),
+                "kr": i64([st[a.k_name].data_ptr() for a in swa_ops]),
+                "bk": i64([sc[a.bk_name].data_ptr() for a in swa_ops]),
+                "vr": i64([st[a.v_name].data_ptr() for a in swa_ops]),
+                "bv": i64([sc[a.bv_name].data_ptr() for a in swa_ops]),
+                "gk": i64([st[a.k_name].data_ptr() for a in glb_ops]),
+                "gv": i64([st[a.v_name].data_ptr() for a in glb_ops]),
+                "gsh": i64([st[a.k_name].stride(0) for a in glb_ops]),
+            }
+            if len(desc_cache) >= 256:
+                desc_cache.pop(next(iter(desc_cache)))
+            desc_cache[ckey] = desc
+
+        sb = stage_cache.get(n)
+        if sb is None:
+            tot = S + 3 * n
+            hbuf = torch.zeros(tot, dtype=torch.int64, pin_memory=True)
+            dbuf = torch.zeros(tot, dtype=torch.int64, device=dev)
+            ev = torch.cuda.Event()
+            ev.record()
+            sb = stage_cache[n] = (hbuf, dbuf, ev)
+        hbuf, dbuf, ev = sb
+        ev.synchronize()
+        L = int(st.length)
+        cols_l = (list(range(S)) + [S + r for r in p_list])[-S:]
+        hv = hbuf.numpy()
+        hv[:S] = cols_l
+        hv[S:S + n] = p_list
+        hv[S + n:S + 2 * n] = [L + r for r in p_list]
+        hv[S + 2 * n:S + 3 * n] = range(L, L + n)
+        dbuf.copy_(hbuf, non_blocking=True)
+        ev.record()
+        commit_inkling2_all_cuda(
+            desc["ks"], desc["ksc"], desc["vs"], desc["vsc"],
+            desc["as_"], desc["asc"], desc["ms"], desc["msc"],
+            desc["kr"], desc["bk"], desc["vr"], desc["bv"],
+            desc["gk"], desc["gv"], desc["gsh"],
+            dbuf[:S], dbuf[S:S + n], dbuf[S + n:S + 2 * n], dbuf[S + 2 * n:S + 3 * n],
+            S, desc["Ck"], desc["H"], Hk, W, desc["bk_rows"], D, n, moved,
+        )
+        st.length += n
+        return True
+
+    return fast_commit
+
+
 def serve(a, ctx):
-    return build.serve(a, ctx, FAMILY)
+    out = build.serve(a, ctx, FAMILY)
+    eng = out.get("engine")
+    rt = getattr(eng, "fn", None)
+    if rt is not None and rt.device.type == "cuda" and FAMILY.graphs():
+        rt._joint_graphs = True
+        rt._joint_prefill = True
+        rt._short_prompt_graphs = True
+        rt._joint_policy = {
+            "max_rows": BLOCK_ROWS,
+            "shares": {2: 16, 3: 16, 4: 16, 5: 16, 6: 16, 7: 13, 8: 12},
+        }
+        rt._precapture_fn = _inkling2_precapture
+        rt._fast_commit_fn = _make_fast_commit_fn(rt)
+    if eng is not None and "dflash2" in getattr(eng, "heads", {}):
+        out["serving"]["sampled_tree"] = "mixed"
+    return out

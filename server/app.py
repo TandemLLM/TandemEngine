@@ -2207,11 +2207,14 @@ def _joint_forward(eng, tokens, start: int, whole: bool, short=None):
     # SPD-249: an adapter with its own joint prefill (`prefill_joint_ok(T, start)` and a static
     # `prefill_joint(items)` of the same contract) runs the burst through it; else engine/model.py's
     own_ok = getattr(eng, "prefill_joint_ok", None)
+    own_rt = (own_ok is None and bool(getattr(getattr(eng, "fn", None), "_joint_prefill", False))
+              and hasattr(eng, "_prefill_joint_ok"))
     err = None
-    if own_ok is not None:
-        ok = bool(short is None and whole and tokens is not None and own_ok(int(tokens.numel()), int(start)))
-        run = type(eng).prefill_joint
-        prep = getattr(eng, "prefill_joint_prepare", None)
+    if own_ok is not None or own_rt:
+        ok_fn = own_ok if own_ok is not None else eng._prefill_joint_ok
+        ok = bool(short is None and whole and tokens is not None and ok_fn(int(tokens.numel()), int(start)))
+        run = type(eng).prefill_joint if own_ok is not None else type(eng)._prefill_joint
+        prep = getattr(eng, "prefill_joint_prepare" if own_ok is not None else "_prefill_joint_prepare", None)
         if ok and prep is not None:
             # SPD-249: the member's own steps before the forward (its chain, its start, its KV pages) on its
             # own thread: what fails there is this member's alone. It joins with no job (out of the joint forward,
@@ -2740,6 +2743,9 @@ def _runner_decode(par, eng, drafter, sampler, pen, pstop, ctx, pos, tok, n_out,
     runner = _round_runner.runner_for(par, sys.modules[__name__])
     par.turn.release(i)
     runner.add(task)
+    if par.burst is not None:
+        par.burst.joined(i)
+        runner.poke()
     try:
         while True:
             kind, val = task.q.get()
@@ -4345,13 +4351,29 @@ def _think_close() -> str:
     return _spec().reasoning.close or ThinkBudget.PHRASE
 
 
+def _think_end_id(think) -> int | None:
+    """Single-token closing ID for reasoning (native `</think>` special token, or single-token `end_text` alias)."""
+    if think is None:
+        return None
+    if think.end_id is not None:
+        return think.end_id
+    et = getattr(think, "end_text", None) or ()
+    return int(et[0]) if len(et) == 1 else None
+
+
 def _answer(ctx, start: int, extra, think) -> str:
     """The text written after the reasoning block (all of it when the prompt did not open one),
     hidden tokens included: after a hidden turn the answer is what follows its empty block."""
     gen = [int(t) for t in ctx[start:]] + [int(t) for t in extra]
+    tok = STATE["tok"]
+    if hasattr(tok, "make_detokenizer"):
+        in_t = opens_think(tok.decode([int(t) for t in ctx[max(0, start - 8):start]], skip_special_tokens=False))
+        text = tok.make_detokenizer(skip_special_tokens=True, in_think=in_t).flush(gen)
+        i = text.rfind("</think>")
+        return text[i + len("</think>"):] if i >= 0 else text
     end = think.end_id if think is not None else None
     k = next((i for i in range(len(gen) - 1, -1, -1) if gen[i] == end), -1)
-    text = STATE["tok"].decode(gen[k + 1:], skip_special_tokens=True)
+    text = tok.decode(gen[k + 1:], skip_special_tokens=True)
     i = text.rfind("</think>") if k < 0 else -1
     return text[i + len("</think>"):] if i >= 0 else text
 
@@ -4514,7 +4536,8 @@ def _next_rows(turn, committed: list[int], n_p: int) -> tuple[int | None, str]:
     tok = STATE["tok"]
     gen = [int(t) for t in committed[n_p:]]
     in_think = opens_think(tok.decode([int(t) for t in committed[max(0, n_p - 8):n_p]], skip_special_tokens=False))
-    text = tok.decode(gen, skip_special_tokens=True)
+    text = (tok.make_detokenizer(skip_special_tokens=True, in_think=in_think).flush(gen)
+            if hasattr(tok, "make_detokenizer") else tok.decode(gen, skip_special_tokens=True))
     head, answer = _reasoning_head(text, in_think)
     calls: list = []
     mode, _ = compat.tool_choice(body)
@@ -7623,6 +7646,7 @@ PAR_LAYER_YIELD = (os.environ.get("QSE_PARALLEL_LAYER_YIELD") or "on").strip().l
 PREFILL_BURST = (os.environ.get("QSE_PREFILL_BURST") or "joint").strip().lower()
 PREFILL_BURST = "wait" if PREFILL_BURST == "on" else PREFILL_BURST if PREFILL_BURST in ("wait", "joint") else None
 PREFILL_BURST_WAIT_S = float(os.environ.get("QSE_PREFILL_BURST_WAIT_S") or 10.0)
+PREFILL_BURST_GRACE_MS = float(os.environ.get("QSE_PREFILL_BURST_GRACE_MS") or (3.0 if PREFILL_BURST == "joint" else 0.0))
 #: SRV-769: "out": a request whose own question (the conductor's, `X-Tandem-Parent`) runs on this server
 #: is not on its way to a slot while it does (`Burst.ask`), so the question never holds for its own turn;
 #: "in" counts it as before (the A/B)
@@ -12009,7 +12033,7 @@ class Handler(BaseHTTPRequestHandler):
                 # the constraint joins the penalties as the last logit processor: every decision
                 # site already calls `pen`, so the loop is unchanged
                 cons = grammar_mod.Constraint(gram, eos, STATE.get("device", "cuda"),
-                                              think_end=think.end_id, in_think=in_think)
+                                              think_end=_think_end_id(think), in_think=in_think)
                 pen = cons if pen is None else grammar_mod.LogitChain([pen, cons])
 
             # The exact-prompt response cache. Greedy decoding is a function of (prompt, params),
@@ -12176,7 +12200,7 @@ class Handler(BaseHTTPRequestHandler):
                     rec.error_type = type(exc).__name__
                 if gram is not None and gram.side is not None:
                     # SRV-619: the branch the model's first answer token picked
-                    br = gram.branch(ids, think.end_id, in_think)
+                    br = gram.branch(ids, _think_end_id(think), in_think)
                     print(f"[structured] {cid} branch={br}", flush=True)
                     if plan is not None and plan.row is not None:
                         plan.row.setdefault("extra", {})["structured_branch"] = br
@@ -12256,7 +12280,8 @@ class Handler(BaseHTTPRequestHandler):
                             rcache.put(rkey, ids, prompt_ids)
                     if shadow_key is not None and not ci:
                         shadow_svc.end_turn(shadow_key, ids)       # SR1
-                    text = tok.decode(ids, skip_special_tokens=True)
+                    text = (tok.make_detokenizer(skip_special_tokens=True, in_think=in_think).flush(ids)
+                            if hasattr(tok, "make_detokenizer") else tok.decode(ids, skip_special_tokens=True))
                     if pstop is not None and pstop.hit:
                         finish = "stop"
                     else:
@@ -12283,7 +12308,9 @@ class Handler(BaseHTTPRequestHandler):
                         if sup is not None and sup.holds_calls and last_choice:
                             # SP3: the held calls as the checks decided; what came before a
                             # regeneration (`sup.cuts`, in tokens) lost its blocks
-                            cuts = [len(tok.decode(ids[:k], skip_special_tokens=True)) - len(head)
+                            cuts = [len(tok.make_detokenizer(skip_special_tokens=True, in_think=in_think).flush(ids[:k])
+                                        if hasattr(tok, "make_detokenizer")
+                                        else tok.decode(ids[:k], skip_special_tokens=True)) - len(head)
                                     for k in sup.cuts]
                             answer, calls = _sp3_calls(sup, answer, ended, tool_names or None,
                                                        tool_types, [c for c in cuts if c >= 0],
@@ -12409,7 +12436,8 @@ class Handler(BaseHTTPRequestHandler):
             # One piece of text at a time, and every character in it final: `Detokenizer` holds a
             # code point back until all of its bytes have arrived, which is bug 3. `Reasoning` says
             # which field each piece belongs in, which is the second half of bug 1.
-            det = Detokenizer(lambda seq: tok.decode(seq, skip_special_tokens=True))
+            det = (tok.make_detokenizer(skip_special_tokens=True, in_think=in_think) if hasattr(tok, "make_detokenizer")
+                   else Detokenizer(lambda seq: tok.decode(seq, skip_special_tokens=True)))
             off_mode = bool(client.off) and not in_think
             split = Reasoning(fmt, in_think=in_think, boundary=fmt_boundary,
                               self_open=_spec().reasoning.opens_itself or off_mode)
@@ -15283,7 +15311,7 @@ def _build_side_slots(a, cfg, w, tok, hooks: dict | None = None) -> None:
     pool.lru = SIDE_LRU == "on"           # SPD-257: a new chat takes the slot served longest ago
     pool.requested, pool.limit_reason = n, not_built       # /health's `max_running_reason`
     if PREFILL_BURST:
-        pool.burst = prefill_burst.Burst(PREFILL_BURST_WAIT_S)   # SPD-245
+        pool.burst = prefill_burst.Burst(PREFILL_BURST_WAIT_S, grace_ms=PREFILL_BURST_GRACE_MS)   # SPD-245
         pool.burst.log = lambda line: print(line, flush=True)    # SRV-769: who holds, for whom
     # SRV-801: the admission's backstop before every prefill's first forward, then the joint forward (SPD-245)
     cache.FIRST_FORWARD = _first_forward

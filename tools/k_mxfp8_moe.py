@@ -776,6 +776,9 @@ def _mxfp8_moe_prefill(x: torch.Tensor, top_k_index: torch.Tensor, top_k_weights
     M, H = x.shape
     I = bank.w13.shape[1] // 2
     if HAVE_TRITON and M > 64 and (H % 64) == 0 and (I % 64) == 0 and (I % 32) == 0 and (H % 64) == 0:
+        from tools.k_sm121_mma import is_sm12x_cuda, mxfp8_moe_sm121_prefill
+        if is_sm12x_cuda(x.device):
+            return mxfp8_moe_sm121_prefill(x, top_k_index, top_k_weights, bank, gate_cap, up_cap)
         return _mxfp8_moe_prefill_triton(x, top_k_index, top_k_weights, bank, gate_cap, up_cap)
     E = bank.E
     K_top = top_k_index.shape[1]
@@ -811,10 +814,10 @@ def _mxfp8_moe_prefill(x: torch.Tensor, top_k_index: torch.Tensor, top_k_weights
 
 def mxfp8_moe_forward(x: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor, bank,
                       gate_cap: float = 4.0, up_cap: float = 25.0) -> torch.Tensor:
-    """Graph-safe, row-invariant expert-grouped MXFP8 MoE for M<=32; fused grouped Triton Tensor-Core prefill for M>32."""
+    """Graph-safe, row-invariant expert-grouped MXFP8 MoE for M<=64; fused SM121a/Triton Tensor-Core prefill for M>64."""
     if not x.is_cuda or x.dtype != torch.bfloat16 or (x.shape[1] % 32) != 0 or ((bank.w13.shape[1] // 2) % 32) != 0:
         return mxfp8_moe_reference(x, top_k_index, top_k_weights, bank, gate_cap=gate_cap, up_cap=up_cap)
-    if x.shape[0] > 32:
+    if x.shape[0] > 96:
         return _mxfp8_moe_prefill(x, top_k_index, top_k_weights, bank, gate_cap=gate_cap, up_cap=up_cap)
     M, H = x.shape
     I = bank.w13.shape[1] // 2
@@ -824,6 +827,13 @@ def mxfp8_moe_forward(x: torch.Tensor, top_k_index: torch.Tensor, top_k_weights:
     ext4 = _load_sm121a_ext()
     ext8 = _load_mxfp8_ext()
     ex_cnt, ex_tok, ex_ms, act_buf, down_buf = _decode_ws(x.device, bank.E, M * K_top, I, H)
+    if (H % 128) == 0 and (I % 128) == 0:
+        from tools.k_sm121_mma import is_sm12x_cuda, mxfp8_moe_sm121_decode
+        if is_sm12x_cuda(x.device):
+            return mxfp8_moe_sm121_decode(
+                x, top_k_index, top_k_weights, bank,
+                ex_cnt, ex_tok, ex_ms, act_buf, down_buf, gate_cap, up_cap,
+            )
     if M == 1:
         return ext8.mxfp8_moe_cuda(
             x, top_k_index, top_k_weights,

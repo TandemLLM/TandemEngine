@@ -46,6 +46,7 @@ class TapSink:
         self.on_chunk = on_chunk
         self.rows = {k: torch.zeros(self.cap, int(hidden), device=device, dtype=dtype) for k in self.keys}
         self.hi = {k: 0 for k in self.keys}
+        self.gen = 0
 
     def write_range(self, key, start: int, h: torch.Tensor) -> None:
         a, n = int(start), int(h.shape[0])
@@ -55,7 +56,10 @@ class TapSink:
             return
         if self.ring:
             if n > self.cap:
-                raise ValueError(f"tap {key!r}: range of {n} rows exceeds ring cap {self.cap}")
+                drop = n - self.cap
+                h = h[drop:]
+                a += drop
+                n = self.cap
             r0 = a % self.cap
             if r0 + n <= self.cap:
                 buf[r0:r0 + n].copy_(h)
@@ -100,6 +104,7 @@ class TapSink:
     def reset(self) -> None:
         for k in self.keys:
             self.hi[k] = 0
+        self.gen += 1
 
 
 def sink_of(part):

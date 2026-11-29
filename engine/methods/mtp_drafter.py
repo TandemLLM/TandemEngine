@@ -237,7 +237,8 @@ class MTPTreeDrafter:
             self.ngram.prime(tokens)
 
     def set_sampling(self, sampler) -> None:
-        pass                                # the draft is the greedy tree; a sampled walk draws on it
+        if hasattr(self.head, "set_sampling"):
+            self.head.set_sampling(sampler)
 
     def set_keyed(self, sampler) -> None:
         """SPD-249: the request's sampler (None: greedy or unseeded), for a head that drafts coupled for a
@@ -253,7 +254,7 @@ class MTPTreeDrafter:
         if self._ml_tree is not None:
             self._ml_took(toks)
         h = streams.reshape(len(toks), -1)
-        if h.shape[0] <= 64:
+        if not getattr(self.head, "ignores_streams", False) and h.shape[0] <= 64:
             h = h.clone()                   # a static buffer the next forward writes again
         if self.held is not None:
             ht, hs = self.held
@@ -323,7 +324,8 @@ class MTPTreeDrafter:
                 if self._obs[0] == "anchor":
                     self.cut.observe_spec(ms, self._cls_prev, 1)
                 else:
-                    self.cut.observe(self._obs[1], ms - self._obs[2], self._obs[2])
+                    if self.cut.last is not None:
+                        self.cut.observe(self._obs[1], ms - self._obs[2], self._obs[2])
                     self.cut.observe_spec(ms, self._cls_prev, self._obs[3])
         self._obs, self._t_prev, self._captured, self._drafted = None, t0, False, False
         self._prime_ms = 0.0
@@ -344,7 +346,9 @@ class MTPTreeDrafter:
             backoff = True
         # SPD-239: the class's skip (its drafted rounds priced above its plain step) weighs lone prices: a round
         # other lanes share keeps drafting
-        if self.head.depth and (backoff or self.lane_skip or (self.lanes <= 1 and self.cut.skip(self.cls))):
+        fw_fn = getattr(self.head, "fixed_width", None)
+        fixed_w = fw_fn(self.lanes) if callable(fw_fn) else None
+        if self.head.depth and (backoff or self.lane_skip or (fixed_w is None and self.lanes <= 1 and self.cut.skip(self.cls))):
             # no draft this round: the rows wait in the queue for the next one that drafts
             if self.held is not None:
                 ht, hs = self.held
@@ -387,18 +391,46 @@ class MTPTreeDrafter:
         host = time.perf_counter() - t0
         yield                               # the loop streams the last block while the draft runs
         t1 = time.perf_counter()
-        if self.head.depth:
-            look = self._mtp_look(context)
-        tok, prob = self.head.read()
-        ci = self.head.cut_inputs(keyed is not None, self.lanes, self.cls) if hasattr(self.head, "cut_inputs") else None
-        if keyed is not None:
-            self.keyed_rounds += 1
-        toks, parents = self._cut(ci, int(context[-1]), tok, prob, look)
-        # SPD-225: the rows' calibrated path probabilities as the tree's scores (a joint round's cut ranks
-        # every lane's nodes by them; without them every draft scored 0 and the cut went by lane order)
-        sc = getattr(self.cut, "last_scores", None)
-        tree = DraftTree(tokens=toks, parents=parents,
-                         scores=list(sc) if sc is not None and len(sc) == len(toks) else []).truncate(int(k) + 1)
+        if hasattr(self.head, "read_tree") and self.head.depth:
+            tree = self.head.read_tree(int(context[-1]), int(k) + 1)
+            toks = tree.tokens
+        elif fixed_w is not None and self.head.depth:
+            tok, prob = self.head.read()
+            d_keep = min(len(tok), max(0, int(fixed_w) - 1))
+            toks = [int(context[-1])] + [int(tok[i][0]) for i in range(d_keep)]
+            parents = list(range(-1, d_keep))
+            sc = [1.0] + [float(prob[i][0]) for i in range(d_keep)]
+            tree = DraftTree(tokens=toks, parents=parents, scores=sc).truncate(int(k) + 1)
+        else:
+            if self.head.depth:
+                look = self._mtp_look(context)
+            tok, prob = self.head.read()
+            ci = self.head.cut_inputs(keyed is not None, self.lanes, self.cls) if hasattr(self.head, "cut_inputs") else None
+            if keyed is not None:
+                self.keyed_rounds += 1
+            toks, parents = self._cut(ci, int(context[-1]), tok, prob, look)
+            # SPD-225: the rows' calibrated path probabilities as the tree's scores (a joint round's cut ranks
+            # every lane's nodes by them; without them every draft scored 0 and the cut went by lane order)
+            sc = getattr(self.cut, "last_scores", None)
+            tree = DraftTree(tokens=toks, parents=parents,
+                             scores=list(sc) if sc is not None and len(sc) == len(toks) else []).truncate(int(k) + 1)
+        if tree.q is None and hasattr(self.head, "read_q"):
+            q_spine = self.head.read_q()
+            if q_spine:
+                q_list = [None] * len(tree.tokens)
+                cur = 0
+                for d_idx, q_d in enumerate(q_spine):
+                    if q_d is None or d_idx >= len(tok):
+                        break
+                    t_d = int(tok[d_idx][0])
+                    nxt = next((i for i in range(cur + 1, len(tree.tokens))
+                                if tree.parents[i] == cur and tree.tokens[i] == t_d), None)
+                    if nxt is None:
+                        break
+                    q_list[nxt] = q_d
+                    cur = nxt
+                if any(v is not None for v in q_list):
+                    tree.q = q_list
         if self.anchor_backoff:
             if len(toks) <= 1:
                 self._anchor_streak += 1

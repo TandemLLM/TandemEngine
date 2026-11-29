@@ -233,6 +233,230 @@ class Sampler:
         return (self.on and TOPP_K > 0 and self.top_p < 1.0 and self.top_k == 0
                 and self.min_p == 0.0)
 
+    def sparse_topk_ok(self) -> bool:
+        """Fast sparse top-k path: sampling with `0 < top_k <= 64` (handles min_p and top_p exactly)."""
+        return self.on and 0 < self.top_k <= 64
+
+    @torch.no_grad()
+    def _sparse_topk_dist(self, rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Exact filtered `(top_idx [n, k], probs [n, k])` without materializing `[n, V]`."""
+        V = rows.shape[-1]
+        k = min(self.top_k, V)
+        # temperature > 0 is strictly monotonic: run topk before scaling to avoid a full [n, V] pass.
+        vals, idx = torch.topk(rows.reshape(-1, V), k, dim=-1, sorted=True)
+        vals = vals.float() / self.temperature
+        if self.min_p > 0.0:
+            floor = vals[:, :1] + math.log(self.min_p)
+            vals = vals.masked_fill(vals < floor, float("-inf"))
+        if self.top_p < 1.0:
+            pr = torch.softmax(vals, dim=-1)
+            cum = torch.cumsum(pr, dim=-1)
+            drop = cum > self.top_p
+            drop[..., 1:] = drop[..., :-1].clone()
+            drop[..., 0] = False
+            vals = vals.masked_fill(drop, float("-inf"))
+        return idx, torch.softmax(vals, dim=-1)
+
+    @torch.no_grad()
+    def sparse_topk_draws(self, rows: torch.Tensor) -> torch.Tensor:
+        """One token per row drawn from `_sparse_topk_dist(rows)` with zero `[n, V]` allocation."""
+        idx, p_k = self._sparse_topk_dist(rows)
+        pick = torch.multinomial(p_k, 1, generator=self._rng(rows.device))
+        return idx.gather(1, pick).squeeze(1)
+
+    @staticmethod
+    def _has_multi_q(parents: list[int], q: list | None) -> bool:
+        if q is None:
+            return False
+        seen: set[int] = set()
+        for c in range(1, len(parents)):
+            if c < len(q) and q[c] is not None:
+                p = parents[c]
+                if p in seen:
+                    return True
+                seen.add(p)
+        return False
+
+    @staticmethod
+    def _sparse_multi_q_pack_from_dist(
+        idx: torch.Tensor, p_k: torch.Tensor, tokens: list[int], parents: list[int], q: list, g: torch.Generator
+    ) -> tuple[torch.Tensor, tuple]:
+        """Pack `[n, K]` sparse target dist + per-child `q` tuples + uniforms into ONE float64 tensor for lossless multi-sibling walk."""
+        n, K = int(idx.shape[0]), int(idx.shape[1])
+        dev = idx.device
+        kids: list[list[int]] = [[] for _ in range(n)]
+        for c in range(1, n):
+            kids[parents[c]].append(c)
+        q_children = [c for c in range(1, n) if q[c] is not None]
+        m = len(q_children)
+        u_acc = torch.rand(m, generator=g, device=dev) if m else torch.empty(0, device=dev)
+        u_res = torch.rand(n, generator=g, device=dev)
+        parts = [idx.reshape(-1).double(), p_k.reshape(-1).double(), u_acc.double(), u_res.double()]
+        q_lens: list[int] = []
+        if m:
+            q_ids_l = [q[c][0].to(dev, dtype=torch.long).reshape(-1) for c in q_children]
+            q_pr_l = [q[c][1].to(dev, dtype=torch.float32).reshape(-1) for c in q_children]
+            q_lens = [int(t.numel()) for t in q_ids_l]
+            parts.append(torch.cat(q_ids_l).double())
+            parts.append(torch.cat(q_pr_l).double())
+        pack = torch.cat(parts)
+        return pack, ("multi", n, K, kids, q_children, q_lens)
+
+    @staticmethod
+    def _walk_sparse_multi_q_host(
+        host: list[float], tokens: list[int], parents: list[int], meta: tuple
+    ) -> tuple[list[int], list[int]]:
+        """Exact lossless multi-sibling sequential rejection sampling on host over sparse `[n, K]` target distributions."""
+        _, n, K, kids, q_children, q_lens = meta
+        m = len(q_children)
+        off = 0
+        pi_flat = [int(v) for v in host[off:off + n * K]]
+        off += n * K
+        pp_flat = host[off:off + n * K]
+        off += n * K
+        u_acc = host[off:off + m]
+        off += m
+        u_res = host[off:off + n]
+        off += n
+        tot_q = sum(q_lens)
+        q_ids_flat = [int(v) for v in host[off:off + tot_q]]
+        off += tot_q
+        q_pr_flat = host[off:off + tot_q]
+        q_info: dict[int, tuple[int, list[int], list[float]]] = {}
+        qpos = 0
+        for j, (c, ql) in enumerate(zip(q_children, q_lens)):
+            q_info[c] = (j, q_ids_flat[qpos:qpos + ql], q_pr_flat[qpos:qpos + ql])
+            qpos += ql
+        path, node = [0], 0
+        while True:
+            ch = kids[node]
+            pi = pi_flat[node * K:(node + 1) * K]
+            p_cur = list(pp_flat[node * K:(node + 1) * K])
+            accepted_c = None
+            for c in ch:
+                info = q_info.get(c)
+                if info is None:
+                    continue
+                j, q_ids, q_pr = info
+                dc = tokens[c]
+                pd = 0.0
+                for k_i, tid in enumerate(pi):
+                    if tid == dc:
+                        pd += p_cur[k_i]
+                qd = 0.0
+                for tid, pr in zip(q_ids, q_pr):
+                    if tid == dc:
+                        qd += pr
+                if qd > 0.0 and u_acc[j] * qd < pd:
+                    accepted_c = c
+                    break
+                q_map: dict[int, float] = {}
+                for tid, pr in zip(q_ids, q_pr):
+                    q_map[tid] = q_map.get(tid, 0.0) + pr
+                tot = 0.0
+                r = [0.0] * K
+                for k_i, tid in enumerate(pi):
+                    rv = p_cur[k_i] - q_map.get(tid, 0.0)
+                    if rv > 0.0:
+                        r[k_i] = rv
+                        tot += rv
+                if tot > 0.0:
+                    inv = 1.0 / tot
+                    p_cur = [rv * inv for rv in r]
+            if accepted_c is not None:
+                path.append(accepted_c)
+                node = accepted_c
+                continue
+            ur = u_res[node]
+            cdf = 0.0
+            pick = K - 1
+            last_pos = 0
+            for k_i, pv in enumerate(p_cur):
+                if pv > 0.0:
+                    last_pos = k_i
+                cdf += pv
+                if cdf > ur:
+                    pick = k_i
+                    break
+            else:
+                pick = last_pos
+            x = pi[pick]
+            nxt = next((c for c in ch if c not in q_info and tokens[c] == x), None)
+            if nxt is None:
+                break
+            path.append(nxt)
+            node = nxt
+        return path, [tokens[i] for i in path[1:]] + [x]
+
+    @torch.no_grad()
+    def _sparse_q_pack(
+        self, rows: torch.Tensor, tokens: list[int], parents: list[int], q: list
+    ) -> tuple[torch.Tensor, tuple]:
+        """Device half of sparse-`q` rejection sampling over `_sparse_topk_dist` (exact `(p - q)+` on support of `p`)."""
+        n = len(tokens)
+        idx, p_k = self._sparse_topk_dist(rows[:n])
+        dev = idx.device
+        g = self._rng(dev)
+        if self._has_multi_q(parents, q):
+            return self._sparse_multi_q_pack_from_dist(idx, p_k, tokens, parents, q, g)
+        kids: list[list[int]] = [[] for _ in range(n)]
+        for c in range(1, n):
+            kids[parents[c]].append(c)
+        qc = [next((c for c in kids[i] if q[c] is not None), None) for i in range(n)]
+        x_all = idx.gather(1, torch.multinomial(p_k, 1, generator=g)).squeeze(1)
+        qn = [i for i in range(n) if qc[i] is not None]
+        if not qn:
+            return x_all.double(), (n, qn, kids, qc)
+        row_t = torch.tensor(qn, device=dev, dtype=torch.long)
+        pi = idx[row_t]                                                    # [m, K]
+        pp = p_k[row_t]                                                    # [m, K]
+        q_ids = torch.stack([q[qc[i]][0] for i in qn]).to(dev, dtype=torch.long)
+        q_pr = torch.stack([q[qc[i]][1] for i in qn]).to(dev, dtype=pp.dtype)
+        d = torch.tensor([tokens[qc[i]] for i in qn], device=dev, dtype=torch.long).view(-1, 1)
+        pd = (pp * (pi == d).to(pp.dtype)).sum(-1)
+        qd = (q_pr * (q_ids == d).to(pp.dtype)).sum(-1)
+        u = torch.rand(len(qn), generator=g, device=dev)
+        q_on_p = ((pi.unsqueeze(2) == q_ids.unsqueeze(1)).to(pp.dtype) * q_pr.unsqueeze(1)).sum(-1)
+        r = torch.clamp(pp - q_on_p, min=0.0)
+        tot = r.sum(-1, keepdim=True)
+        r = torch.where(tot > 0.0, r / tot.clamp_min(1e-38), pp)
+        xr = pi.gather(1, torch.multinomial(r, 1, generator=g)).squeeze(1)
+        pack = torch.cat([x_all.double(), pd.double(), qd.double(), u.double(), xr.double()])
+        return pack, (n, qn, kids, qc)
+
+    @staticmethod
+    def _walk_q_host(host: list[float], tokens: list[int], parents: list[int], meta: tuple
+                     ) -> tuple[list[int], list[int]]:
+        """Host half of `_sparse_q_pack`: walks the tree with the exact acceptance & residual draws."""
+        if meta and meta[0] == "multi":
+            return Sampler._walk_sparse_multi_q_host(host, tokens, parents, meta)
+        n, qn, kids, qc = meta
+        m = len(qn)
+        xs = [int(v) for v in host[:n]]
+        pdl = host[n:n + m]
+        qdl = host[n + m:n + 2 * m]
+        ul = host[n + 2 * m:n + 3 * m]
+        xrl = [int(v) for v in host[n + 3 * m:]]
+        slot = {i: j for j, i in enumerate(qn)}
+        path, node = [0], 0
+        while True:
+            c = qc[node]
+            if c is not None:
+                j = slot[node]
+                if qdl[j] > 0.0 and ul[j] * qdl[j] < pdl[j]:
+                    path.append(c)
+                    node = c
+                    continue
+                x = xrl[j]
+            else:
+                x = xs[node]
+            nxt = next((k for k in kids[node] if tokens[k] == x), None)
+            if nxt is None:
+                break
+            path.append(nxt)
+            node = nxt
+        return path, [tokens[i] for i in path[1:]] + [x]
+
     @torch.no_grad()
     def row_draws(self, rows: torch.Tensor) -> torch.Tensor:
         """One token a row of `rows` [n, V] (logits, penalties applied), drawn from `_filter`'s
@@ -285,12 +509,19 @@ class Sampler:
     def tree_walk_logits(self, rows: torch.Tensor, tokens: list[int], parents: list[int],
                          start: int | None = None, q: list | None = None
                          ) -> tuple[list[int], list[int]]:
-        """`tree_walk(probs_rows(rows), ...)`, by `row_draws` where NUCLEUS and the walk allow."""
+        """`tree_walk(probs_rows(rows), ...)`, by `row_draws` or sparse top-k where BATCH allows."""
         keyed = self.coupled and start is not None
-        if (NUCLEUS and BATCH and not keyed and (q is None or all(v is None for v in q))
-                and self.nucleus_ok()):
+        has_q = q is not None and any(v is not None for v in q)
+        has_sparse_q = has_q and all(v is None or isinstance(v, tuple) for v in q)
+        if BATCH and not keyed and not has_q:
             n = len(tokens)
-            return self.walk_draws(self.row_draws(rows[:n]).tolist(), tokens, parents)
+            if self.sparse_topk_ok():
+                return self.walk_draws(self.sparse_topk_draws(rows[:n]).tolist(), tokens, parents)
+            if NUCLEUS and self.nucleus_ok():
+                return self.walk_draws(self.row_draws(rows[:n]).tolist(), tokens, parents)
+        if BATCH and not keyed and has_sparse_q and self.sparse_topk_ok():
+            pack, meta = self._sparse_q_pack(rows[:len(tokens)], tokens, parents, q)
+            return self._walk_q_host(pack.tolist(), tokens, parents, meta)
         return self.tree_walk(self.probs_rows(rows), tokens, parents, start=start, q=q)
 
     @torch.no_grad()
@@ -407,29 +638,55 @@ class Sampler:
         the rejection step. A seeded request ignores q and takes the keyed walk (as `chain_accept`).
         """
         keyed = self.coupled and start is not None
-        if BATCH and not keyed:
+        multi_q = (not keyed) and self._has_multi_q(parents, q)
+        if BATCH and not keyed and not multi_q:
             return self._tree_walk_batched(dists, tokens, parents, q)
         if BATCH and keyed:
             return self._tree_walk_keyed(dists, tokens, parents, start)
         path, node = [0], 0
         while True:
             kids = [c for c in range(node + 1, len(tokens)) if parents[c] == node]
-            qc = (next((c for c in kids if q[c] is not None), None)
-                  if q is not None and not keyed else None)
-            p_row = dists[node]
-            if qc is not None:
-                d, q_row = tokens[qc], q[qc]
-                pd, qd = float(p_row[d]), float(q_row[d])
-                u = float(torch.rand(1, generator=self._rng(p_row.device), device=p_row.device))
-                if qd > 0.0 and u * qd < pd:
-                    path.append(qc)
-                    node = qc
+            q_kids = ([c for c in kids if q[c] is not None]
+                      if q is not None and not keyed else [])
+            p_cur = dists[node]
+            if q_kids:
+                accepted_c = None
+                for qc in q_kids:
+                    d, q_entry = tokens[qc], q[qc]
+                    pd = float(p_cur[d])
+                    if isinstance(q_entry, tuple):
+                        q_ids, q_pr = q_entry
+                        q_ids = q_ids.to(p_cur.device, dtype=torch.long)
+                        q_pr = q_pr.to(p_cur.device, dtype=p_cur.dtype)
+                        qd = float((q_pr * (q_ids == d).to(p_cur.dtype)).sum())
+                    else:
+                        qd = float(q_entry[d])
+                    u = float(torch.rand(1, generator=self._rng(p_cur.device), device=p_cur.device))
+                    if qd > 0.0 and u * qd < pd:
+                        accepted_c = qc
+                        break
+                    if isinstance(q_entry, tuple):
+                        r = p_cur.clone()
+                        r.scatter_add_(0, q_ids, -q_pr)
+                        r.clamp_(min=0.0)
+                    else:
+                        r = torch.clamp(p_cur - q_entry, min=0.0)
+                    total = float(r.sum())
+                    if total > 0.0:
+                        p_cur = r / total
+                if accepted_c is not None:
+                    path.append(accepted_c)
+                    node = accepted_c
                     continue
-                r = torch.clamp(p_row - q_row, min=0.0)
-                total = float(r.sum())
-                x = self.pick(r / total) if total > 0.0 else self.pick(p_row)
+                x = self.pick(p_cur)
+                nxt = next((c for c in kids if (q[c] is None or not multi_q) and tokens[c] == x), None)
+                if nxt is None:
+                    break
+                path.append(nxt)
+                node = nxt
+                continue
             else:
-                x = (self.pick_at(p_row, start + len(path) - 1) if keyed else self.pick(p_row))
+                x = (self.pick_at(p_cur, start + len(path) - 1) if keyed else self.pick(p_cur))
             nxt = next((c for c in kids if tokens[c] == x), None)
             if nxt is None:
                 break
@@ -501,12 +758,20 @@ class Sampler:
         if qn:
             rows = torch.tensor(qn, device=dev)
             p_rows = dists[rows]
-            q_rows = torch.stack([q[qc[i]] for i in qn]).to(p_rows.dtype)
             d = torch.tensor([tokens[qc[i]] for i in qn], device=dev).view(-1, 1)
             pd = p_rows.gather(1, d).squeeze(1)
-            qd = q_rows.gather(1, d).squeeze(1)
+            if all(isinstance(q[qc[i]], tuple) for i in qn):
+                q_ids = torch.stack([q[qc[i]][0] for i in qn]).to(dev, dtype=torch.long)
+                q_pr = torch.stack([q[qc[i]][1] for i in qn]).to(dev, dtype=p_rows.dtype)
+                qd = (q_pr * (q_ids == d).to(p_rows.dtype)).sum(-1)
+                r = p_rows.clone()
+                r.scatter_add_(1, q_ids, -q_pr)
+                r.clamp_(min=0.0)
+            else:
+                q_rows = torch.stack([q[qc[i]] for i in qn]).to(p_rows.dtype)
+                qd = q_rows.gather(1, d).squeeze(1)
+                r = torch.clamp(p_rows - q_rows, min=0.0)
             u = torch.rand(len(qn), generator=g, device=dev)
-            r = torch.clamp(p_rows - q_rows, min=0.0)
             total = r.sum(-1, keepdim=True)
             r = torch.where(total > 0.0, r / total.clamp_min(1e-38), p_rows)
             xr = torch.multinomial(r, 1, generator=g).squeeze(-1)
@@ -555,6 +820,8 @@ def round_walks(specs: list) -> list:
     draws (`row_draws`). Anything else (a q-aware spine, BATCH off): None."""
     out: list = [None] * len(specs)
     dev_vals: list = []                  # (slot, kind, device tensor of draws, extra)
+    sq_vals: list = []                   # (slot, float64 packed tensor, meta) for sparse-q walks
+    sq_groups: dict = {}                 # batched homogeneous sparse-q specs (1 topk across all lanes!)
     groups: dict = {}
     for i, sp in enumerate(specs):
         if sp is None:
@@ -568,12 +835,97 @@ def round_walks(specs: list) -> list:
             continue
         keyed = sm.coupled and sp.get("start") is not None
         q = sp.get("q")
-        if not keyed and q is not None and any(v is not None for v in q):
-            continue                                      # the q-aware spine: the slot's own walk
+        has_q = q is not None and any(v is not None for v in q)
+        if not keyed and has_q:
+            if sm.sparse_topk_ok() and all(v is None or isinstance(v, tuple) for v in q):
+                sq_groups.setdefault(
+                    (sm.temperature, sm.top_p, sm.top_k, sm.min_p, rows.device, rows.shape[-1]), []
+                ).append(i)
+            continue
+        if not keyed and sm.sparse_topk_ok():
+            dev_vals.append((i, "draws", sm.sparse_topk_draws(rows[:n]), None))
+            continue
         if not keyed and NUCLEUS and sm.nucleus_ok():
             dev_vals.append((i, "draws", sm.row_draws(rows[:n]), None))
             continue
         groups.setdefault((sm.temperature, sm.top_p, sm.top_k, sm.min_p), []).append(i)
+    for idxs in sq_groups.values():
+        if len(idxs) == 1:
+            i = idxs[0]
+            sp = specs[i]
+            pack, meta = sp["sampler"]._sparse_q_pack(sp["rows"][:len(sp["tokens"])], sp["tokens"], sp["parents"], sp["q"])
+            sq_vals.append((i, pack, meta))
+            continue
+        # Batch all homogeneous sparse-q lanes into ONE topk + ONE D2H!
+        sm0 = specs[idxs[0]]["sampler"]
+        rows_cat = torch.cat([specs[i]["rows"][:len(specs[i]["tokens"])] for i in idxs], dim=0)
+        idx_all, p_all = sm0._sparse_topk_dist(rows_cat)
+        dev = idx_all.device
+        g = sm0._rng(dev)
+        any_multi = any(Sampler._has_multi_q(specs[i]["parents"], specs[i]["q"]) for i in idxs)
+        if any_multi:
+            row_off = 0
+            for i in idxs:
+                sp = specs[i]
+                n = len(sp["tokens"])
+                pack, meta = Sampler._sparse_multi_q_pack_from_dist(
+                    idx_all[row_off:row_off + n], p_all[row_off:row_off + n],
+                    sp["tokens"], sp["parents"], sp["q"], g,
+                )
+                sq_vals.append((i, pack, meta))
+                row_off += n
+            continue
+        x_cat = idx_all.gather(1, torch.multinomial(p_all, 1, generator=g)).squeeze(1)
+        row_off = 0
+        metas_b = []
+        q_row_idx, q_ids_l, q_pr_l, d_tok_l = [], [], [], []
+        for i in idxs:
+            sp = specs[i]
+            toks, pars, q = sp["tokens"], sp["parents"], sp["q"]
+            n = len(toks)
+            kids: list[list[int]] = [[] for _ in range(n)]
+            for c in range(1, n):
+                kids[pars[c]].append(c)
+            qc = [next((c for c in kids[j] if q[c] is not None), None) for j in range(n)]
+            qn = [j for j in range(n) if qc[j] is not None]
+            q0 = len(q_row_idx)
+            for j in qn:
+                q_row_idx.append(row_off + j)
+                q_ids_l.append(q[qc[j]][0])
+                q_pr_l.append(q[qc[j]][1])
+                d_tok_l.append(toks[qc[j]])
+            metas_b.append((i, row_off, n, q0, len(qn), (n, qn, kids, qc)))
+            row_off += n
+        if q_row_idx:
+            rt_t = torch.tensor(q_row_idx, device=dev, dtype=torch.long)
+            pi = idx_all[rt_t]
+            pp = p_all[rt_t]
+            q_ids = torch.stack(q_ids_l).to(dev, dtype=torch.long)
+            q_pr = torch.stack(q_pr_l).to(dev, dtype=pp.dtype)
+            d_t = torch.tensor(d_tok_l, device=dev, dtype=torch.long).view(-1, 1)
+            pd = (pp * (pi == d_t).to(pp.dtype)).sum(-1)
+            qd = (q_pr * (q_ids == d_t).to(pp.dtype)).sum(-1)
+            u = torch.rand(len(q_row_idx), generator=g, device=dev)
+            q_on_p = ((pi.unsqueeze(2) == q_ids.unsqueeze(1)).to(pp.dtype) * q_pr.unsqueeze(1)).sum(-1)
+            r = torch.clamp(pp - q_on_p, min=0.0)
+            tot = r.sum(-1, keepdim=True)
+            r = torch.where(tot > 0.0, r / tot.clamp_min(1e-38), pp)
+            xr = pi.gather(1, torch.multinomial(r, 1, generator=g)).squeeze(1)
+            for i, ro, n, q0, qm, meta in metas_b:
+                if qm:
+                    pack = torch.cat([
+                        x_cat[ro:ro + n].double(),
+                        pd[q0:q0 + qm].double(),
+                        qd[q0:q0 + qm].double(),
+                        u[q0:q0 + qm].double(),
+                        xr[q0:q0 + qm].double(),
+                    ])
+                else:
+                    pack = x_cat[ro:ro + n].double()
+                sq_vals.append((i, pack, meta))
+        else:
+            for i, ro, n, _q0, _qm, meta in metas_b:
+                sq_vals.append((i, x_cat[ro:ro + n].double(), meta))
     many: list = []                     # keyed slots for the one-kernel draws (KEYED_KERNEL)
     for key_, idx in list(groups.items()):
         sm0 = specs[idx[0]]["sampler"]
@@ -614,6 +966,14 @@ def round_walks(specs: list) -> list:
         got = _keyed_draws_many([(sm, d, sp["tokens"], sp["parents"], sp["start"]) for _, sm, d, sp in many])
         for (i, _, _, _), (xs, extra) in zip(many, got):
             dev_vals.append((i, "keyed", xs, extra))
+    if sq_vals:
+        sq_flat = torch.cat([p for _, p, _ in sq_vals]).tolist()
+        spos = 0
+        for i, p, meta in sq_vals:
+            k = p.numel()
+            sp = specs[i]
+            out[i] = ("walk", sp["sampler"]._walk_q_host(sq_flat[spos:spos + k], sp["tokens"], sp["parents"], meta))
+            spos += k
     if not dev_vals:
         return out
     flat = torch.cat([v.reshape(-1).to(torch.long) for _, _, v, _ in dev_vals]).tolist()

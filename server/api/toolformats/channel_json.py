@@ -52,6 +52,8 @@ def channel_json_calls(author: str, body: str) -> list[dict] | None:
             args = it["args"]
         elif "arguments" in it:
             args = it["arguments"]
+        elif "name" not in it and fallback_name:
+            args = it
         else:
             args = {}
         if isinstance(args, str):

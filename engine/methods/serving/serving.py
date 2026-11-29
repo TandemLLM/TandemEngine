@@ -177,11 +177,43 @@ class Serving:
             rb = self.fn.decode(int(ids[0]), self.st, key=self._key(1), graphs=self.gc)
             self.plain_captured = self._captures() != n0
             self.st.length += 1
+            self.st.block = None
             self._hidden = rb["hidden"][:1].view(1, 1, -1)
             if self.heads:
                 self._last = rb["hidden"][:1].clone()
             self.stats["decode_steps"] += 1
             return rb["logits"][:1].view(1, 1, -1)
+        if (
+            getattr(self.fn, "_short_prompt_graphs", False)
+            and self.gc is not None
+            and self.st.mm is None
+            and 1 < T <= min(64, int(self.fn.model.block_rows))
+        ):
+            B = ((T + 3) // 4) * 4 if T <= 36 else ((T + 7) // 8) * 8
+            if B <= int(self.fn.model.block_rows) and (
+                start + B <= 512 or any(
+                    k[1] == "block" and k[2] == B and k[6] == (id(self.st),) for k in self.gc.graphs
+                )
+            ):
+                self._ensure(start + B)
+                id_list = [int(t) for t in ids.tolist()]
+                pad_tok = id_list[-1]
+                toks = id_list + [pad_tok] * (B - T)
+                parents = list(range(-1, B - 1))
+                rb = self.fn.verify(toks, parents, self.st, key=self._key(B), graphs=self.gc)
+                self._hidden = rb["hidden"][:T].unsqueeze(0)
+                fc = getattr(self.fn, "_fast_commit_fn", None)
+                if not (fc is not None and fc(self.st, list(range(T)))):
+                    self.fn.commit(self.st, list(range(T)), graphs=None)
+                sink = getattr(self.st, "taps", None)
+                if sink is not None:
+                    for tk in sink.hi:
+                        sink.hi[tk] = int(self.st.length)
+                self.st.block = None
+                if self.heads:
+                    self._last = self._hidden[0, T - 1:T].clone()
+                self.stats["prefill_rows"] += T
+                return rb["logits"][T - 1:T].view(1, 1, -1)
         lg = self.fn.prompt(self.st, [int(t) for t in ids.tolist()], head="last")
         self._hidden = self.st.hidden.unsqueeze(0)
         self._last = self.st.hidden[-1:]
@@ -206,7 +238,9 @@ class Serving:
     def commit_tree(self, path: list) -> None:
         t0 = time.perf_counter()
         path = [int(p) for p in path]
-        self.fn.commit(self.st, path, graphs=self.gc)
+        fc = getattr(self.fn, "_fast_commit_fn", None)
+        if not (fc is not None and fc(self.st, path)):
+            self.fn.commit(self.st, path, graphs=self.gc)
         if path and self.heads and self._hidden is not None and self._hidden.shape[1] > path[-1]:
             self._last = self._hidden[0, path[-1]:path[-1] + 1].clone()
         self.commit_ms = (time.perf_counter() - t0) * 1e3
@@ -264,6 +298,9 @@ class Serving:
 
     def precapture(self, drafter) -> int | None:
         """After the server's warm-up, whose rows are nobody's; the graphs are captured at their first use."""
+        pre_fn = getattr(self.fn, "_precapture_fn", None)
+        if pre_fn is not None and self.lane is None and self.gc is not None:
+            pre_fn(self, drafter)
         self.kv.length = 0
         return len(self.gc.graphs) if self.gc is not None else None
 
@@ -326,6 +363,9 @@ class Serving:
     def drop_graphs(self) -> int:
         """Every graph of the slot reset at once; the passes capture them again at their next use. Returns the count."""
         self.settle()
+        jgc = getattr(self.fn, "_joint_gc", None)
+        if jgc is not None:
+            jgc.drop()
         return self.gc.drop() if self.gc is not None else self.graph_set.drop([])
 
     # ------------------------------------------------------------------ lanes
@@ -422,19 +462,78 @@ class JointServing(Serving):
         if len(items) == 1:
             s, block, parents, start = items[0]
             return [s.forward_tree(block, parents, start)]
+        order = sorted(range(len(items)), key=lambda idx: id(items[idx][0].st))
+        if order != list(range(len(items))):
+            res_s = JointServing.forward_tree_multi([items[idx] for idx in order])
+            out_u = [None] * len(items)
+            for pos_i, orig_i in enumerate(order):
+                out_u[orig_i] = res_s[pos_i]
+            return out_u
         rt = items[0][0].fn
         if any(s.fn is not rt for s, _, _, _ in items) or len({id(s.st) for s, _, _, _ in items}) != len(items):
             raise ValueError("a joint pass takes lanes of one runtime, each on its own state")
-        jobs, keys = [], []
+        jobs, keys, orig_ms = [], [], []
         for s, block, parents, start in items:
             toks = s._block_at(block, start)
             jobs.append((toks, [int(p) for p in parents], s.st))
             keys.append(s._key(len(toks)) or len(toks))
-        rbs = rt.verify_multi(jobs, keys=keys)
+            orig_ms.append(len(toks))
+        if getattr(rt, "_joint_graphs", False) and all(s.gc is not None for s, _, _, _ in items):
+            from engine.methods import busy as busy_mod
+            from engine.methods.passes import graphs as G
+            jgc = getattr(rt, "_joint_gc", None)
+            if jgc is None:
+                jgc = rt._joint_gc = GraphCache(GraphSet(), warmups=0)
+            jseen = rt.__dict__.setdefault("_joint_seen", {})
+            k_max = max(orig_ms)
+            # Pad short tail-drain lanes to k_max with dummy root-child leaves so every pass stays on uniform CUDA graphs!
+            if any(m != k_max for m in orig_ms) and k_max * len(items) <= int(rt.model.block_rows):
+                padded_jobs, padded_keys = [], []
+                for (s, _, _, _), (toks, pars, st) in zip(items, jobs):
+                    pad = k_max - len(toks)
+                    if pad > 0:
+                        toks = toks + [toks[0]] * pad
+                        pars = pars + [0] * pad
+                    padded_jobs.append((toks, pars, st))
+                    padded_keys.append(s._key(k_max) or k_max)
+                parts = [rt.stage(st, toks, parents, key) for (toks, parents, st), key in zip(padded_jobs, padded_keys)]
+            else:
+                parts = [rt.stage(st, toks, parents, key) for (toks, parents, st), key in zip(jobs, keys)]
+            r0 = 0
+            for p in parts:
+                p.sl = slice(r0, r0 + p.M)
+                r0 += p.M
+            plan = rt.plans["row" if r0 == 1 else "block"]
+            gk = G.key(plan, parts, False)
+            uniform = all(p.M == parts[0].M for p in parts)
+            n_lanes = len(parts)
+            jseen[gk] = jseen.get(gk, 0) + 1
+            # Run Round 1 eagerly (serves as warmup & keeps 165ms capture out of TTFT), capture on Round 2+.
+            allow_cap = (gk in jgc.graphs) or (uniform and ((n_lanes in (2, 4, 8) and jseen[gk] >= 2) or jseen[gk] >= 12))
+            if allow_cap:
+                if gk in jgc.graphs:
+                    jgc.graphs[gk] = jgc.graphs.pop(gk)
+                elif len(jgc.graphs) >= 64:
+                    old_k = next(iter(jgc.graphs))
+                    old_g = jgc.graphs.pop(old_k)
+                    try:
+                        old_g.reset()
+                    except Exception:  # noqa: BLE001
+                        pass
+                rt.rows(parts, graphs=jgc)
+                busy_mod.busy()
+                rt._sync()
+            else:
+                rt.rows(parts, graphs=None)
+                busy_mod.busy()
+                rt._sync()
+            rbs = [p.rb for p in parts]
+        else:
+            rbs = rt.verify_multi(jobs, keys=keys)
         out = []
-        for (s, _, _, _), (toks, _, _), rb in zip(items, jobs, rbs):
+        for (s, _, _, _), orig_m, rb in zip(items, orig_ms, rbs):
             s.captured = False
-            out.append(s._verified(rb, len(toks)))
+            out.append(s._verified(rb, orig_m))
         return out
 
     @staticmethod
@@ -444,8 +543,56 @@ class JointServing(Serving):
         for s, path in items:
             s.commit_tree(path)
 
+    def _prefill_joint_ok(self, T: int, start: int) -> bool:
+        """True when this slot can join a burst's joint prefill (`Runtime.prompts`)."""
+        if not getattr(self.fn, "_joint_prefill", False):
+            return False
+        T, start = int(T), int(start)
+        return (
+            self._mm is None
+            and 0 < T <= int(self.fn.model.chunk_rows)
+            and start == self.kv.length
+            and start + T <= self.max_len
+        )
+
+    @torch.no_grad()
+    def _prefill_joint_prepare(self, T: int, start: int) -> None:
+        """Per-slot setup before joining `_prefill_joint` (chain settled, position verified, KV pages committed)."""
+        if hasattr(self, "_pre_committed"):
+            self._pre_committed = None
+        self._settle_chain()
+        self._at(start)
+        self._ensure(int(start) + int(T))
+        self.graph_set.used()
+
+    @staticmethod
+    @torch.no_grad()
+    def _prefill_joint(items: list) -> list:
+        """[(serving, tokens, start)] of a prefill burst over one runtime (`Runtime.prompts`)."""
+        if len(items) == 1:
+            s, toks, start = items[0]
+            return [s.forward(toks, start, last_only=True, prompt=True)]
+        rt = items[0][0].fn
+        if any(s.fn is not rt for s, _, _ in items) or len({id(s.st) for s, _, _ in items}) != len(items):
+            raise ValueError("a joint prefill takes lanes of one runtime, each on its own state")
+        jobs = []
+        for s, toks, start in items:
+            s._prefill_joint_prepare(int(toks.numel()), int(start))
+            jobs.append((s.st, toks.view(-1)))
+        outs = rt.prompts(jobs, head="last")
+        res = []
+        for (s, toks, _), lg in zip(items, outs):
+            s._hidden = s.st.hidden.unsqueeze(0)
+            s._last = s.st.hidden[-1:]
+            s.stats["prefill_rows"] += int(toks.numel())
+            res.append(lg.view(1, 1, -1))
+        return res
+
     def joint_policy(self) -> dict:
         """The server's joint row cap: the runtime's widest block (a joint pass takes at most that many rows)."""
+        pol = getattr(self.fn, "_joint_policy", None)
+        if isinstance(pol, dict):
+            return dict(pol)
         return {"max_rows": int(self.fn.model.block_rows)}
 
 

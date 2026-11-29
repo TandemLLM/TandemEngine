@@ -13,7 +13,7 @@ EFFORT = EffortSpec(
         ("xhigh", "xhigh"),
         ("max", "max"),
     ),
-    default="medium",
+    default=None,
 )
 
 SERVE_SPEC = ServeSpec(

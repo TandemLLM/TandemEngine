@@ -180,7 +180,7 @@ def serve(a, ctx, family: Family) -> dict:
         if info["self_check"] and info["self_check"]["ok"]:
             drafter = lookup_drafter(srv, family, a.model, a.corpus, ctx.log)
             # the loop hands a round k rows past the anchor: the lookup's copy runs up to what the cut admits
-            a.k = max(int(a.k or 0), drafter.cut.max_rows - 1)
+            a.k = max(int(a.k or 0), drafter.cut.max_rows - 1, int(getattr(drafter.head, "max_width", 0)) - 1)
         else:
             ctx.log(f"[server] {family.label} self-check FAILED: speculation off, plain decode only")
     ctx.mark("drafters")
@@ -213,7 +213,11 @@ def lookup_drafter(srv, family: Family, path: str, corpus: str | None, log=print
     if name is not None:
         srv.heads[name] = head
     log(f"[server] {family.label} lookup drafter: corpus {(corpus or 'none') if ng.corpus is not None else 'none'}")
-    return MTPTreeDrafter(srv, head, StairCut(prices, siblings=False), ng)
+    d = MTPTreeDrafter(srv, head, StairCut(prices, siblings=False), ng)
+    if hasattr(head, "pre_commit"):
+        d.wants_rows = True
+        d.hidden_free = True
+    return d
 
 
 def price_path(family: Family, path: str, device: str) -> str:

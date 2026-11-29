@@ -204,6 +204,7 @@ fi
 # the conductor's config (QSE_CONDUCTOR_CONFIG): `TandemLLM` exists on the :8000 service only. And
 # for the disk tier (QSE_DISK_CACHE, C1): a row, gate or soak server never reads or writes it, so a
 # benchmark row can never be a disk hit. And for the proxy's config database (QSE_BACKENDS).
+export PATH="$(dirname "$PY"):/usr/local/cuda/bin:$PATH"
 export PYTHONPATH TZ=Europe/Berlin QSE_OPS_DIR="$HERE" QWEN38_FUSE_PROJ="$FUSE_PROJ" \
        QWEN38_DF2_TREE_MODE="$QWEN38_DF2_TREE_MODE" \
        QWEN38_TREE_ALIAS_STATE="$QWEN38_TREE_ALIAS_STATE"

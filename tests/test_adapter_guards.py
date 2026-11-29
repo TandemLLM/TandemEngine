@@ -268,10 +268,10 @@ GOLDEN_FP4 = {
     # ENG-605 round 4 window D': MLA_TILE 2 (no bit; LingSante's device prompt plan names split_q2);
     # ENG-607 round 4 D4a-G: CAPS grid_only (the caches keep the grid; no bit, no plan)
     "bailing_hybrid": "e3fd259cc2ddcc42cabda9309261d774ce630841ef6fc1627243ea5ba5e7639c",
-    # Inkling 2 (inkling2_loop & inkling2): description + residual.attn_blocks + MXFP8 + DSpark + vision + sm_121a refs
-    # Updated for SWA loop (q_in,k_in,v_in) pack_cache split, fused zero-stack AttnRes/msg_mix/BF16 linear_rows CUDA,
-    # vectorized deterministic Triton MoE prefill, ring TapSink + paged DSpark KV, and vocab_size == unpadded_vocab_size.
-    "inkling2": "0eb4ebca6526f0bcf5f98ae2ef485ce026eb1c2ee993e942dd10bbee89bf6715",
+    # Inkling 2 (inkling2_loop & inkling2): description + residual.attn_blocks + MXFP8 + DSpark/DFlash2 + vision + sm_121a
+    # Updated for SM121a hardware MMA kernels (v21 fused-quant MoE, M=1..96 row-invariant dense/attn), batch-keyed packed
+    # DFlash2 CUDA graphs, canonicalized joint verify, and native channel_json tool-call decoding.
+    "inkling2": "173a17af25e956e4846e276bf640376d0e45db9fb982e91f264b4ee78e827f1b",
 }
 #: adapters the refactor may move once (the coordinator's OK, 2026-10-22): Flint's knobs leave the shared
 #: table and its kernels take the generic launch option
@@ -284,8 +284,9 @@ MAY_MOVE = {"flint"}
 #: read again (engine/cache.py, engine/spill.py, QWEN38_END_REREAD in engine/settings.py) on purpose: which rows a family
 #: with `Capabilities.reread_end` keeps, no row of any family (its reasons there); ENG-607 round 4 D4a-G adds the caches
 #: that keep the grid (engine/cache.py, engine/spill.py) on purpose: which states a family with `Capabilities.grid_only`
-#: keeps to resume from, no row of any family (its reasons there)
-SAME_ROWS_SHA256 = "8ecc8e679a8016b30a55fdeb53f8b9b5cc4f91f9d1d84ca89b3092b75a1b1461"   # 40 entries
+#: keeps to resume from, no row of any family (its reasons there); Inkling-2 sparse top-k & multi-sibling q-aware
+#: rejection sampling adds engine/sample.py on purpose (sampling runs after logits and computes no stored rows)
+SAME_ROWS_SHA256 = "5608938fb971e55dbdf476906fc119326f36e88f3b4480550511e6d989d6b81d"   # 41 entries
 
 
 def _manifest(name: str):

@@ -206,7 +206,11 @@ SAME_ROWS = {("engine/loader.py", "823f9dd4c230ec45d133b52e0a5edc0343098184526d9
              # ENG-607 round 4 D4a-G: an entry's offer on such a family refuses its end and bounds its anchors by its
              # `taint`; the rows it writes and reads are the same
              ("engine/spill.py", "fdeac27d4037583ea89fe6e01e44d7504ba555262044940aa15f5cc0abbccb35"):
-             "9e3cd7229aa7d241ce50530082656d84a89088cc2575591195dfdc0dd14f7236"}
+             "9e3cd7229aa7d241ce50530082656d84a89088cc2575591195dfdc0dd14f7236",
+             # Sparse top-k and multi-sibling q-aware rejection sampling in engine/sample.py; sampling operates on
+             # logits after the forward pass and computes no stored KV or recurrent rows
+             ("engine/sample.py", "8a5d25ea419af64bf5633b46c16ce45d2561f40ff7cae0f3d4233c25a1f3a2fb"):
+             "73acd860c2f69ab611a9df2035f3072b37e14273511fd3fa9ae121e84fd6b80f"}
 
 
 def adoption() -> str:

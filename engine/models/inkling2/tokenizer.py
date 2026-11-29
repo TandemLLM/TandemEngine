@@ -3,81 +3,235 @@
 from __future__ import annotations
 
 import json
-import re
 
-from server.stream import CLOSE_THINK, OPEN_THINK
+from server.stream import CLOSE_THINK, OPEN_THINK, REPLACEMENT
 
 THINK_OPEN = "<|message_model|><|content_thinking|>"
 TEXT_OPEN = "<|message_model|><|content_text|>"
 MSG_MODEL = "<|message_model|>"
+CONTENT_THINK = "<|content_thinking|>"
+CONTENT_TEXT = "<|content_text|>"
 INVOKE_TAG = "<|content_invoke_tool_json|>"
 END_MSG = "<|end_message|>"
 END_SAMPLE = "<|content_model_end_sampling|>"
 _KEEP_SPECIAL = {OPEN_THINK, CLOSE_THINK, MSG_MODEL, INVOKE_TAG, END_MSG}
 
-_THINK_RE = re.compile(re.escape(THINK_OPEN) + r"(.*?)" + re.escape(END_MSG), re.S)
+
+def _stable_utf8(text: str) -> str:
+    i = len(text)
+    while i and text[i - 1] == REPLACEMENT:
+        i -= 1
+    return text[:i]
 
 
 def translate_channel_text(text: str) -> str:
-    """Map `<|message_model|><|content_thinking|>...<|end_message|>` and `<|content_text|>` to stream tags,
-    leaving `<|content_invoke_tool_json|>` channel calls intact for `channel_json`."""
+    """Scan Inkling 2 channel blocks cleanly into `<think>...</think>`, answer text, and raw tool-call blocks.
+
+    Tool-call blocks (`<|message_model|>{fn}<|content_invoke_tool_json|>{json}<|end_message|>`) always keep
+    their opening `<|message_model|>`, `<|content_invoke_tool_json|>`, and closing `<|end_message|>` intact
+    for `channel_json`, even when immediately followed by `<|message_model|><|content_text|>` or EOS.
+    """
     if not text:
         return text
-    out = _THINK_RE.sub(lambda m: f"{OPEN_THINK}{m.group(1)}{CLOSE_THINK}", text)
-    # Remove end-of-sampling closing sequence when not part of a tool call.
-    idx_end_sample = out.find(END_SAMPLE)
-    while idx_end_sample >= 0:
-        if out.endswith(END_MSG + END_SAMPLE, 0, idx_end_sample + len(END_SAMPLE)):
-            before_end = idx_end_sample - len(END_MSG)
-            inv_before = out.rfind(INVOKE_TAG, 0, before_end)
-            msg_before = out.rfind(MSG_MODEL, 0, before_end)
-            if inv_before < 0 or (msg_before > inv_before):
-                out = out[:before_end] + out[idx_end_sample + len(END_SAMPLE):]
-                idx_end_sample = out.find(END_SAMPLE)
-                continue
-        out = out.replace(END_SAMPLE, "", 1)
-        idx_end_sample = out.find(END_SAMPLE)
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    state = "idle"  # "idle" | "thinking" | "text" | "tool"
+    while i < n:
+        if text.startswith(END_SAMPLE, i):
+            i += len(END_SAMPLE)
+            state = "idle"
+            continue
+        if text.startswith(MSG_MODEL, i):
+            if state == "thinking":
+                out.append(CLOSE_THINK)
+            elif state == "tool":
+                out.append(END_MSG)
+            i += len(MSG_MODEL)
+            if text.startswith(CONTENT_THINK, i):
+                i += len(CONTENT_THINK)
+                out.append(OPEN_THINK)
+                state = "thinking"
+            elif text.startswith(CONTENT_TEXT, i):
+                i += len(CONTENT_TEXT)
+                state = "text"
+            elif text.startswith(END_SAMPLE, i):
+                i += len(END_SAMPLE)
+                state = "idle"
+            else:
+                out.append(MSG_MODEL)
+                state = "tool"
+            continue
+        if text.startswith(END_MSG, i):
+            i += len(END_MSG)
+            if state == "thinking":
+                out.append(CLOSE_THINK)
+            elif state == "tool":
+                out.append(END_MSG)
+            state = "idle"
+            continue
+        # Advance to the next channel tag boundary.
+        nxt = n
+        for tag in (MSG_MODEL, END_MSG, END_SAMPLE):
+            pos = text.find(tag, i)
+            if pos >= 0 and pos < nxt:
+                nxt = pos
+        out.append(text[i:nxt])
+        i = nxt
+    return "".join(out)
 
-    # Streaming prefix cases where <|message_model|><|content_thinking|> opened cleanly.
-    if THINK_OPEN in out:
-        idx = out.find(THINK_OPEN)
-        out = out[:idx] + OPEN_THINK + out[idx + len(THINK_OPEN):]
-        invoke_idx = out.find(INVOKE_TAG, idx)
-        msg_open_idx = out.find(MSG_MODEL, idx)
-        bound = min(x for x in (invoke_idx, msg_open_idx, len(out)) if x >= 0)
-        end_idx = out.find(END_MSG, idx, bound)
-        if end_idx >= 0:
-            out = out[:end_idx] + CLOSE_THINK + out[end_idx + len(END_MSG):]
 
-    # Streaming transition when Detokenizer starts a new window at <|end_message|> after thinking:
-    # `<|end_message|><|message_model|><|content_text|>` closes thinking cleanly into answer text.
-    out = out.replace(END_MSG + TEXT_OPEN, CLOSE_THINK)
-    out = out.replace(TEXT_OPEN, "")
+class Inkling2Detokenizer:
+    """Stateful token-level incremental detokenizer implementing `server/stream.py`'s `Detokenizer` interface.
 
-    # Complete streaming thinking->tool transition: `<|end_message|><|message_model|>tool_name...`
-    # when not already inside a tool-call payload.
-    t_idx = out.find(END_MSG + MSG_MODEL)
-    while t_idx >= 0 and (t_idx + len(END_MSG) + len(MSG_MODEL)) < len(out):
-        inv_before = out.rfind(INVOKE_TAG, 0, t_idx)
-        close_before = out.rfind(END_MSG, 0, t_idx)
-        if inv_before < 0 or close_before > inv_before:
-            out = out[:t_idx] + CLOSE_THINK + out[t_idx + len(END_MSG):]
-            t_idx = out.find(END_MSG + MSG_MODEL, t_idx + len(CLOSE_THINK) + len(MSG_MODEL))
+    Tracks Inkling 2's active channel (`idle` | `header` | `thinking` | `text` | `tool`) directly over token IDs,
+    so `<|end_message|>` closes `<think>` with `</think>`, closes tool calls with literal `<|end_message|>`, and
+    strips cleanly after `<|content_text|>` regardless of streaming chunk boundaries.
+    """
+
+    def __init__(self, tok, special_ids: dict[str, int | None], skip_special_tokens: bool = True,
+                 in_think: bool = False):
+        self._tok = tok
+        self._skip = bool(skip_special_tokens)
+        self._id_msg = special_ids.get("msg")
+        self._id_think = special_ids.get("think")
+        self._id_text = special_ids.get("text")
+        self._id_invoke = special_ids.get("invoke")
+        self._id_end = special_ids.get("end")
+        self._id_eos = special_ids.get("eos")
+        self._idx = 0
+        self._init_state = "thinking" if in_think else "idle"
+        self._state = self._init_state
+        self._utf8_ids: list[int] = []
+        self._utf8_sent = 0
+
+    def _drain_utf8(self, flush: bool = False) -> str:
+        if not self._utf8_ids:
+            return ""
+        raw = self._tok.decode(self._utf8_ids, skip_special_tokens=self._skip)
+        if flush:
+            piece = raw[self._utf8_sent:]
+            self._utf8_ids.clear()
+            self._utf8_sent = 0
+            return piece
+        stable = _stable_utf8(raw)
+        piece = stable[self._utf8_sent:]
+        if len(stable) == len(raw):
+            self._utf8_ids.clear()
+            self._utf8_sent = 0
         else:
-            t_idx = out.find(END_MSG + MSG_MODEL, t_idx + len(END_MSG) + len(MSG_MODEL))
+            self._utf8_sent = len(stable)
+        return piece
 
-    # Hold back unfinished channel boundaries at window end using U+FFFD so Detokenizer defers 1-2 tokens.
-    if out.endswith(END_MSG + MSG_MODEL):
-        out = out[:-len(END_MSG + MSG_MODEL)] + "\ufffd"
-    elif out.endswith(MSG_MODEL):
-        out = out[:-len(MSG_MODEL)] + "\ufffd"
-    elif out.endswith(END_MSG) and INVOKE_TAG not in out:
-        out = out[:-len(END_MSG)] + "\ufffd"
+    def push(self, ids: list[int]) -> str:
+        out: list[str] = []
+        if len(ids) < self._idx:
+            # Defensive reset if caller supplies a fresh sequence.
+            self._idx = 0
+            self._state = self._init_state
+            self._utf8_ids.clear()
+            self._utf8_sent = 0
+        for raw_t in ids[self._idx:]:
+            t = int(raw_t)
+            st = self._state
+            if st == "header":
+                if t == self._id_think:
+                    self._state = "thinking"
+                    out.append(OPEN_THINK)
+                elif t == self._id_text:
+                    self._state = "text"
+                elif t == self._id_eos or t == self._id_end:
+                    self._state = "idle"
+                elif t == self._id_msg:
+                    self._state = "header"
+                else:
+                    self._state = "tool"
+                    out.append(MSG_MODEL)
+                    if t == self._id_invoke:
+                        out.append(INVOKE_TAG)
+                    else:
+                        self._utf8_ids.append(t)
+                continue
 
-    # Strip orphan <|end_message|> only when not inside/carrying a channel tool call.
-    if INVOKE_TAG not in out and MSG_MODEL not in out:
-        out = out.replace(END_MSG, "")
-    return out
+            if st == "thinking":
+                if t == self._id_end:
+                    out.append(self._drain_utf8(flush=True))
+                    out.append(CLOSE_THINK)
+                    self._state = "idle"
+                elif t == self._id_eos:
+                    out.append(self._drain_utf8(flush=True))
+                    self._state = "idle"
+                elif t == self._id_msg:
+                    out.append(self._drain_utf8(flush=True))
+                    out.append(CLOSE_THINK)
+                    self._state = "header"
+                else:
+                    self._utf8_ids.append(t)
+                continue
+
+            if st == "tool":
+                if t == self._id_invoke:
+                    out.append(self._drain_utf8(flush=True))
+                    out.append(INVOKE_TAG)
+                elif t == self._id_end:
+                    out.append(self._drain_utf8(flush=True))
+                    out.append(END_MSG)
+                    self._state = "idle"
+                elif t == self._id_eos:
+                    out.append(self._drain_utf8(flush=True))
+                    self._state = "idle"
+                elif t == self._id_msg:
+                    out.append(self._drain_utf8(flush=True))
+                    out.append(END_MSG)
+                    self._state = "header"
+                else:
+                    self._utf8_ids.append(t)
+                continue
+
+            if st == "text":
+                if t == self._id_end or t == self._id_eos:
+                    out.append(self._drain_utf8(flush=True))
+                    self._state = "idle"
+                elif t == self._id_msg:
+                    out.append(self._drain_utf8(flush=True))
+                    self._state = "header"
+                else:
+                    self._utf8_ids.append(t)
+                continue
+
+            # st == "idle"
+            if t == self._id_msg:
+                out.append(self._drain_utf8(flush=True))
+                self._state = "header"
+            elif t == self._id_end or t == self._id_eos:
+                out.append(self._drain_utf8(flush=True))
+            elif t == self._id_think:
+                out.append(self._drain_utf8(flush=True))
+                out.append(OPEN_THINK)
+                self._state = "thinking"
+            elif t == self._id_text:
+                out.append(self._drain_utf8(flush=True))
+                self._state = "text"
+            elif t == self._id_invoke:
+                out.append(self._drain_utf8(flush=True))
+                out.append(INVOKE_TAG)
+                self._state = "tool"
+            else:
+                self._utf8_ids.append(t)
+        self._idx = len(ids)
+        tail = self._drain_utf8(flush=False)
+        if tail:
+            out.append(tail)
+        return "".join(out)
+
+    def flush(self, ids: list[int]) -> str:
+        piece = self.push(ids)
+        tail = self._drain_utf8(flush=True)
+        if self._state == "header":
+            self._state = "idle"
+            if not self._skip:
+                tail += MSG_MODEL
+        return piece + tail
 
 
 class Inkling2Tokenizer:
@@ -85,12 +239,44 @@ class Inkling2Tokenizer:
 
     def __init__(self, tok):
         self._tok = tok
+        self._channel_ids = self._resolve_channel_ids(tok)
+        self._has_channel_ids = all(self._channel_ids[k] is not None for k in ("msg", "think", "text", "invoke", "end"))
+
+    @staticmethod
+    def _resolve_channel_ids(tok) -> dict[str, int | None]:
+        fn = getattr(tok, "convert_tokens_to_ids", None)
+        unk = getattr(tok, "unk_token_id", None)
+        if not callable(fn):
+            return {"msg": None, "think": None, "text": None, "invoke": None, "end": None, "eos": None}
+
+        def one(tag: str) -> int | None:
+            try:
+                tid = fn(tag)
+            except Exception:
+                return None
+            if not isinstance(tid, int) or tid < 0 or (unk is not None and tid == unk):
+                return None
+            return tid
+
+        return {
+            "msg": one(MSG_MODEL),
+            "think": one(CONTENT_THINK),
+            "text": one(CONTENT_TEXT),
+            "invoke": one(INVOKE_TAG),
+            "end": one(END_MSG),
+            "eos": one(END_SAMPLE),
+        }
 
     def __getattr__(self, name: str):
         return getattr(self._tok, name)
 
     def __len__(self) -> int:
         return len(self._tok)
+
+    def make_detokenizer(self, skip_special_tokens: bool = True, in_think: bool = False) -> Inkling2Detokenizer:
+        return Inkling2Detokenizer(
+            self._tok, self._channel_ids, skip_special_tokens=skip_special_tokens, in_think=in_think
+        )
 
     @staticmethod
     def _canonical_messages(messages):
@@ -140,6 +326,10 @@ class Inkling2Tokenizer:
         # after `<|end_message|>` traps the model inside `<|content_text|>` and prevents `<|content_invoke_tool_json|>`.
         if text == OPEN_THINK + CLOSE_THINK:
             return ""
+        # Standalone `</think>` (used by ThinkBudget.end_text) closes thinking on `<|end_message|>` regardless of
+        # whether the next channel is `<|content_text|>` or `<|content_invoke_tool_json|>`.
+        if text == CLOSE_THINK:
+            return END_MSG
         if OPEN_THINK in text:
             text = text.replace(OPEN_THINK, THINK_OPEN)
         if CLOSE_THINK in text:
@@ -160,7 +350,50 @@ class Inkling2Tokenizer:
         elif kw.get("reasoning_effort") is None and kw.get("enable_thinking") is True:
             kw["reasoning_effort"] = "medium"
         kw.pop("enable_thinking", None)
-        return self._tok.apply_chat_template(self._canonical_messages(messages), *args, **kw)
+        gen_prompt = bool(kw.get("add_generation_prompt")) and not bool(kw.get("continue_final_message"))
+        open_think = gen_prompt and kw.get("reasoning_effort") != "none"
+        open_text = gen_prompt and kw.get("reasoning_effort") == "none" and not kw.get("tools")
+        res = self._tok.apply_chat_template(self._canonical_messages(messages), *args, **kw)
+        if not open_think and not open_text:
+            return res
+        tag_str = THINK_OPEN if open_think else TEXT_OPEN
+        if isinstance(res, str):
+            return res if res.endswith(tag_str) else (res + tag_str)
+        id_msg = self._channel_ids.get("msg")
+        id_ch = self._channel_ids.get("think" if open_think else "text")
+        if id_msg is None or id_ch is None:
+            return res
+        suffix = [id_msg, id_ch]
+        if isinstance(res, list):
+            return res if res[-2:] == suffix else (res + suffix)
+        import torch
+        if hasattr(res, "get") and "input_ids" in res:
+            ids = res["input_ids"]
+            if torch.is_tensor(ids):
+                tail = ids[..., -2:].tolist()
+                if tail != suffix and (ids.dim() < 2 or tail[0] != suffix):
+                    suf = torch.tensor(suffix, dtype=ids.dtype, device=ids.device)
+                    if ids.dim() == 2:
+                        suf = suf.unsqueeze(0).expand(ids.shape[0], -1)
+                    res["input_ids"] = torch.cat([ids, suf], dim=-1)
+                    if "attention_mask" in res and torch.is_tensor(res["attention_mask"]):
+                        am = res["attention_mask"]
+                        ones = torch.ones((*am.shape[:-1], 2), dtype=am.dtype, device=am.device)
+                        res["attention_mask"] = torch.cat([am, ones], dim=-1)
+            elif isinstance(ids, list):
+                if ids[-2:] != suffix:
+                    res["input_ids"] = ids + suffix
+                    if "attention_mask" in res and isinstance(res["attention_mask"], list):
+                        res["attention_mask"] = res["attention_mask"] + [1, 1]
+            return res
+        if torch.is_tensor(res):
+            tail = res[..., -2:].tolist()
+            if tail != suffix and (res.dim() < 2 or tail[0] != suffix):
+                suf = torch.tensor(suffix, dtype=res.dtype, device=res.device)
+                if res.dim() == 2:
+                    suf = suf.unsqueeze(0).expand(res.shape[0], -1)
+                return torch.cat([res, suf], dim=-1)
+        return res
 
     def encode(self, text, *args, **kwargs):
         if isinstance(text, str):
@@ -168,6 +401,18 @@ class Inkling2Tokenizer:
         return self._tok.encode(text, *args, **kwargs)
 
     def decode(self, ids, skip_special_tokens: bool = False, **kwargs) -> str:
+        if self._has_channel_ids and not kwargs:
+            if isinstance(ids, int):
+                seq = [ids]
+            elif hasattr(ids, "tolist"):
+                raw_list = ids.tolist()
+                seq = [raw_list] if isinstance(raw_list, int) else list(raw_list)
+            else:
+                seq = list(ids)
+            if len(seq) == 1 and not skip_special_tokens:
+                return self._tok.decode(seq, skip_special_tokens=False)
+            det = self.make_detokenizer(skip_special_tokens=skip_special_tokens)
+            return det.flush(seq)
         raw = self._tok.decode(ids, skip_special_tokens=False, **kwargs)
         translated = translate_channel_text(raw)
         if skip_special_tokens:

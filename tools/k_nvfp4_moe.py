@@ -1530,14 +1530,14 @@ def _load_sm121a_ext():
 def _decode_ws(dev: torch.device, E: int, max_pairs: int, I: int, H: int) -> tuple[torch.Tensor, ...]:
     key = (dev, E)
     ws = _MOE_DECODE_WS.get(key)
-    cap = 32
+    cap = 96
     if ws is None or ws[3].shape[0] < max_pairs or ws[3].shape[1] < I or ws[4].shape[1] < H:
         ws = _MOE_DECODE_WS[key] = (
             torch.empty((E,), dtype=torch.int32, device=dev),
             torch.empty((E, cap), dtype=torch.int32, device=dev),
             torch.empty((E, cap), dtype=torch.int32, device=dev),
-            torch.empty((max(max_pairs, 32 * 8), I), dtype=torch.bfloat16, device=dev),
-            torch.empty((max(max_pairs, 32 * 8), H), dtype=torch.float32, device=dev),
+            torch.empty((max(max_pairs, 96 * 8), I), dtype=torch.bfloat16, device=dev),
+            torch.empty((max(max_pairs, 96 * 8), H), dtype=torch.float32, device=dev),
         )
     return ws
 
@@ -1840,6 +1840,9 @@ def _nvfp4_moe_prefill(x: torch.Tensor, top_k_index: torch.Tensor, top_k_weights
     M, H = x.shape
     I = bank.w13.shape[1] // 2
     if HAVE_TRITON and M > 64 and (H % 128) == 0 and (I % 128) == 0:
+        from tools.k_sm121_mma import is_sm12x_cuda, nvfp4_moe_sm121_prefill
+        if is_sm12x_cuda(x.device):
+            return nvfp4_moe_sm121_prefill(x, top_k_index, top_k_weights, bank, gate_cap, up_cap)
         return _nvfp4_moe_prefill_triton(x, top_k_index, top_k_weights, bank, gate_cap, up_cap)
     E = bank.E
     K_top = top_k_index.shape[1]
@@ -1874,10 +1877,10 @@ def _nvfp4_moe_prefill(x: torch.Tensor, top_k_index: torch.Tensor, top_k_weights
 
 def nvfp4_moe_forward(x: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor, bank,
                       gate_cap: float = 4.0, up_cap: float = 25.0) -> torch.Tensor:
-    """Graph-safe, row-invariant NVFP4 MoE (M=1 direct PTX, M=2..32 expert-grouped PTX, M>32 Triton Tensor-Core)."""
+    """Graph-safe, row-invariant NVFP4 MoE (M=1 direct PTX, M=2..64 expert-grouped PTX, M>64 SM121a/Triton Tensor-Core)."""
     if not x.is_cuda or x.dtype != torch.bfloat16 or (x.shape[1] % 16) != 0 or ((bank.w13.shape[1] // 2) % 16) != 0:
         return nvfp4_moe_reference(x, top_k_index, top_k_weights, bank, gate_cap=gate_cap, up_cap=up_cap)
-    if x.shape[0] > 32:
+    if x.shape[0] > 96:
         return _nvfp4_moe_prefill(x, top_k_index, top_k_weights, bank, gate_cap=gate_cap, up_cap=up_cap)
     M, H = x.shape
     I = bank.w13.shape[1] // 2
@@ -1886,6 +1889,13 @@ def nvfp4_moe_forward(x: torch.Tensor, top_k_index: torch.Tensor, top_k_weights:
         return nvfp4_moe_reference(x, top_k_index, top_k_weights, bank, gate_cap=gate_cap, up_cap=up_cap)
     ext = _load_sm121a_ext()
     ex_cnt, ex_tok, ex_ms, act_buf, down_buf = _decode_ws(x.device, bank.E, M * K_top, I, H)
+    if (H % 128) == 0 and (I % 128) == 0:
+        from tools.k_sm121_mma import is_sm12x_cuda, nvfp4_moe_sm121_decode
+        if is_sm12x_cuda(x.device):
+            return nvfp4_moe_sm121_decode(
+                x, top_k_index, top_k_weights, bank,
+                ex_cnt, ex_tok, ex_ms, act_buf, down_buf, gate_cap, up_cap,
+            )
     if M == 1:
         return ext.nvfp4_moe_cuda(
             x,
@@ -1946,12 +1956,16 @@ def cs_prune_top1_fast(s0: torch.Tensor, fold_w: torch.Tensor, row_norm: torch.T
 
 def bf16_linear_rows_cuda(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor | None = None,
                           f32: bool = False) -> torch.Tensor:
-    """Row-invariant CUDA BF16 linear `x @ w.T` for small M (`M=1 == M=2..32` bit-exact)."""
+    """Row-invariant CUDA BF16 linear `x @ w.T` for small M (`M=1 == M=2..64` bit-exact)."""
     M, N = x.shape[0], w.shape[0]
     dt = torch.float32 if f32 else x.dtype
     y = torch.empty((M, N), dtype=dt, device=x.device) if out is None else out
     if M == 0 or N == 0:
         return y
+    if M <= 96 and (x.shape[1] % 64) == 0:
+        from tools.k_sm121_mma import bf16_linear_mma_rows_cuda, is_sm12x_cuda
+        if is_sm12x_cuda(x.device):
+            return bf16_linear_mma_rows_cuda(x, w, out=y, f32=f32)
     return _load_sm121a_ext().bf16_linear_rows_cuda(x, w, y, bool(f32))
 
 
@@ -1970,6 +1984,10 @@ def msg_mix_rms_cuda(h: torch.Tensor, msg: torch.Tensor, fg: torch.Tensor,
                      norm_w: torch.Tensor | None = None, eps: float = 1e-6,
                      out_bf16: bool = True) -> torch.Tensor:
     """Fused `(1 - tanh(f)) * h + tanh(g) * msg` + optional RMSNorm into BF16/FP32."""
+    if (h.shape[1] % 8) == 0 and h.shape[1] <= 4096:
+        from tools.k_sm121_mma import is_sm12x_cuda, msg_mix_rms_fast_cuda
+        if is_sm12x_cuda(h.device):
+            return msg_mix_rms_fast_cuda(h, msg, fg, norm_w=norm_w, eps=eps, out_bf16=out_bf16)
     return _load_sm121a_ext().msg_mix_rms_cuda(h, msg, fg, norm_w, float(eps), bool(out_bf16))
 
 

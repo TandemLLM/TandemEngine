@@ -114,20 +114,78 @@ def _message_gate(h: torch.Tensor, msg: torch.Tensor, gate: dict, eps: float, ro
         ], dim=0)
     down_w = gate["down"]
     if h.is_cuda:
-        from tools.k_attn_res import rms_cat2
-        from tools.k_nvfp4_moe import msg_mix_rms_cuda
-        cat = rms_cat2(h, msg, eps=eps, out_dtype=down_w.dtype)
-        use_row = h.shape[0] <= 32 and row_linear is not None
         fg_w = gate.get("_fg")
         if fg_w is None:
             fg_w = gate["_fg"] = torch.cat([gate["forget"], gate["gain"]], dim=0).contiguous()
+        out_bf16 = (out_dtype == torch.bfloat16) if out_dtype is not None else False
+        M, H = h.shape[0], h.shape[1]
+        if (
+            M <= 96
+            and (H % 64) == 0
+            and 512 <= H <= 4096
+            and down_w.shape[0] == 64
+            and h.dtype == torch.bfloat16
+            and msg.dtype == torch.bfloat16
+            and down_w.dtype == torch.bfloat16
+            and fg_w.dtype == torch.bfloat16
+        ):
+            from tools.k_sm121_mma import (
+                bf16_linear_splitk_multi_cuda,
+                fused_lat_msg_mix_rms_rows_cuda,
+                inv_rms_pair_cuda,
+                is_sm12x_cuda,
+            )
+            if is_sm12x_cuda(h.device):
+                dw_h = gate.get("_down_h")
+                if dw_h is None:
+                    dw_h = gate["_down_h"] = down_w[:, :H].contiguous()
+                    dw_m = gate["_down_m"] = down_w[:, H:].contiguous()
+                else:
+                    dw_m = gate["_down_m"]
+                inv_h, inv_m = inv_rms_pair_cuda(h, msg, eps=eps)
+                lhm = bf16_linear_splitk_multi_cuda(h, dw_h, msg, dw_m)
+                return fused_lat_msg_mix_rms_rows_cuda(
+                    h, msg, lhm[0], lhm[1], inv_h, inv_m, fg_w,
+                    norm_w=norm_w, eps=eps, out_bf16=out_bf16,
+                )
+        if (
+            M > 96
+            and (H & 7) == 0
+            and H <= 4096
+            and h.dtype == torch.bfloat16
+            and msg.dtype == torch.bfloat16
+            and down_w.dtype == torch.bfloat16
+            and fg_w.dtype == torch.bfloat16
+        ):
+            from tools.k_sm121_mma import (
+                fused_lat_msg_mix_rms_cuda,
+                inv_rms_pair_cuda,
+                is_sm12x_cuda,
+                msg_mix_rms_fast_cuda,
+            )
+            if is_sm12x_cuda(h.device):
+                dw_h = gate.get("_down_h")
+                if dw_h is None:
+                    dw_h = gate["_down_h"] = down_w[:, :H].contiguous()
+                    dw_m = gate["_down_m"] = down_w[:, H:].contiguous()
+                else:
+                    dw_m = gate["_down_m"]
+                inv_h, inv_m = inv_rms_pair_cuda(h, msg, eps=eps)
+                lat = F.linear(h, dw_h) * inv_h + F.linear(msg, dw_m) * inv_m
+                if lat.shape[1] == 64 and H <= 2560:
+                    return fused_lat_msg_mix_rms_cuda(h, msg, lat, fg_w, norm_w=norm_w, eps=eps, out_bf16=out_bf16)
+                fg = F.linear(lat, fg_w)
+                return msg_mix_rms_fast_cuda(h, msg, fg, norm_w=norm_w, eps=eps, out_bf16=out_bf16)
+        from tools.k_attn_res import rms_cat2
+        from tools.k_nvfp4_moe import msg_mix_rms_cuda
+        cat = rms_cat2(h, msg, eps=eps, out_dtype=down_w.dtype)
+        use_row = M <= 96 and row_linear is not None
         if use_row:
             lat = row_linear(cat, down_w, f32=False)
             fg = row_linear(lat, fg_w, f32=False)
         else:
             lat = F.linear(cat, down_w)
             fg = F.linear(lat, fg_w)
-        out_bf16 = (out_dtype == torch.bfloat16) if out_dtype is not None else False
         return msg_mix_rms_cuda(h, msg, fg, norm_w=norm_w, eps=eps, out_bf16=out_bf16)
     hf, mf = h.float(), msg.float()
     cat = torch.cat([_unweighted_rms(hf, eps=eps), _unweighted_rms(mf, eps=eps)], dim=-1)
@@ -223,16 +281,17 @@ class ResidualAttnBlocks(Residual):
                         lg_i = torch.matmul(prev_vals[i:i + 1], q_flat.t()) * (H ** -0.5)
                         w_i = F.softmax(lg_i.transpose(-1, -2), dim=-1)
                         msg_rows.append(torch.matmul(w_i, prev_vals[i:i + 1]).view(1, L_loop, 4, H))
-                    messages = torch.cat(msg_rows, dim=0)
-                elif prev_vals.is_cuda and prev_vals.shape[0] <= 32:
+                    messages = torch.cat(msg_rows, dim=0).to(out_dt).permute(1, 2, 0, 3).contiguous()
+                elif prev_vals.is_cuda and prev_vals.shape[0] <= 96:
                     from tools.k_attn_res import attn_res_row
                     messages = attn_res_row(prev_vals, q_flat, normalize_values=False, eps=eps).view(
                         partial.shape[0], L_loop, 4, H
-                    )
+                    ).to(out_dt).permute(1, 2, 0, 3).contiguous()
                 else:
                     logits = torch.matmul(prev_vals, q_flat.t()) * (H ** -0.5)
                     weights = F.softmax(logits.transpose(-1, -2), dim=-1)
-                    messages = torch.matmul(weights, prev_vals).view(partial.shape[0], L_loop, 4, H)
+                    # Store slot-major [L_loop, 4, M, H] contiguous so every msg slice is zero-copy contiguous!
+                    messages = torch.matmul(weights, prev_vals).view(partial.shape[0], L_loop, 4, H).to(out_dt).permute(1, 2, 0, 3).contiguous()
                 blocks, partial = list(saved_prelude[0]), saved_prelude[1]
 
             s_next = {
@@ -260,17 +319,101 @@ class ResidualAttnBlocks(Residual):
                 return x_out, carry, s_next
 
             if query is None:
-                xs = (partial,)
+                xs = (partial if partial.dtype == out_dt else partial.to(out_dt),)
             else:
-                xs = block_attn_res(blocks, partial, query, normalize_values=norm_vals, eps=eps)
+                xs = block_attn_res(
+                    blocks, partial, query, normalize_values=norm_vals, eps=eps,
+                    out_dtype=out_dt,
+                )
 
-            slot_msgs = messages[:, msg_slot].unbind(-2)
+            slot_msgs = messages[msg_slot].unbind(0)
             gates = msg_gates if isinstance(msg_gates, tuple) else (msg_gates,)
             if msg_unbind:
                 q_msg, k_msg, v_msg, _ = slot_msgs
                 h_base = xs[0] if len(xs) == 1 else None
-                hx = (h_base, h_base, h_base) if h_base is not None else xs
                 n_tup = ((ns * 3) if (ns is not None and len(ns) == 1) else (ns or (None, None, None)))
+                # Fast packed QKV path when h_base is shared across q/k/v (all 24 SWA loop visits!)
+                if (
+                    h_base is not None
+                    and h_base.is_cuda
+                    and h_base.shape[0] <= 96
+                    and h_base.dtype == torch.bfloat16
+                    and q_msg.dtype == torch.bfloat16
+                    and (h_base.shape[1] % 64) == 0
+                    and 512 <= h_base.shape[1] <= 4096
+                    and gates[0]["down"].shape[0] == 64
+                    and gates[0]["down"].dtype == torch.bfloat16
+                ):
+                    from tools.k_sm121_mma import (
+                        bf16_linear_mma_rows_cuda,
+                        bf16_linear_splitk_multi_cuda,
+                        fused_lat_msg_mix_rms_rows_qkv_cuda,
+                        inv_rms_quad_cuda,
+                        is_sm12x_cuda,
+                    )
+                    if is_sm12x_cuda(h_base.device):
+                        H_dim = h_base.shape[1]
+                        out_bf16 = (out_dt == torch.bfloat16)
+                        dw_h_qkv = gates[0].get("_dw_h_qkv")
+                        if dw_h_qkv is None:
+                            for g in gates:
+                                if "_fg" not in g:
+                                    g["_fg"] = torch.cat([g["forget"], g["gain"]], dim=0).contiguous()
+                                if "_down_h" not in g:
+                                    g["_down_h"] = g["down"][:, :H_dim].contiguous()
+                                    g["_down_m"] = g["down"][:, H_dim:].contiguous()
+                            dw_h_qkv = gates[0]["_dw_h_qkv"] = torch.cat([g["_down_h"] for g in gates], dim=0).contiguous()
+                        ih, iq, ik, iv = inv_rms_quad_cuda(h_base, q_msg, k_msg, v_msg, eps=eps)
+                        lh_qkv = bf16_linear_mma_rows_cuda(h_base, dw_h_qkv, f32=False)
+                        lm_qkv = bf16_linear_splitk_multi_cuda(
+                            q_msg, gates[0]["_down_m"], k_msg, gates[1]["_down_m"], v_msg, gates[2]["_down_m"]
+                        )
+                        x_out = fused_lat_msg_mix_rms_rows_qkv_cuda(
+                            h_base, q_msg, k_msg, v_msg, lh_qkv, lm_qkv, ih, iq, ik, iv,
+                            gates[0]["_fg"], gates[1]["_fg"], gates[2]["_fg"],
+                            norm_w=n_tup, eps=eps, out_bf16=out_bf16,
+                        )
+                        return x_out, carry, s_next
+                if (
+                    h_base is not None
+                    and h_base.is_cuda
+                    and h_base.shape[0] > 96
+                    and h_base.dtype == torch.bfloat16
+                    and q_msg.dtype == torch.bfloat16
+                    and (h_base.shape[1] & 7) == 0
+                    and h_base.shape[1] <= 2560
+                    and gates[0]["down"].shape[0] == 64
+                    and gates[0]["down"].dtype == torch.bfloat16
+                ):
+                    from tools.k_sm121_mma import (
+                        fused_lat_msg_mix_rms_cuda,
+                        inv_rms_quad_cuda,
+                        is_sm12x_cuda,
+                    )
+                    if is_sm12x_cuda(h_base.device):
+                        H_dim = h_base.shape[1]
+                        out_bf16 = (out_dt == torch.bfloat16)
+                        dw_h_qkv = gates[0].get("_dw_h_qkv")
+                        if dw_h_qkv is None:
+                            for g in gates:
+                                if "_fg" not in g:
+                                    g["_fg"] = torch.cat([g["forget"], g["gain"]], dim=0).contiguous()
+                                if "_down_h" not in g:
+                                    g["_down_h"] = g["down"][:, :H_dim].contiguous()
+                                    g["_down_m"] = g["down"][:, H_dim:].contiguous()
+                            dw_h_qkv = gates[0]["_dw_h_qkv"] = torch.cat([g["_down_h"] for g in gates], dim=0).contiguous()
+                        ih, iq, ik, iv = inv_rms_quad_cuda(h_base, q_msg, k_msg, v_msg, eps=eps)
+                        lh_q, lh_k, lh_v = F.linear(h_base, dw_h_qkv).chunk(3, dim=-1)
+                        lat_q = lh_q * ih + F.linear(q_msg, gates[0]["_down_m"]) * iq
+                        lat_k = lh_k * ih + F.linear(k_msg, gates[1]["_down_m"]) * ik
+                        lat_v = lh_v * ih + F.linear(v_msg, gates[2]["_down_m"]) * iv
+                        x_out = (
+                            fused_lat_msg_mix_rms_cuda(h_base, q_msg, lat_q, gates[0]["_fg"], norm_w=n_tup[0], eps=eps, out_bf16=out_bf16),
+                            fused_lat_msg_mix_rms_cuda(h_base, k_msg, lat_k, gates[1]["_fg"], norm_w=n_tup[1], eps=eps, out_bf16=out_bf16),
+                            fused_lat_msg_mix_rms_cuda(h_base, v_msg, lat_v, gates[2]["_fg"], norm_w=n_tup[2], eps=eps, out_bf16=out_bf16),
+                        )
+                        return x_out, carry, s_next
+                hx = (h_base, h_base, h_base) if h_base is not None else xs
                 x_out = (
                     _message_gate(hx[0], q_msg, gates[0], eps, row_linear=row_linear, norm_w=n_tup[0], out_dtype=out_dt),
                     _message_gate(hx[1], k_msg, gates[1], eps, row_linear=row_linear, norm_w=n_tup[1], out_dtype=out_dt),
