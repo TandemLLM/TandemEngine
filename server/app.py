@@ -4196,7 +4196,31 @@ def _sp2_block(sup, think, ctx, start: int, n_out: int, new: list, eos, max_new:
     return (j, act) if act is not None else None
 
 
-def _argloop_fired(v, tbuf, sup, rec, cid: str) -> bool:
+def _open_call_len(tbuf, pyc=None) -> int | None:
+    """O(1) character length of the open tool-call block across `ToolCallBuffer` and any `stream_rewriter`."""
+    blk = tbuf.open_text()
+    if blk is not None:
+        return len(blk)
+    if pyc is not None:
+        if hasattr(pyc, "open_len"):
+            return pyc.open_len()
+        if hasattr(pyc, "open_text"):
+            pb = pyc.open_text()
+            return None if pb is None else len(pb)
+    return None
+
+
+def _open_call_text(tbuf, pyc=None) -> str | None:
+    """Open tool-call text across `ToolCallBuffer` and any `stream_rewriter` (`channel_json` / `pythonic`)."""
+    blk = tbuf.open_text()
+    if blk is not None:
+        return blk
+    if pyc is not None and hasattr(pyc, "open_text"):
+        return pyc.open_text()
+    return None
+
+
+def _argloop_fired(v, tbuf, sup, rec, cid: str, pyc=None) -> bool:
     """The loop guard fired on the open call (server/api/argloop.py). True: the generation stops
     here, the open block is dropped and `v.text` is the sentence the client gets after it; the
     session's next request carries the hidden note (Supervisor.at_request). A held call never
@@ -4205,7 +4229,7 @@ def _argloop_fired(v, tbuf, sup, rec, cid: str) -> bool:
     never close, which opencode runs as an `invalid` tool and answers with the parse error, so
     the model's next step comes at once, with the note. That is what the token limit gave too,
     63,000 tokens later. False (logged only): `--argloop log`, or no acting monitor."""
-    name = _tool_format().open_call_name(tbuf.open_text() or "")
+    name = _tool_format().open_call_name(_open_call_text(tbuf, pyc) or "")
     act = STATE.get("argloop", "on") == "on" and sup is not None and sup.mode == "on"
     v.detail["streamed"] = bool(tbuf.open_streamed)
     print(f"[argloop] {cid} {'stopped' if act else 'would stop'} {name or '?'}: "
@@ -4214,6 +4238,8 @@ def _argloop_fired(v, tbuf, sup, rec, cid: str) -> bool:
     if not act:
         return False
     tbuf.drop_open()
+    if pyc is not None and hasattr(pyc, "drop_open"):
+        pyc.drop_open()
     v.text = argloop_mod.stop_text(v, name)
     sup.argloop_stopped(v, name)
     return True
@@ -12752,6 +12778,8 @@ class Handler(BaseHTTPRequestHandler):
                         # held of the answer before is dropped, and nothing of it was sent
                         cuts.pop(0)
                         tbuf.cut()
+                        if pyc is not None and hasattr(pyc, "cut"):
+                            pyc.cut()
                     ids.append(t)
                     if think_at is not None and split.in_think:
                         now = time.perf_counter()
@@ -12779,10 +12807,10 @@ class Handler(BaseHTTPRequestHandler):
                         finish, cut = "stop", True
                         break
                     if aguard is not None:
-                        blk = tbuf.open_text()
-                        v = aguard.feed(len(ids), None if blk is None else len(blk),
-                                        tbuf.open_text)
-                        if v is not None and _argloop_fired(v, tbuf, sup, rec, cid):
+                        olen = _open_call_len(tbuf, pyc)
+                        v = aguard.feed(len(ids), olen,
+                                        lambda: _open_call_text(tbuf, pyc) or "")
+                        if v is not None and _argloop_fired(v, tbuf, sup, rec, cid, pyc=pyc):
                             aloop, finish, cut = v, "stop", True
                             break
                     if thoughts is not None:
@@ -12790,7 +12818,7 @@ class Handler(BaseHTTPRequestHandler):
                     if voice is not None:
                         voice.token(ids, split.in_think)       # v3: between two of Qwen's rounds
                         if tbuf is not None:
-                            voice.tool(ids, tbuf.open_text())
+                            voice.tool(ids, _open_call_text(tbuf, pyc))
                     if sh_inline is not None:
                         sh_inline.tick(ids)        # SR1: the shadow reads in its share
                 _finishing(rec, "flush")                 # the token loop has ended
@@ -12835,6 +12863,8 @@ class Handler(BaseHTTPRequestHandler):
                     while cuts and len(ids) >= cuts[0]:
                         cuts.pop(0)                      # regenerated, and nothing came after
                         tbuf.cut()
+                        if pyc is not None and hasattr(pyc, "cut"):
+                            pyc.cut()
                     if pyc is not None:
                         # SRV-425: a Pythonic block still open: a call at the end token, text if cut
                         for out_piece in tbuf.feed(pyc.finish(eos=bool(ids) and ids[-1] in eos)):

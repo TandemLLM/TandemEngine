@@ -5,6 +5,7 @@ its own, rewritten into server/api/toolcall.py's JSON tier as the text arrives.
 from __future__ import annotations
 
 import json
+import re
 
 from server.api.toolcall import CLOSE, OPEN
 from server.api.toolformats import ToolFormat, register
@@ -130,6 +131,21 @@ class PythonicCalls:
         self.blocks += 1
         return got
 
+    def open_len(self) -> int | None:
+        return len(self._buf) if self._open else None
+
+    def open_text(self) -> str | None:
+        return self._buf if self._open else None
+
+    def drop_open(self) -> bool:
+        if not self._open:
+            return False
+        self._buf, self._open, self._close_scan = "", False, 0
+        return True
+
+    def cut(self) -> None:
+        self._buf, self._open, self._close_scan = "", False, 0
+
     def finish(self, eos: bool = False) -> str:
         buf, self._buf = self._buf, ""
         self._close_scan = 0
@@ -165,6 +181,13 @@ class PythonicFormat(ToolFormat):
         args = (f", each argument a keyword argument such as {key}= (with that argument's own "
                 f"name) with its value as a Python literal" if key else "")
         return f"{PY_OPEN}, a Python list holding the call to {name}{args}, then {PY_CLOSE}"
+
+    def open_call_name(self, open_text: str) -> str | None:
+        got = super().open_call_name(open_text)
+        if got:
+            return got
+        m = re.match(r"\s*\[?\s*([A-Za-z_][\w.]*)\s*\(", open_text or "")
+        return m.group(1) if m else None
 
 
 FORMAT = register(PythonicFormat())

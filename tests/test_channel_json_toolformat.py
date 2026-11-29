@@ -85,6 +85,26 @@ def test_toolcall_buffer_and_metadata():
     assert fmt.open_call_name(f"write_file{INVOKE_TAG}{{\"name\": \"write_file\"") == "write_file"
     assert "malformed" in diagnose(f"write_file{INVOKE_TAG}{{bad", "channel_json")
 
+    # Open buffer inspection, drop_open, cut, and monotonic _close_scan for ArgLoopGuard
+    rw = ChannelJsonCalls()
+    assert rw.open_len() is None and rw.open_text() is None and rw.drop_open() is False
+    assert rw.feed("Prefix " + MSG_OPEN + "bash" + INVOKE_TAG + '{"name":"bash","args":{"command":"') == "Prefix "
+    assert rw.open_len() == len("bash" + INVOKE_TAG + '{"name":"bash","args":{"command":"')
+    assert rw.open_text().startswith("bash" + INVOKE_TAG)
+    assert fmt.open_call_name(rw.open_text()) == "bash"
+    prev_scan = rw._close_scan
+    for _ in range(10):
+        assert rw.feed("orb.mesh.position.x = orb.mesh.position.x;\n") == ""
+        assert rw._close_scan >= prev_scan
+        prev_scan = rw._close_scan
+    assert rw._close_scan > 300
+    assert rw.drop_open() is True
+    assert rw.open_len() is None and rw.open_text() is None and rw._close_scan == 0
+    assert rw.finish(eos=False) == ""
+    rw.feed(MSG_OPEN + "bash" + INVOKE_TAG + '{"name":"bash"')
+    rw.cut()
+    assert rw.open_len() is None and rw.finish(eos=False) == ""
+
 
 def test_channel_reasoning_translation():
     raw = (

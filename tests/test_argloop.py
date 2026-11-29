@@ -444,6 +444,41 @@ def test_10_a_retry_thinks_one_level_up_unless_the_client_turned_it_off():
         assert plan.row["thinking"] == "off_client"
 
 
+# ------------------------------------------------------------------ 11: stream_rewriter formats
+def test_11_channel_json_and_pythonic_arg_loops_are_stopped_cleanly():
+    """Formats using `stream_rewriter()` (`channel_json`, `pythonic`) hold open tool calls ahead of
+    `ToolCallBuffer`; `ArgLoopGuard` must inspect the rewriter's open buffer, drop it when firing
+    so raw markup never leaks to the client, and end the turn with `finish="stop"`."""
+    from engine.models.adapter import ServeSpec
+
+    cases = (
+        ("channel_json", "FAKE_CHANNEL_ARG_LOOP run chunk 11", "bash",
+         ("<|message_model|>", "<|content_invoke_tool_json|>", "orb.mesh.position.x")),
+        ("pythonic", "FAKE_PY_ARG_LOOP write the game", "write",
+         ("<|tool_call_start|>", "const C0")),
+    )
+    for fmt_name, prompt, want_tool, forbidden in cases:
+        mon = serve()
+        app.STATE["spec"] = ServeSpec(tool_format=fmt_name)
+        got = ask(prompt, max_tokens=60000, system=LONG)
+        assert got["calls"] == {}, (fmt_name, got["calls"])
+        for bad in forbidden:
+            assert bad not in got["content"], (fmt_name, bad, got["content"][:200])
+        assert got["content"].strip().startswith(f"[TandemLLM stopped the `{want_tool}` call"), \
+            (fmt_name, got["content"])
+        assert got["finish"] == "stop", (fmt_name, got["finish"])
+        g = rows(mon, task="A1", decision="GIVE_UP")
+        assert g and g[0]["detail"]["rule"] == "periodic" and g[0]["detail"]["name"] == want_tool, (fmt_name, g)
+        assert g[0]["detail"]["tokens"] < 4000, (fmt_name, g[0]["detail"])
+        # Next request in the same session receives the hidden retry note once
+        ask("go on", max_tokens=200, system=LONG,
+            history=[{"role": "assistant", "content": got["content"]},
+                     {"role": "user", "content": "continue"}])
+        notes = rows(mon, task="A1", decision="PROMPT_TAIL_NOTE")
+        assert len(notes) == 1, (fmt_name, notes)
+        assert "Runtime note: your last tool call was stopped" in ctx_text(), fmt_name
+
+
 if __name__ == "__main__":
     passed = 0
     for name, fn in sorted(globals().items()):

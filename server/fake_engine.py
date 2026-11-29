@@ -317,6 +317,18 @@ def _reply(user: str, tools: list[str], think: bool) -> tuple[str, str]:
                   f'</tool_call>')
     elif tools and ("FAKE_BAD_CALL" in user or "FAKE_BAD_ALWAYS" in user):
         answer = BAD_CALL
+    elif tools and "FAKE_CHANNEL_ARG_LOOP" in user:
+        head = "".join(f"const C{i} = {i * 7 % 13};\\n" for i in range(40))
+        row = ("    orb.mesh.position.x = orb.mesh.position.x; // noop\\n"
+               "    // actual: oscillate\\n"
+               "    orb.mesh.position.x = orb.mesh.position.x; // noop\\n"
+               "    // final: oscillate\\n")
+        answer = ('<|message_model|>bash<|content_invoke_tool_json|>{"name":"bash","args":{"command":"'
+                  + head + row * 1200)
+    elif tools and "FAKE_PY_ARG_LOOP" in user:
+        head = "".join(f"const C{i} = {i * 7 % 13};\\n" for i in range(40))
+        row = '"' + " " * 94 + '",\\n'
+        answer = '<|tool_call_start|>[write(filePath="/tmp/mario.html", content="' + head + row * 3000
     elif tools and "FAKE_ARG_LOOP" in user:
         head = "".join(f"const C{i} = {i * 7 % 13};\n" for i in range(40))
         row = '"' + " " * 94 + '",\n'
