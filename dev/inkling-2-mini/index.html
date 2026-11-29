@@ -1159,6 +1159,15 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#loop-count-and-variable-looping" class="md-nav__link">
+    <span class="md-ellipsis">
+      Loop count and variable looping
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#what-is-not-measured-yet" class="md-nav__link">
     <span class="md-ellipsis">
       What is not measured yet
@@ -1554,6 +1563,15 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#loop-count-and-variable-looping" class="md-nav__link">
+    <span class="md-ellipsis">
+      Loop count and variable looping
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#what-is-not-measured-yet" class="md-nav__link">
     <span class="md-ellipsis">
       What is not measured yet
@@ -1752,6 +1770,103 @@
 </tr>
 </tbody>
 </table>
+<h2 id="loop-count-and-variable-looping">Loop count and variable looping<a class="headerlink" href="#loop-count-and-variable-looping" title="Permanent link">&para;</a></h2>
+<p>Inkling-2-Mini runs its 12 middle layers (<code>core_start: 6</code>, <code>core_end: 18</code>) for 3 passes (<code>num_passes: 3</code>, <code>is_varloop: false</code>), producing 48 logical visits. Training and post-training for <code>Blackfrost-AI/Inkling-2-Mini-Derisked</code> and <code>thinkingmachines/Inkling-2-Mini</code> used 3 passes only. Raising <code>num_passes</code> on those fixed-loop checkpoints is out-of-distribution and does not reliably improve output quality.</p>
+<p>Thinking Machines Lab also published a companion research checkpoint, <a href="https://huggingface.co/thinkingmachines/TML-d24-varloop-research"><code>thinkingmachines/TML-d24-varloop-research</code></a> (<code>is_varloop: true</code>), with the same 1,244-tensor NVFP4 and MXFP8 weight layout. Mid-training sampled 1 to 5 passes in a 1:2:6:2:1 ratio, followed by post-training at 3 passes. Published scores from the <code>TML-d24-varloop-research</code> model card compare standard Inkling-2-Mini (3 passes) against <code>TML-d24-varloop-research</code> at 1 through 5 passes:</p>
+<table>
+<thead>
+<tr>
+<th>benchmark</th>
+<th>Inkling-2-Mini (3p)</th>
+<th>varloop 1p</th>
+<th>varloop 2p</th>
+<th>varloop 3p</th>
+<th>varloop 4p</th>
+<th>varloop 5p</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>SWEBench Verified</td>
+<td>79.2 %</td>
+<td>56.3 %</td>
+<td>76.5 %</td>
+<td>78.7 %</td>
+<td>79.3 %</td>
+<td>79.6 %</td>
+</tr>
+<tr>
+<td>DeepSWE v1.1</td>
+<td>48.2 %</td>
+<td>0.7 %</td>
+<td>28.3 %</td>
+<td>47.4 %</td>
+<td>46.9 %</td>
+<td>48.2 %</td>
+</tr>
+<tr>
+<td>BrowseComp</td>
+<td>76.0 %</td>
+<td>29.4 %</td>
+<td>53.8 %</td>
+<td>65.7 %</td>
+<td>69.4 %</td>
+<td>71.0 %</td>
+</tr>
+<tr>
+<td>GPQA Diamond</td>
+<td>86.6 %</td>
+<td>69.6 %</td>
+<td>79.2 %</td>
+<td>84.2 %</td>
+<td>81.9 %</td>
+<td>83.1 %</td>
+</tr>
+<tr>
+<td>ARC-AGI-1</td>
+<td>90.5 %</td>
+<td>29.5 %</td>
+<td>59.3 %</td>
+<td>71.5 %</td>
+<td>72.6 %</td>
+<td>75.3 %</td>
+</tr>
+<tr>
+<td>ARC-AGI-2</td>
+<td>51.3 %</td>
+<td>0.8 %</td>
+<td>12.2 %</td>
+<td>22.1 %</td>
+<td>20.3 %</td>
+<td>27.1 %</td>
+</tr>
+<tr>
+<td>GraphWalks BFS 1M</td>
+<td>50.0 %</td>
+<td>5.7 %</td>
+<td>39.4 %</td>
+<td>52.1 %</td>
+<td>56.2 %</td>
+<td>57.8 %</td>
+</tr>
+<tr>
+<td>MRCR v2 8-needle (512k to 1M)</td>
+<td>37.7 %</td>
+<td>20.6 %</td>
+<td>49.7 %</td>
+<td>72.3 %</td>
+<td>81.4 %</td>
+<td>79.9 %</td>
+</tr>
+</tbody>
+</table>
+<p>On <code>TML-d24-varloop-research</code>, moving from 3 passes to 4 or 5 passes helps on long-context retrieval (<code>MRCR v2</code>, <code>GraphWalks BFS 1M</code>), while standard Inkling-2-Mini at 3 passes still scores higher on most coding, search, and hard reasoning benchmarks. Thinking Machines Lab marks <code>TML-d24-varloop-research</code> as a research artifact and recommends Inkling-2-Mini (3 passes) for production serving.</p>
+<p>In TandemEngine, the checkpoint layout indexes none of its 1,244 tensors by <code>pass_idx</code> (<code>engine/models/inkling2/names.py</code>). <code>Inkling2Config.visit_schedule()</code> in <code>engine/models/inkling2/config.py</code> builds the logical schedule directly from <code>loop_config["num_passes"]</code> (24, 36, 48, 60, or 72 visits for 1 through 5 passes), and <code>pass_reset</code> in <code>engine/methods/ops/residual_attn_blocks.py</code> resets Block AttnRes back to the saved post-Prelude state on each pass so the fused <code>sm_121a</code> kernels stay within their <code>len(states) &lt;= 12</code> bound. Changing <code>num_passes</code> away from 3 carries three serving trade-offs:</p>
+<ul>
+<li>Drafters: <code>incoai/Inkling-2-Mini-DFlash2</code> and the bundled DSpark drafter (<code>mtp.safetensors</code>) tap visit indices <code>[5, 23, 41, 48]</code> trained for 48 visits (<code>num_passes: 3</code>). Other pass counts cannot reuse those drafters and fall back to plain decode plus lookup.</li>
+<li>Memory: each extra pass adds 12 visits (+2 global attention visits, or +8 KiB per token of global KV: 32 KiB/token at 3 passes, 40 KiB/token at 4 passes, 48 KiB/token at 5 passes), plus 10 sliding-window rings and 12 short-convolution states per lane.</li>
+<li>Throughput and load-time scope: each extra pass adds 25 % more visits over 48 (60 visits at 4 passes, 72 at 5 passes). Because compiled plans, KV pool layer counts, CUDA graphs, and disk cache fingerprints depend on <code>num_passes</code>, changing the loop count is a server load-time configuration choice rather than a per-request switch.</li>
+</ul>
 <h2 id="what-is-not-measured-yet">What is not measured yet<a class="headerlink" href="#what-is-not-measured-yet" title="Permanent link">&para;</a></h2>
 <p>The Setup Guide's <code>parallel</code> weight-card table (<code>tools/parallel_card.py</code> across code, prose, and fixed-seed levels) is not populated yet for Inkling-2-Mini. Long-context decode speed above 128k tokens and <code>tool-eval-bench</code> scores are not measured on this release.</p>
 
