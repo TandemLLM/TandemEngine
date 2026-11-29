@@ -45,7 +45,7 @@ assets:
     - model.safetensors
     to: ${HOME}/models/inkling-2-mini-dflash2
     gb: 0.99
-  source: Public on Hugging Face (no token needed); standalone 5-layer DFlash2 block-diffusion drafter (block size 8), fetched with inkling2-mini-derisked-nvfp4.
+  source: Public on Hugging Face (no token needed); standalone 5-layer DFlash2 block-diffusion drafter (block size 8), fetched with both Inkling-2-Mini profiles.
 - id: qwen3.5-2b
   label: Qwen3.5-2B (the narrator, and Wren)
   path: ${HOME}/.qwen38-spark-engine/models/qwen3.5-2b/config.json
@@ -110,12 +110,12 @@ profiles:
   hf_revision: main
   max_window: 262144
 - id: inkling2-mini-nvfp4
-  label: Native NVFP4 + MXFP8
+  label: Native NVFP4 + MXFP8 (DFlash2)
   format: nvfp4
   bpw: 4.5
   disk_gb: 20.19
-  weights_gib: 18.18
-  drafters_gib: 0.60
+  weights_gib: 17.7
+  drafters_gib: 0.92
   hf_repo: thinkingmachines/Inkling-2-Mini
   hf_private: false
   made_by: {kind: vendor, name: Thinking Machines Lab}
@@ -125,14 +125,11 @@ profiles:
     kl_vs_bf16: 0.0
     top1_pct: 100.0
     ppl: null
-    date: '2026-11-28'
-    source: 'Upstream official checkpoint (thinkingmachines/Inkling-2-Mini); bit-exact self_check (35 cases,
-      first difference None on CUDA sm_121a) with zero re-quantization.'
-  assets_required: []
-  note: 'Served at 262,144 tokens on DGX Spark GB10 with 8 lanes: 18.184 GiB deduplicated weights (pack_cache),
-    26.90 GiB allocated / 28.03 GiB reserved across 8 full-window lanes with kv_pool, paged DSpark KV, and ring TapSink,
-    leaving 85.15 GiB MemAvailable. Plain decode 36.02 tok/s (L=128) / 31.20 tok/s (L=4096) / 30.35 tok/s (L=10358);
-    verify M=8 52.26 ms; prefill 2746.6 tok/s (M=4096) / 2594.2 tok/s (M=10358); deterministic self_check across 262k.'
+    date: '2026-11-29'
+    source: 'Upstream official checkpoint (thinkingmachines/Inkling-2-Mini) paired with incoai/Inkling-2-Mini-DFlash2 drafter; identical 1,244-tensor NVFP4/MXFP8 layout and bit-exact self_check on CUDA sm_121a with zero re-quantization.'
+  assets_required:
+  - inkling2-mini-dflash2
+  note: 'Served at 262,144 tokens on DGX Spark GB10 with 8 lanes using the same SM121a hardware MMA MoE, two-split FlashInfer + ldmatrix chunk prefill attention, graphed joint multi-lane verify, and CUDA-graphed DFlash2 drafting configuration as inkling2-mini-derisked-nvfp4 (17.7 GiB target weights + 0.92 GiB DFlash2 weights; identical 1,244-tensor layout, so prefill and decode throughput match the derisked profile).'
   hf_revision: main
   max_window: 262144
 measurements:

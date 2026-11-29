@@ -116,7 +116,8 @@ def test_the_block_reader_base_takes_nothing():
 def test_the_loop_guard_reads_the_open_calls_name():
     for name, fmt in _formats().items():
         text = fmt.forced_render("write_file", ARGS)
-        opened = text.split("<tool_call>", 1)[1][:40] if "<tool_call>" in text else ""
+        opener = "<tool_call>" if "<tool_call>" in text else (fmt.markers[0] if fmt.markers else "")
+        opened = text.split(opener, 1)[1][:40] if opener and opener in text else ""
         assert fmt.open_call_name(opened) == "write_file", (name, opened)
         assert fmt.open_call_name("") is None
 
@@ -133,8 +134,9 @@ FORCED_BODIES = (
 )
 FORCED_PIN = {"pythonic": "2ab9f22930de2d8ea1480e14d0c2c69b6227b639ced102615f5b55ad5ffd246d",
               "argkey": "ec15c9eb244d3c285fa16f20c64f4c979f581ec2a244672b2c3a2bd19a592492",
+              "channel_json": "80417c22aca74f29bc1b267eba0b2702945400b728b14ceee23bd4b0b0ffeb90",
               "xml": "52fcdc8c06cf05fde77f36a271af53d8296f6a82499cb7b5de0b4e10069cd8ea"}
-VOCAB_PIN = "7337e27bc882782fc16940104e0ad03c7c39a495c1915a2b2f13d264c894ece3"
+VOCAB_PIN = "aea7f441240dfd5eac86dabb3ff722cb46115524b0615d214edf4d70bc656427"
 
 
 class _TagTok:
@@ -212,7 +214,7 @@ def test_a_form_with_its_own_calls_joins_a_document():
     from server import compat
     from server.api.toolformats import argkey
     fmts = _formats()
-    assert {n for n, f in fmts.items() if f.joins_documents} == {"xml", "argkey"}, fmts
+    assert {n for n, f in fmts.items() if f.joins_documents} == {"xml", "argkey", "channel_json"}, fmts
     body = {"messages": [], "tools": TOOLS, "response_format": {"type": "json_object"}}
     try:
         compat.answer_constraint(body, True, fmt="pythonic")

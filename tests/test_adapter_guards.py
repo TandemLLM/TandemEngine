@@ -272,7 +272,7 @@ GOLDEN_FP4 = {
     # Updated for SM121a hardware MMA kernels (v24 chunk prefill: two-split FlashInfer HND global prefix + ldmatrix/async
     # tail/SWA with fused gate, zero-copy sconv+norm+add, 1-pass MsgGate+RMSNorm, direct slot-major pass_reset, async
     # MXFP8 MoE prefill scales, and FP8/NVFP4 dense prefill knob), batch-keyed packed DFlash2 graphs, and channel_json.
-    "inkling2": "6935fb70a05be36d9b363656847add687e7ac8332e5754ac296792ad1790bfbc",
+    "inkling2": "12ef563e97fd00fdea369ad87962ece9815fe510e8dfa596dda422a9f95cc802",
 }
 #: adapters the refactor may move once (the coordinator's OK, 2026-10-22): Flint's knobs leave the shared
 #: table and its kernels take the generic launch option

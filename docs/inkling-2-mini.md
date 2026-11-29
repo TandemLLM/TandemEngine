@@ -13,7 +13,7 @@ Thinking Machines Lab's Inkling-2-Mini has 26.4B physical parameters across 24 l
 | MLP | 128 routed experts per layer, top-8 per token, softcapped SwiGLU; native NVFP4 on layers 0..19 and MXFP8 on layers 20..23 |
 | KV state per token | 32,768 bytes on the 8 global visits; sliding-window rings and convolution states are fixed per lane |
 | context | 262,144 tokens across all 8 lanes on the shared KV pool |
-| drafters | standalone 5-layer DFlash2 block-diffusion drafter (`incoai/Inkling-2-Mini-DFlash2`, block size 8) on the default profile, or the bundled 3-layer DSpark + RNN-Markov drafter (`mtp.safetensors`) |
+| drafters | standalone 5-layer DFlash2 block-diffusion drafter (`incoai/Inkling-2-Mini-DFlash2`, block size 8) on both profiles, with fallback to the bundled 3-layer DSpark + RNN-Markov drafter (`mtp.safetensors`) |
 | images | bundled 23-layer BF16 vision tower (`engine/models/inkling2/vision.py`), encoded in fp32 with TF32 off |
 
 *Inkling-2-Mini as the engine runs it (`engine/models/inkling2`).*
@@ -27,9 +27,9 @@ Both profiles load public Hugging Face checkpoints directly with no re-quantizat
 | profile | repository | download | weights at load | drafter |
 |-|-|-|-|-|
 | `inkling2-mini-derisked-nvfp4` (default) | `Blackfrost-AI/Inkling-2-Mini-Derisked` | 20.19 GB + 0.99 GB drafter | 17.7 GiB | DFlash2 (`incoai/Inkling-2-Mini-DFlash2`) + lookup |
-| `inkling2-mini-nvfp4` | `thinkingmachines/Inkling-2-Mini` | 20.19 GB | 18.18 GiB | bundled DSpark (`mtp.safetensors`) + lookup |
+| `inkling2-mini-nvfp4` | `thinkingmachines/Inkling-2-Mini` | 20.19 GB + 0.99 GB drafter | 17.7 GiB | DFlash2 (`incoai/Inkling-2-Mini-DFlash2`) + lookup |
 
-`inkling2-mini-derisked-nvfp4` is the default profile for Inkling-2-Mini. Both `ops/use-profile.sh inkling2-mini-derisked-nvfp4` and the Setup Guide fetch the `inkling2-mini-dflash2` asset (`config.json` and `model.safetensors`, 0.99 GB) into `~/models/inkling-2-mini-dflash2` automatically and skip files already on disk.
+`inkling2-mini-derisked-nvfp4` is the default profile for Inkling-2-Mini, and `inkling2-mini-nvfp4` runs the upstream checkpoint with the exact same SM121a kernel flags and DFlash2 drafter. Both `ops/use-profile.sh` and the Setup Guide fetch the `inkling2-mini-dflash2` asset (`config.json` and `model.safetensors`, 0.99 GB) into `~/models/inkling-2-mini-dflash2` automatically and skip files already on disk. The two checkpoints share the same 1,244-tensor NVFP4 and MXFP8 layout, so prefill and decode throughput match across both profiles (only DFlash2 acceptance can shift slightly on prompts where the derisked weights differ).
 
 ## Kernels and serving
 
@@ -45,7 +45,7 @@ Tool calls use the model's `channel_json` format (`<|message_model|><tool><|cont
 
 ## Memory
 
-On one DGX Spark (121.63 GiB `MemTotal`), `inkling2-mini-derisked-nvfp4` loads 17.7 GiB of target weights and 0.92 GiB of DFlash2 weights across 8 full-window 262,144-token lanes on the shared KV pool (`MEM_CEILING_GIB=64`, `MEM_PEAK_GIB=72`, `QSE_MEM_NEED_GIB=48`). The `inkling2-mini-nvfp4` profile loads 18.18 GiB of deduplicated weights and 0.60 GiB of DSpark weights, reserving 28.03 GiB across 8 lanes (`MEM_CEILING_GIB=34`, `MEM_PEAK_GIB=38`). Each token of global KV cache takes 32 KiB, or 8.0 GiB for a full 262,144-token conversation.
+On one DGX Spark (121.63 GiB `MemTotal`), both `inkling2-mini-derisked-nvfp4` and `inkling2-mini-nvfp4` load 17.7 GiB of target weights and 0.92 GiB of DFlash2 weights across 8 full-window 262,144-token lanes on the shared KV pool (`MEM_CEILING_GIB=64`, `MEM_PEAK_GIB=72`, `QSE_MEM_NEED_GIB=48`). Each token of global KV cache takes 32 KiB, or 8.0 GiB for a full 262,144-token conversation.
 
 ## Speed
 

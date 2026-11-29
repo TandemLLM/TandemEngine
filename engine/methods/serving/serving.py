@@ -463,22 +463,17 @@ class JointServing(Serving):
             s, block, parents, start = items[0]
             return [s.forward_tree(block, parents, start)]
         order = sorted(range(len(items)), key=lambda idx: id(items[idx][0].st))
-        if order != list(range(len(items))):
-            res_s = JointServing.forward_tree_multi([items[idx] for idx in order])
-            out_u = [None] * len(items)
-            for pos_i, orig_i in enumerate(order):
-                out_u[orig_i] = res_s[pos_i]
-            return out_u
-        rt = items[0][0].fn
-        if any(s.fn is not rt for s, _, _, _ in items) or len({id(s.st) for s, _, _, _ in items}) != len(items):
+        ordered = [items[idx] for idx in order]
+        rt = ordered[0][0].fn
+        if any(s.fn is not rt for s, _, _, _ in ordered) or len({id(s.st) for s, _, _, _ in ordered}) != len(ordered):
             raise ValueError("a joint pass takes lanes of one runtime, each on its own state")
         jobs, keys, orig_ms = [], [], []
-        for s, block, parents, start in items:
+        for s, block, parents, start in ordered:
             toks = s._block_at(block, start)
             jobs.append((toks, [int(p) for p in parents], s.st))
             keys.append(s._key(len(toks)) or len(toks))
             orig_ms.append(len(toks))
-        if getattr(rt, "_joint_graphs", False) and all(s.gc is not None for s, _, _, _ in items):
+        if getattr(rt, "_joint_graphs", False) and all(s.gc is not None for s, _, _, _ in ordered):
             from engine.methods import busy as busy_mod
             from engine.methods.passes import graphs as G
             jgc = getattr(rt, "_joint_gc", None)
@@ -487,9 +482,9 @@ class JointServing(Serving):
             jseen = rt.__dict__.setdefault("_joint_seen", {})
             k_max = max(orig_ms)
             # Pad short tail-drain lanes to k_max with dummy root-child leaves so every pass stays on uniform CUDA graphs!
-            if any(m != k_max for m in orig_ms) and k_max * len(items) <= int(rt.model.block_rows):
+            if any(m != k_max for m in orig_ms) and k_max * len(ordered) <= int(rt.model.block_rows):
                 padded_jobs, padded_keys = [], []
-                for (s, _, _, _), (toks, pars, st) in zip(items, jobs):
+                for (s, _, _, _), (toks, pars, st) in zip(ordered, jobs):
                     pad = k_max - len(toks)
                     if pad > 0:
                         toks = toks + [toks[0]] * pad
@@ -530,10 +525,10 @@ class JointServing(Serving):
             rbs = [p.rb for p in parts]
         else:
             rbs = rt.verify_multi(jobs, keys=keys)
-        out = []
-        for (s, _, _, _), orig_m, rb in zip(items, orig_ms, rbs):
+        out = [None] * len(items)
+        for orig_i, (s, _, _, _), orig_m, rb in zip(order, ordered, orig_ms, rbs):
             s.captured = False
-            out.append(s._verified(rb, orig_m))
+            out[orig_i] = s._verified(rb, orig_m)
         return out
 
     @staticmethod

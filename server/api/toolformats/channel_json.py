@@ -240,15 +240,29 @@ class ChannelJsonFormat(ToolFormat):
             fn = t.get("function") if isinstance(t, dict) else None
             if isinstance(fn, dict) and isinstance(fn.get("name"), str):
                 by_name[fn["name"]] = fn.get("parameters") or {}
-        calls = []
+        calls, typed = [], {}
+        open_rx = grammar.literal(MSG_OPEN)
+        invoke_rx = grammar.literal(INVOKE_TAG)
+        close_rx = grammar.literal(MSG_CLOSE)
         for name in allowed:
             schema = by_name.get(name, {})
-            args_rx = grammar.schema_regex(schema) if isinstance(schema, dict) and schema.get("properties") else r"\{[^}]*\}"
+            props = schema.get("properties") if isinstance(schema, dict) else None
+            if isinstance(props, dict):
+                for k, ps in props.items():
+                    if not isinstance(ps, dict):
+                        continue
+                    t = ps.get("type")
+                    if "enum" in ps and all(isinstance(v, str) for v in ps["enum"]):
+                        continue
+                    if t == "string" or not (t or "enum" in ps or "anyOf" in ps or "oneOf" in ps or "const" in ps):
+                        continue
+                    typed.setdefault(name, set()).add(k)
+            args_rx = grammar.schema_regex(schema) if isinstance(schema, dict) and props else r"\{[^}]*\}"
             payload = (rf'\{{{ws}"name"{ws}:{ws}"{grammar.literal(name)}"{ws},'
                        rf'{ws}"args"{ws}:{ws}{args_rx}{ws}\}}')
-            calls.append(f"{re.escape(MSG_OPEN)}{grammar.literal(name)}{re.escape(INVOKE_TAG)}{payload}{re.escape(MSG_CLOSE)}")
+            calls.append(f"{open_rx}{grammar.literal(name)}{invoke_rx}{payload}{close_rx}")
         one = "(?:" + "|".join(calls) + ")"
-        return (f"{ws}(?:{one}{ws})+" if many else f"{ws}{one}{ws}"), {}
+        return (f"{ws}(?:{one}{ws})+" if many else f"{ws}{one}{ws}"), typed
 
 
 FORMAT = register(ChannelJsonFormat())

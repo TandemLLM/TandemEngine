@@ -309,10 +309,11 @@ def test_every_capture_in_the_engine_and_the_server_holds_the_lock():
     # SPD-249 (T1): Flash-Next's packed MTP draft graph (engine/models/flashnext/engine.py `_pack_capture`)
     assert sorted(found) == ["engine/drafters/draft_graph.py", "engine/drafters/draft_graph.py",
                              "engine/drafters/lilicorr.py", "engine/drafters/lilicorr.py",
-                             "engine/generative/qwen35.py"] + [
+                             "engine/generative/qwen35.py", "engine/methods/passes/graphs.py"] + [
                              "engine/models/flashnext/engine.py"] * 6 + ["engine/models/flint/engine.py"] * 4 + [
                              # Hy4-flash: row pass + joint verify pass (engine.py) and lone + packed DFly2 draft (dfly.py)
                              "engine/models/hy4_flash/dfly.py"] * 2 + ["engine/models/hy4_flash/engine.py"] * 2 + [
+                             "engine/models/inkling2/dflash2_head.py"] + [
                              "engine/models/lfm2_moe/engine.py"] * 4 + [
                              "engine/models/nemotron_h/engine.py"] * 4 + [
                              "engine/models/qwen3_5/joint_graphs.py", "engine/verify_graph.py"], found

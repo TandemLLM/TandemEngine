@@ -108,6 +108,8 @@ def test_the_plan_is_run_fuseds_order(monkeypatch):
     model = HD.describe(eng)
     plans = {r: P.compile(model, r) for r in ("row", "block")}
     monkeypatch.setattr(E.Hy4FlashEngine, "fused", property(lambda self: True))
+    monkeypatch.setattr(E.Hy4FlashEngine, "_ms", property(lambda self: False))
+    monkeypatch.setattr(eng, "kernels", True)
     sink, cap = [None], {}
     _recorded(monkeypatch, eng, sink)
     run_fused = eng._run_fused

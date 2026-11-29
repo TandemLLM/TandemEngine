@@ -4011,6 +4011,10 @@ def _force_close(eng, drafter, think, ctx, pos, device, pen=None, pstop=None, sa
             pen.apply_single(lg[0, -1])
         if think is not None:
             think.observe(closing)
+            if act is None or act.kind not in (ext_mod.CONTINUE_HIDDEN, ext_mod.REGENERATE_CALL):
+                think.inside, think.done = False, True
+                if think.t_closed is None:
+                    think.t_closed = time.perf_counter()
         if lpr is not None:
             lpr.forced(shown)
         if pstop is not None and pstop.observe(shown):

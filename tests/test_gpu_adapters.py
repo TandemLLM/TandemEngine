@@ -247,6 +247,8 @@ ALLOWED = {
     "tools/hy4_dfly2_quant.py": "offline HF quantization helper for DFly2-B6 on RTX PRO 6000",
     # a stub nvidia-smi that plays a GB10 for the release gate's install check
     "tools/release_gate_setup.sh": "a stub nvidia-smi, not a choice",
+    # CPU trace test shim defaulting to GB10 for recorded-launch tests
+    "engine/methods/passes/trace.py": "test-only CPU trace shim defaulting to GB10",
 }
 SCAN = ("engine", "tools", "server", "ops", "bench")          # ENG-413 WP14: TandemApp's is its own
 

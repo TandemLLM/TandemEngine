@@ -92,6 +92,16 @@
    "MEM_PEAK_GIB": "92",
    "QSE_ENGINE_ALLOC_CONF": "<unset>"
   },
+  "inkling2-mini-derisked-nvfp4": {
+   "MEM_CEILING_GIB": "64",
+   "MEM_PEAK_GIB": "72",
+   "QSE_ENGINE_ALLOC_CONF": "expandable_segments:True"
+  },
+  "inkling2-mini-nvfp4": {
+   "MEM_CEILING_GIB": "64",
+   "MEM_PEAK_GIB": "72",
+   "QSE_ENGINE_ALLOC_CONF": "expandable_segments:True"
+  },
   "lfm25-bf16": {
    "MEM_CEILING_GIB": "52",
    "MEM_PEAK_GIB": "55",
