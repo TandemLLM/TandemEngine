@@ -19,6 +19,10 @@ icon: null
 links:
 - label: Model card
   url: https://huggingface.co/thinkingmachines/Inkling-2-Mini
+- label: Derisked NVFP4 + MXFP8
+  url: https://huggingface.co/Blackfrost-AI/Inkling-2-Mini-Derisked
+- label: DFlash2 drafter
+  url: https://huggingface.co/incoai/Inkling-2-Mini-DFlash2
 devices:
 - id: dgx-spark
   label: NVIDIA DGX Spark (128 GB unified memory)
@@ -26,6 +30,22 @@ devices:
   reserved_gib: 10.0
   note: The GPU and CPU share unified memory. MemTotal reads 121.6 GiB of 128 GB.
 assets:
+- id: inkling2-mini-dflash2
+  label: Inkling-2-Mini DFlash2 draft model
+  path: ${HOME}/models/inkling-2-mini-dflash2/model.safetensors
+  also:
+  - ${HOME}/models/inkling-2-mini-dflash2/config.json
+  fetchable: true
+  protected: false
+  hf_repo: incoai/Inkling-2-Mini-DFlash2
+  fetch:
+  - repo: incoai/Inkling-2-Mini-DFlash2
+    files:
+    - config.json
+    - model.safetensors
+    to: ${HOME}/models/inkling-2-mini-dflash2
+    gb: 0.99
+  source: Public on Hugging Face (no token needed); standalone 5-layer DFlash2 block-diffusion drafter (block size 8), fetched with inkling2-mini-derisked-nvfp4.
 - id: qwen3.5-2b
   label: Qwen3.5-2B (the narrator, and Wren)
   path: ${HOME}/.qwen38-spark-engine/models/qwen3.5-2b/config.json
@@ -65,6 +85,30 @@ assets:
     gb: 2.35
   source: Public on Hugging Face; downloads the three classifiers when Laya is on.
 profiles:
+- id: inkling2-mini-derisked-nvfp4
+  label: Derisked NVFP4 + MXFP8 (DFlash2)
+  format: nvfp4
+  bpw: 4.5
+  disk_gb: 20.19
+  weights_gib: 17.7
+  drafters_gib: 0.92
+  hf_repo: Blackfrost-AI/Inkling-2-Mini-Derisked
+  hf_private: false
+  made_by: {kind: vendor, name: Blackfrost-AI}
+  recommended: true
+  badges:
+  - recommended
+  quality:
+    kl_vs_bf16: 0.0
+    top1_pct: 100.0
+    ppl: null
+    date: '2026-11-29'
+    source: 'Native NVFP4 (L0..19) + MXFP8 (L20..23) checkpoint paired with incoai/Inkling-2-Mini-DFlash2 drafter; bit-exact self_check across M=1..96 (99 cases, first difference None) on CUDA sm_121a.'
+  assets_required:
+  - inkling2-mini-dflash2
+  note: 'Served at 262,144 tokens on DGX Spark GB10 with 8 lanes, SM121a hardware MMA MoE, two-split FlashInfer + ldmatrix chunk prefill attention, graphed joint multi-lane verify, and batch-keyed CUDA-graphed DFlash2 drafting. Served HTTP prefill (X-Tandem raw, cache_prompt false): 6,028 tok/s (4k, 0.71 s), 6,561 tok/s (8k, 1.28 s), 6,354 tok/s (16k, 2.63 s), 6,052 tok/s (32k, 5.47 s), 5,480 tok/s (64k, 12.02 s), 4,585 tok/s (128k, 28.18 s). Served DFlash2 prose decode (temp 0.7, top_k 20, thinking on): 74.0 tok/s (x1), 103.0 tok/s (x2, 53.2/stream), 137.4 tok/s (x4, 36.1/stream), 200.6 tok/s (x8, 26.5/stream).'
+  hf_revision: main
+  max_window: 262144
 - id: inkling2-mini-nvfp4
   label: Native NVFP4 + MXFP8
   format: nvfp4
@@ -75,9 +119,8 @@ profiles:
   hf_repo: thinkingmachines/Inkling-2-Mini
   hf_private: false
   made_by: {kind: vendor, name: Thinking Machines Lab}
-  recommended: true
-  badges:
-  - recommended
+  recommended: false
+  badges: []
   quality:
     kl_vs_bf16: 0.0
     top1_pct: 100.0
@@ -92,33 +135,11 @@ profiles:
     verify M=8 52.26 ms; prefill 2746.6 tok/s (M=4096) / 2594.2 tok/s (M=10358); deterministic self_check across 262k.'
   hf_revision: main
   max_window: 262144
-- id: inkling2-mini-derisked-nvfp4
-  label: Derisked NVFP4 + MXFP8 (DFlash2)
-  format: nvfp4
-  bpw: 4.5
-  disk_gb: 19.0
-  weights_gib: 17.7
-  drafters_gib: 0.92
-  hf_repo: Blackfrost-AI/Inkling-2-Mini-Derisked
-  hf_private: false
-  made_by: {kind: vendor, name: Blackfrost-AI}
-  recommended: false
-  badges: []
-  quality:
-    kl_vs_bf16: 0.0
-    top1_pct: 100.0
-    ppl: null
-    date: '2026-11-29'
-    source: 'Native NVFP4 (L0..19) + MXFP8 (L20..23) checkpoint paired with incoai/Inkling-2-Mini-DFlash2 drafter; bit-exact self_check across M=1..96 (99 cases, first difference None) on CUDA sm_121a.'
-  assets_required: []
-  note: 'Served at 262,144 tokens on DGX Spark GB10 with 8 lanes, SM121a fused-quant hardware MMA MoE, fused RelPosBias FlashAttention2, graphed joint multi-lane verify, and batch-keyed CUDA-graphed DFlash2 drafting. Measured prefill: 4,546 tok/s (4k, 0.91 s), 4,756 tok/s (8k, 1.73 s), 4,558 tok/s (16k, 3.60 s), 4,259 tok/s (32k, 7.70 s), 3,950 tok/s (64k, 16.60 s), 3,308 tok/s (128k, 39.63 s). Measured DFlash2 prose decode (temp=0.7, top_k=20, thinking on): 74.0 tok/s (x1), 103.0 tok/s (x2, 53.2/stream), 137.4 tok/s (x4, 36.1/stream), 200.6 tok/s (x8, 26.5/stream).'
-  hf_revision: main
-  max_window: 262144
 measurements:
-  build: 0.17.3
-  date: '2026-11-28'
-  method: 'Not measured in the legacy full-suite benchmark matrix yet; per-kernel, self_check, memory, and decode/prefill
-    measurements recorded in profile note.'
+  build: 0.18.0
+  date: '2026-11-29'
+  method: 'Not measured in the legacy full-suite benchmark matrix yet; per-kernel, self_check, memory, and served decode/prefill
+    measurements recorded in profile notes and docs/inkling-2-mini.md.'
   source: not measured
   rows: []
 memory:

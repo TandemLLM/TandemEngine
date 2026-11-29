@@ -327,7 +327,9 @@ def test_every_pack_names_its_maker():
     turboderp's Flash-Next packs are a community author's; the weights' repository is hf_repo except
     Bolt's IQ2, whose weights are NVIDIA's GGUF repository"""
     kinds = {"0xBakeer": ("ours", "0xBakeer"), "nvidia": ("vendor", "NVIDIA"), "LiquidAI": ("vendor", "LiquidAI"),
-             "turboderp": ("community", "turboderp"), "RecursiveSI": ("vendor", "Recursive")}
+             "turboderp": ("community", "turboderp"), "RecursiveSI": ("vendor", "Recursive"),
+             "thinkingmachines": ("vendor", "Thinking Machines Lab"),
+             "Blackfrost-AI": ("vendor", "Blackfrost-AI")}
     seen = set()
     for m in registry.load_all()[0].values():
         for p in m["profiles"]:
@@ -611,7 +613,7 @@ def test_the_mock_copy():
 
 # the 27B and, for the models step's second tile and a pack's largest window, Flash-Next (OPS-97); the
 # NemotronH tables for the measured table's unit tests (not served by the mock)
-MOCKED = ("qwen3.8-27b", "qwen3.8-flash-next", "lfm2.5-24b-a2b") + NEMOTRON_TABLES
+MOCKED = ("qwen3.8-27b", "qwen3.8-flash-next", "lfm2.5-24b-a2b") + NEMOTRON_TABLES + ("inkling-2-mini",)
 
 
 def _mock_copy(mid: str) -> str:

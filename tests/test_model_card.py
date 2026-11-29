@@ -103,6 +103,18 @@ def test_the_hy4_flash_card_reads_images_with_the_tower_loaded():
     return "both Hy4-flash packs: vision with the tower, false without"
 
 
+def test_the_inkling2_mini_card_reads_images_with_the_tower_loaded():
+    """Inkling-2-Mini checkpoints bundle the 23-layer ViT; `/v1/models` reports `vision: true`
+    when `--vision on` loaded the tower and `false` when `--vision off` skipped it."""
+    for pack in ("inkling2-mini-derisked-nvfp4", "inkling2-mini-nvfp4"):
+        c = model_card.card(_facts(pack=pack))
+        assert c["model"] == "inkling-2-mini" and c["label"] == "Inkling-2-Mini", c
+        assert c["capabilities"]["vision"] is True and c["capabilities"]["tools"] is True, c
+        assert c["capabilities"]["parallel_tool_calls"] is True and c["capabilities"]["structured"] is True, c
+        assert model_card.card(_facts(pack=pack, vision=False))["capabilities"]["vision"] is False
+    return "both Inkling-2-Mini packs: vision with the tower, false without"
+
+
 def test_every_weight_profile_has_its_card():
     """OPS-224: the Flint profiles served without a card.json, so `/v1/models` said no thinking and
     the identity note named the default model. Every weight profile (ops/profiles/<name>.env) is

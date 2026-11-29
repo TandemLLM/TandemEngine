@@ -49,6 +49,7 @@ TandemEngine is an inference engine, and we measure its speed on raw `/v1/comple
 | [ornith.md](ornith.md) | Ornith-1.5-122B: the model, its pack, drafting, serving, the e4m3 KV cache, what is not measured |
 | [flint.md](flint.md) | Recursive's Flint: the model, its EXL3 and BF16 profiles, reasoning and tools, the lookup at long context, how the engine runs it |
 | [hy4-flash.md](hy4-flash.md) | Tencent's Hy4-flash: the model, its two EXL3 packs, the limits (one chat at a time, the window, prompt speed, the caches, the chat template), speed, what is not measured |
+| [inkling-2-mini.md](inkling-2-mini.md) | Thinking Machines Lab's Inkling-2-Mini: the looped MoE architecture, its NVFP4+MXFP8 profiles, DFlash2 drafting, SM121a kernels, channel_json tool calls, speed, what is not measured |
 
 ## Reference
 
