@@ -521,6 +521,21 @@ def test_11_bare_engine_channel_json_and_pythonic_arg_loops_stop_cleanly():
         assert got["finish"] == "stop", (fmt_name, got["finish"])
 
 
+def test_12_streaming_without_tools_or_tool_choice_none_does_not_crash():
+    """Regression: when `parse_calls` is False (`tools=[]` on raw mode or `tool_choice='none'`),
+    `tbuf` is None; `TextLoopGuard`'s open-call guard must tolerate `tbuf is None` without
+    raising AttributeError in `_open_call_len` / `_open_call_text`."""
+    assert app._open_call_len(None) is None
+    assert app._open_call_text(None) is None
+    serve(mode="raw")
+    got_no_tools = ask("hello plain chat", stream=True, tools=[], max_tokens=64)
+    assert got_no_tools["finish"] in ("stop", "length"), got_no_tools
+    assert "open_text" not in got_no_tools["raw"] and got_no_tools["content"].strip(), got_no_tools
+    got_none = ask("hello no tools", stream=True, tool_choice="none", max_tokens=64)
+    assert got_none["finish"] in ("stop", "length"), got_none
+    assert "open_text" not in got_none["raw"] and got_none["content"].strip(), got_none
+
+
 if __name__ == "__main__":
     passed = 0
     for name, fn in sorted(globals().items()):

@@ -4216,7 +4216,7 @@ def _sp2_block(sup, think, ctx, start: int, n_out: int, new: list, eos, max_new:
 
 def _open_call_len(tbuf, pyc=None) -> int | None:
     """O(1) character length of the open tool-call block across `ToolCallBuffer` and any `stream_rewriter`."""
-    blk = tbuf.open_text()
+    blk = tbuf.open_text() if tbuf is not None else None
     if blk is not None:
         return len(blk)
     if pyc is not None:
@@ -4230,7 +4230,7 @@ def _open_call_len(tbuf, pyc=None) -> int | None:
 
 def _open_call_text(tbuf, pyc=None) -> str | None:
     """Open tool-call text across `ToolCallBuffer` and any `stream_rewriter` (`channel_json` / `pythonic`)."""
-    blk = tbuf.open_text()
+    blk = tbuf.open_text() if tbuf is not None else None
     if blk is not None:
         return blk
     if pyc is not None and hasattr(pyc, "open_text"):
