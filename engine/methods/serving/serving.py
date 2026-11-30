@@ -509,12 +509,10 @@ class JointServing(Serving):
                 if gk in jgc.graphs:
                     jgc.graphs[gk] = jgc.graphs.pop(gk)
                 elif len(jgc.graphs) >= 64:
-                    old_k = next(iter(jgc.graphs))
-                    old_g = jgc.graphs.pop(old_k)
-                    try:
-                        old_g.reset()
-                    except Exception:  # noqa: BLE001
-                        pass
+                    from engine import capture_lock
+                    with capture_lock.GUARD:
+                        jgc.drop()
+                        capture_lock.graphs_reset()
                 rt.rows(parts, graphs=jgc)
                 busy_mod.busy()
                 rt._sync()

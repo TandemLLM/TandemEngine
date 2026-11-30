@@ -6151,8 +6151,8 @@
 
         int mr0 = m0 + r0;
         int mr1 = m0 + r1;
-        int qp0 = (mr0 < M) ? POS[mr0] : 0;
-        int qp1 = (mr1 < M) ? POS[mr1] : 0;
+        int qp0 = (mr0 < M) ? POS[mr0] : -1;
+        int qp1 = (mr1 < M) ? POS[mr1] : -1;
         int min_qp = POS[m0];
         int max_qp = POS[(m0 + 63 < M) ? (m0 + 63) : (M - 1)];
 
@@ -6289,10 +6289,12 @@
                     int kvp1 = kvp0 + 1;
                     int d00 = qp0 - kvp0, d01 = qp0 - kvp1;
                     int d10 = qp1 - kvp0, d11 = qp1 - kvp1;
-                    if (d00 >= 0 && d00 < rel_extent) sc[ni][0] += __bfloat162float(smBias[r0][d00 - d_base]);
-                    if (d01 >= 0 && d01 < rel_extent) sc[ni][1] += __bfloat162float(smBias[r0][d01 - d_base]);
-                    if (d10 >= 0 && d10 < rel_extent) sc[ni][2] += __bfloat162float(smBias[r1][d10 - d_base]);
-                    if (d11 >= 0 && d11 < rel_extent) sc[ni][3] += __bfloat162float(smBias[r1][d11 - d_base]);
+                    int b00 = d00 - d_base, b01 = d01 - d_base;
+                    int b10 = d10 - d_base, b11 = d11 - d_base;
+                    if (mr0 < M && d00 >= 0 && d00 < rel_extent && (unsigned)b00 < 144u) sc[ni][0] += __bfloat162float(smBias[r0][b00]);
+                    if (mr0 < M && d01 >= 0 && d01 < rel_extent && (unsigned)b01 < 144u) sc[ni][1] += __bfloat162float(smBias[r0][b01]);
+                    if (mr1 < M && d10 >= 0 && d10 < rel_extent && (unsigned)b10 < 144u) sc[ni][2] += __bfloat162float(smBias[r1][b10]);
+                    if (mr1 < M && d11 >= 0 && d11 < rel_extent && (unsigned)b11 < 144u) sc[ni][3] += __bfloat162float(smBias[r1][b11]);
                 }
             }
 
@@ -6312,10 +6314,10 @@
                 int kvp1 = kvp0 + 1;
                 int d00 = qp0 - kvp0, d01 = qp0 - kvp1;
                 int d10 = qp1 - kvp0, d11 = qp1 - kvp1;
-                bool ok00 = (j0 + c0 < j_hi) && (d00 >= 0) && (window == 0 || d00 < window);
-                bool ok01 = (j0 + c1 < j_hi) && (d01 >= 0) && (window == 0 || d01 < window);
-                bool ok10 = (j0 + c0 < j_hi) && (d10 >= 0) && (window == 0 || d10 < window);
-                bool ok11 = (j0 + c1 < j_hi) && (d11 >= 0) && (window == 0 || d11 < window);
+                bool ok00 = (mr0 < M) && (j0 + c0 < j_hi) && (d00 >= 0) && (window == 0 || d00 < window);
+                bool ok01 = (mr0 < M) && (j0 + c1 < j_hi) && (d01 >= 0) && (window == 0 || d01 < window);
+                bool ok10 = (mr1 < M) && (j0 + c0 < j_hi) && (d10 >= 0) && (window == 0 || d10 < window);
+                bool ok11 = (mr1 < M) && (j0 + c1 < j_hi) && (d11 >= 0) && (window == 0 || d11 < window);
                 sc[ni][0] = ok00 ? sc[ni][0] : -1e38f;
                 sc[ni][1] = ok01 ? sc[ni][1] : -1e38f;
                 sc[ni][2] = ok10 ? sc[ni][2] : -1e38f;

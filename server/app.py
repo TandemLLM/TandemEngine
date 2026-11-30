@@ -915,6 +915,20 @@ def _marks_of(tok):
         return None
 
 
+def _configure_end_align(al, tok) -> None:
+    """Bind template turn marks, tool format, assistant terminator, and think delimiters onto `EndAlign`."""
+    al.marks = _marks_of(tok)
+    al.tool_format = _tool_format()
+    fn_end = getattr(tok, "assistant_end_id", None)
+    if callable(fn_end):
+        al.assistant_end = fn_end()
+    fn_think = getattr(tok, "think_marks", None)
+    if callable(fn_think):
+        got = fn_think()
+        if got:
+            al.think_open_mark, al.think_end_mark = got
+
+
 def _conv_marks():
     global _CONV_MARKS
     if _CONV_MARKS is None:
@@ -3245,9 +3259,13 @@ def _generate_stream(prompt: torch.Tensor, max_new: int, eos: set[int], think=No
             probe.prefilled(eng, drafter, len(ctx), where.get("start", 0))
         _burst_prefilled()
         if where.get("why"):
+            why = where["why"]
+            if where.get("kind") == "session" and reused > 0 and "nothing of this chat was cached" in why:
+                why = f"the chat resumed from its session cache at {reused:,} of {len(ctx):,} tokens"
+                where["why"] = why
             # SRV-546: a long re-read is never silent (positions only, never text)
             print(f"[cache] re-read {forwarded:,} of {len(ctx):,} tokens (resumed at {reused:,}, "
-                  f"{where.get('kind') or 'cold'}): {where['why']}", flush=True)
+                  f"{where.get('kind') or 'cold'}): {why}", flush=True)
         if mm is not None:
             mm.release()
         # a conversation read back from the NVMe for this request (engine/spill.py) is `spill`
@@ -4337,7 +4355,9 @@ def _outcome(sup, calls: list, ids: list, in_think: bool, finish: str) -> None:
     elif calls:
         outcome = "tool_call"
     else:
-        text = STATE["tok"].decode(ids, skip_special_tokens=True)
+        tok = STATE["tok"]
+        text = (tok.make_detokenizer(skip_special_tokens=True, in_think=in_think).flush(ids)
+                if hasattr(tok, "make_detokenizer") else tok.decode(ids, skip_special_tokens=True))
         outcome = "text" if _reasoning_head(text, in_think)[1].strip() else "empty"
     sup.done(outcome, {"calls": calls, "finish": finish})
 
@@ -8221,7 +8241,7 @@ def _vision_context(ids: list[int], images: list, eng, on_encode=None) -> tuple:
                            on_encode=on_encode)
 
 
-def _mm_prompt(prompt: torch.Tensor, images: list, rec=None):
+def _mm_prompt(prompt: torch.Tensor, images: list, rec=None, quiet: bool = False):
     """The prompt with each image's one placeholder expanded to its rows, and the
     request's `MMContext`. `rec.encoding` is the live view's "encoding image i of n"."""
     def on_encode(i, n):
@@ -8232,7 +8252,7 @@ def _mm_prompt(prompt: torch.Tensor, images: list, rec=None):
     # SRV-546: what `_mm_collapse` and `_mm_text_pos` read of the expansion
     mm.n_text = int(prompt.numel())
     mm.placeholder = int(STATE["vision"].cfg.image_token_id)
-    if STATE.get("verbose"):
+    if STATE.get("verbose") and not quiet:
         grids = ",".join("x".join(str(g) for g in im.grid) for im in images)
         print(f"[vision] {len(images)} image(s) grids={grids} rows={mm.image_tokens} "
               f"delta={mm.delta} sources={','.join(im.source for im in images)}", flush=True)
@@ -8327,7 +8347,7 @@ def _mm_end_replay(res, text: torch.Tensor, prompt: torch.Tensor, mm, images: li
     if new_text is None:
         return prompt, mm, [], 0, 0
     t = torch.tensor(new_text, dtype=text.dtype, device=text.device)
-    prompt2, mm2 = _mm_prompt(t, images, rec)
+    prompt2, mm2 = _mm_prompt(t, images, rec, quiet=True)
     STATE["mm_end_why"] = "the rebuilt prompt's rows are not the replay's"
     if list(mm2.key_ids) != out:
         return prompt, mm, [], 0, 0         # never serve rows the replay did not ask for
@@ -12276,9 +12296,35 @@ class Handler(BaseHTTPRequestHandler):
                         source = open_source(sampler.for_choice(ci), think, pstop, lpr, None)
                     earlier = tuple(d["ids"] for d in done)
                     ids = []
+                    ns_tloop = None
+                    ns_tguard = (argloop_mod.TextLoopGuard()
+                                 if chat and STATE.get("argloop", "on") != "off" else None)
+                    ns_det = (tok.make_detokenizer(skip_special_tokens=True, in_think=in_think)
+                              if ns_tguard is not None and hasattr(tok, "make_detokenizer")
+                              else (Detokenizer(lambda seq: tok.decode(seq, skip_special_tokens=True))
+                                    if ns_tguard is not None else None))
+                    ns_off_mode = bool(client.off) and not in_think
+                    ns_split = (Reasoning(fmt, in_think=in_think, boundary=fmt_boundary,
+                                          self_open=_spec().reasoning.opens_itself or ns_off_mode)
+                                if ns_tguard is not None else None)
                     try:
                         for t in source:
                             ids.append(t)
+                            if ns_tguard is not None:
+                                piece = ns_det.push(ids)
+                                if piece:
+                                    for field, seg in ns_split.push(piece):
+                                        if field == "content" and not ns_split.in_think:
+                                            ns_tguard.push(seg)
+                                if not ns_split.in_think:
+                                    tv = ns_tguard.tick()
+                                    if tv is not None:
+                                        act_tl = STATE.get("argloop", "on") == "on"
+                                        print(f"[textloop] {cid} {'stopped' if act_tl else 'would stop'}: "
+                                              + " ".join(f"{k}={x}" for k, x in tv.as_dict().items()), flush=True)
+                                        if act_tl:
+                                            ns_tloop = tv
+                                            break
                     except ClientGone:
                         settle(ids, "abandoned", more=earlier, prefill=not ci)
                         _log_request(cid, n_prompt, len(ids), "abandoned", t_req, stream=False,
@@ -12312,7 +12358,7 @@ class Handler(BaseHTTPRequestHandler):
                         shadow_svc.end_turn(shadow_key, ids)       # SR1
                     text = (tok.make_detokenizer(skip_special_tokens=True, in_think=in_think).flush(ids)
                             if hasattr(tok, "make_detokenizer") else tok.decode(ids, skip_special_tokens=True))
-                    if pstop is not None and pstop.hit:
+                    if (pstop is not None and pstop.hit) or ns_tloop is not None:
                         finish = "stop"
                     else:
                         finish = "stop" if (ids and ids[-1] in eos) else (
@@ -12362,7 +12408,7 @@ class Handler(BaseHTTPRequestHandler):
                         text = head + answer
                         if calls and finish == "stop":
                             finish = "tool_calls"
-                    if pstop is not None and pstop.hit:
+                    if (pstop is not None and pstop.hit) or ns_tloop is not None:
                         text += GUARD_MARKER
                     if sup is not None and sup.gave_up and last_choice:
                         # GIVE_UP: one visible sentence from the policy, finish stop
@@ -12372,6 +12418,8 @@ class Handler(BaseHTTPRequestHandler):
                     settle(ids, finish, calls=len(calls) + sum(len(d["calls"]) for d in done),
                            more=earlier, prefill=not ci)
                     rec.stop_detail = _stop_detail(finish, ids, eos, cut, pstop)
+                    if ns_tloop is not None:
+                        rec.stop_detail = "text_loop"
                     if calls:
                         rec.tool_names = (rec.tool_names or []) + [
                             c["function"]["name"] for c in calls]
@@ -12508,6 +12556,10 @@ class Handler(BaseHTTPRequestHandler):
                 context_chars=argloop_mod.longest_message_chars(body.get("messages")))
                 if tbuf is not None and STATE.get("argloop", "on") != "off" else None)
             aloop = None                         # its verdict, once it fired
+            # Visible-answer repetition guard (outside <think> and outside open tool calls)
+            tguard = (argloop_mod.TextLoopGuard()
+                      if chat and STATE.get("argloop", "on") != "off" else None)
+            tloop = None
             # BUG 1. The prompt ended inside `<think>`, so the opening tag is already spent and the
             # model will only ever write the closing one. Put it back as the start of `content`.
             # NOT ahead of the loop. `source` is a generator and the prefill runs inside
@@ -12594,6 +12646,8 @@ class Handler(BaseHTTPRequestHandler):
                                     continue
                             if voice is not None:
                                 voice.content(out_piece)       # v3: a plan in the answer
+                            if tguard is not None and not split.in_think:
+                                tguard.push(out_piece)
                             put(_chunk(cid, model, created, {"content": out_piece},
                                        **(lp_take() if lpr is not None else NO_LP)))
                         deltas = tbuf.drain_deltas()
@@ -12614,6 +12668,8 @@ class Handler(BaseHTTPRequestHandler):
                                 continue
                         if voice is not None and key == "content":
                             voice.content(piece)                # v3: a plan in the answer
+                        if tguard is not None and key == "content" and not split.in_think:
+                            tguard.push(piece)
                         put(_chunk(cid, model, created, {key: piece},
                                    **(lp_take() if lpr is not None else NO_LP)))
                     else:
@@ -12813,6 +12869,15 @@ class Handler(BaseHTTPRequestHandler):
                         if v is not None and _argloop_fired(v, tbuf, sup, rec, cid, pyc=pyc):
                             aloop, finish, cut = v, "stop", True
                             break
+                    if tguard is not None and not split.in_think and _open_call_len(tbuf, pyc) is None:
+                        tv = tguard.tick()
+                        if tv is not None:
+                            act_tl = STATE.get("argloop", "on") == "on"
+                            print(f"[textloop] {cid} {'stopped' if act_tl else 'would stop'}: "
+                                  + " ".join(f"{k}={x}" for k, x in tv.as_dict().items()), flush=True)
+                            if act_tl:
+                                tloop, finish, cut = tv, "stop", True
+                                break
                     if thoughts is not None:
                         thoughts.token(ids, split.in_think)    # N2: between two of Qwen's rounds
                     if voice is not None:
@@ -12914,7 +12979,7 @@ class Handler(BaseHTTPRequestHandler):
                     put(_chunk(cid, model, created, {"content": "\n\n" + aloop.text})
                         if chat else _text_chunk(cid, model, created, aloop.text))
                     w.flush()
-                if pstop is not None and pstop.hit:
+                if (pstop is not None and pstop.hit) or tloop is not None:
                     send([("content", GUARD_MARKER)])
                 send(split.finish())
                 if amask is not None:
@@ -12982,6 +13047,8 @@ class Handler(BaseHTTPRequestHandler):
             rec.stop_detail = _stop_detail(finish, ids, eos, stopper.hit, pstop)
             if aloop is not None:
                 rec.stop_detail = "tool_arg_loop"
+            elif tloop is not None:
+                rec.stop_detail = "text_loop"
             if isinstance(failed, kvpool.PoolFull):
                 rec.stop_detail = "memory_full"            # SRV-709
             elif isinstance(failed, EngineRestarting):
@@ -14760,7 +14827,7 @@ def _load_caches(a, eng, tok, drafter, rcache) -> dict:
                 reasoning=(_S.get("END_ALIGN_REASONING") or "on").strip().lower() != "off",
                 moved=(_S.get("END_ALIGN_MOVED") or "on").strip().lower() != "off",
                 calls=(_S.get("END_ALIGN_CALLS") or "on").strip().lower() != "off")
-            STATE["end_align"].marks = _marks_of(tok)       # FX16: the moved-block pass
+            _configure_end_align(STATE["end_align"], tok)   # FX16 + non-XML tool calls & channel tags
         # SRV-546: the guest stash's buffers while no guest's rows wait in them, before anything
         # that holds a conversation (live 10:14:34: the end anchor went for 0.31 GB, then 1.27 GB
         # of idle stash, and the next turn read the chat again)
@@ -15264,7 +15331,7 @@ def _build_side_slots(a, cfg, w, tok, hooks: dict | None = None) -> None:
                 reasoning=(_S.get("END_ALIGN_REASONING") or "on").strip().lower() != "off",
                 moved=(_S.get("END_ALIGN_MOVED") or "on").strip().lower() != "off",
                 calls=(_S.get("END_ALIGN_CALLS") or "on").strip().lower() != "off"))
-            values["end_align"].marks = _marks_of(tok)
+            _configure_end_align(values["end_align"], tok)
         slot = slots_mod.Slot(i, L, values=values)
         slots.append(slot)
         slots_mod.bind(slot)

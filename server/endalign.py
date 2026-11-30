@@ -138,6 +138,12 @@ class EndAlign:
         # the chat template's marks (`<|im_start|>`, the ids of `user`, `<|im_end|>`), for the
         # third pass; None (the server sets them) leaves it out
         self.marks: tuple | None = None
+        # Optional non-default assistant terminator, tool format, and channel-tagged think delimiters
+        # (populated from the loaded tokenizer / ServeSpec by server/app.py).
+        self.assistant_end: int | None = None
+        self.tool_format = None
+        self.think_open_mark: bytes | None = None
+        self.think_end_mark: bytes | None = None
         self._for = None             # the end anchor (the `ResidentPrefix.end` dict) of `_regions`
         # (start, end, the position of the region's first `</think>` or -1): rows positions
         self._regions: list[tuple[int, int, int]] = []
@@ -150,6 +156,7 @@ class EndAlign:
         # rows end, copy start), for a partial alignment (`_partial`); and the rows line the last
         # `replay` served a partial alignment up to (None: a whole one, or none)
         self._segs: list[tuple[int, int, int]] = []
+        self._exact_end: bool = False
         self.last_partial: int | None = None
         # the rows ranges the last `replay` served that the client's copy left out (SRV-233)
         self.last_omitted: list[tuple[int, int]] = []
@@ -171,6 +178,11 @@ class EndAlign:
         for p in range(a, min(b, len(rows))):
             if tb(rows[p]) == THINK_END:
                 return p
+        if (self.think_open_mark is not None and self.think_end_mark is not None
+                and a > 0 and tb(rows[a - 1]) == self.think_open_mark):
+            for p in range(a, min(b, len(rows))):
+                if tb(rows[p]) == self.think_end_mark:
+                    return p
         return -1
 
     def replay(self, res, ids: list[int]) -> tuple[list[int], list, int]:
@@ -225,12 +237,21 @@ class EndAlign:
         the owner's run. `(ids, tokens aligned below the line, the line)` or None when no anchor
         beats the plain shared head's."""
         anchors = sorted(getattr(res, "anchors", None) or {})
-        if not anchors or not self._segs:
+        if not anchors or (not self._segs and not self._exact_end):
             return None
         e = int(res.end["at"])
         rows = res.tokens
         c = _common(copy, rows[:e])
         plain = max((b for b in anchors if b <= c), default=0)
+        if self._exact_end:
+            # continue_final_message matched every zone right up to `e` with zero tokens after `e`:
+            # `end_offer` requires len(served) > e, so serve `rows[:e]` and let prefill resume at
+            # the highest grid anchor `< e` instead of falling back below an earlier hidden span.
+            x = max((b for b in anchors if plain < b < e), default=0)
+            if x:
+                self.stats["partial"] += 1
+                self.stats["partial_tokens"] += e - c
+                return rows[:e], max(0, e - c), x
         best = None
         for i, a, j in self._segs:
             for x in anchors:
@@ -294,6 +315,10 @@ class EndAlign:
         probe = EndAlign(self.tbytes, on=True, reasoning=self.reasoning, moved=self.moved,
                          calls=self.calls)
         probe.marks = self.marks
+        probe.assistant_end = self.assistant_end
+        probe.tool_format = self.tool_format
+        probe.think_open_mark = self.think_open_mark
+        probe.think_end_mark = self.think_end_mark
         probe.adopt(rows, regions or [])
         return probe._align(rows, list(copy)) is not None
 
@@ -329,6 +354,7 @@ class EndAlign:
         refused = self.stats["refused"]
         self.last_omitted, self.last_moved, self.last_refusal = [], [], None
         self._segs = []
+        self._exact_end = False
         got = self._walk(res, copy, False, segs=self._segs)
         thinks = self.reasoning and any(r[2] > r[0] for r in self.regions(res))
         if got is None and thinks:
@@ -547,6 +573,8 @@ class EndAlign:
             while i < e and j < len(copy) and copy[j] != rows[i] and not _bare(tb(copy[j])):
                 j += 1
         if len(copy) - j <= e - i or copy[j:j + e - i] != rows[i:e]:
+            if len(copy) - j == e - i and copy[j:j + e - i] == rows[i:e]:
+                self._exact_end = True
             if segs is not None:
                 segs.append((i, i + _common(copy[j:], rows[i:e]), j))
             return self._refuse("tail", c, e, at=i)
@@ -559,31 +587,39 @@ class EndAlign:
         """SRV-679: a generation whose tool calls the copy re-rendered in more than whitespace (a
         boolean the parser typed and the template wrote back as `True`, a number as `1.0`, an
         object's keys sorted by `tojson`, its characters escaped). Where the copy's text of the
-        generation -- up to its `<|im_end|>` -- holds the same calls as the rows' (each the same
+        generation -- up to its turn end -- holds the same calls as the rows' (each the same
         name and the same arguments once every value is read as JSON) and the same text around
         them up to whitespace, the rows' tokens are served for it: the model reads its calls as
         it wrote them, which is also what the template's copy means. The copy's position after
         the generation, or None (no marks, no call in it, anything else different)."""
-        if not self.calls or self.marks is None:
+        if not self.calls:
             return None
-        im_end = self.marks[2]
-        if b < e and rows[b] != im_end:
+        end_tok = self.assistant_end if self.assistant_end is not None else (
+            self.marks[2] if self.marks is not None else None)
+        if end_tok is None:
+            return None
+        b_has_end = b > a and rows[b - 1] == end_tok
+        if not b_has_end and b < e and rows[b] != end_tok:
             return None
         try:
-            k = copy.index(im_end, j)
+            k = copy.index(end_tok, j)
         except ValueError:
             return None
         tb = self.tbytes
-        mine = b"".join(tb(rows[p]) for p in range(a, b) if p not in hid)
-        theirs = b"".join(tb(t) for t in copy[j:k])
-        if b"<tool_call>" not in mine:
+        r_end = b - 1 if b_has_end else b
+        mine_s = b"".join(tb(rows[p]) for p in range(a, r_end) if p not in hid).decode("utf-8", "replace")
+        theirs_s = b"".join(tb(t) for t in copy[j:k]).decode("utf-8", "replace")
+        if self.tool_format is not None:
+            mine_s = self.tool_format.rewrite(mine_s, eos=True)
+            theirs_s = self.tool_format.rewrite(theirs_s, eos=True)
+        if "<tool_call>" not in mine_s:
             return None
-        got = same_calls(mine.decode("utf-8", "replace"), theirs.decode("utf-8", "replace"))
+        got = same_calls(mine_s, theirs_s)
         if not got:
             return None
         self.stats["aligned_calls"] += 1
         self.stats["calls_tokens"] += b - a
-        return k
+        return (k + 1) if b_has_end else k
 
     def report(self) -> dict:
         return {"on": self.on, "reasoning": self.reasoning, "calls": self.calls, **self.stats}

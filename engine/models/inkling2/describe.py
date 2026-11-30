@@ -582,6 +582,43 @@ class Inkling2HeadOp(Op):
                     scalars=dict(step.scalars), lanes="each", subs=(step,))
 
 
+def _is_cuda_capturing(dev: torch.device) -> bool:
+    if dev.type != "cuda":
+        return False
+    fn = getattr(torch.cuda, "is_current_stream_capturing", None)
+    return bool(fn()) if fn is not None else False
+
+
+def _get_multi_desc(owner, cache_attr: str, pinned_attr: str, dkey: tuple, dev: torch.device,
+                    builder, max_eager: int = 1024) -> dict:
+    """Return a cached GPU pointer-table descriptor, pinning any descriptor captured into a CUDA graph.
+
+    Captured CUDA graphs bake the raw device addresses of descriptor tensors, so evicting them from a
+    bounded cache allows the caching allocator to overwrite their storage while live graphs still read
+    them (Xid 13 on replay). Descriptors observed during stream capture stay pinned permanently.
+    """
+    pinned = owner.__dict__.setdefault(pinned_attr, {})
+    desc = pinned.get(dkey)
+    if desc is not None:
+        return desc
+    cache = owner.__dict__.setdefault(cache_attr, {})
+    desc = cache.get(dkey)
+    if desc is not None:
+        if _is_cuda_capturing(dev):
+            pinned[dkey] = cache.pop(dkey)
+        else:
+            cache[dkey] = cache.pop(dkey)
+        return desc
+    desc = builder()
+    if _is_cuda_capturing(dev):
+        pinned[dkey] = desc
+    else:
+        while len(cache) >= max_eager:
+            cache.pop(next(iter(cache)))
+        cache[dkey] = desc
+    return desc
+
+
 class Inkling2AttnOp(Op):
     """Stateful Inkling 2 causal/sliding attention with SConv, L2Clip, LogScale, RelPosBias, Sinks & Gate."""
     name = "inkling2.attn"
@@ -1016,11 +1053,11 @@ class Inkling2AttnOp(Op):
                     sconv_static_multi_cuda,
                     sconv_static_multi_kv_norm_cuda,
                 )
-                cache = self.__dict__.setdefault("_multi_attn_cache", {})
                 if self.window is not None:
                     dkey = tuple(
                         (
                             p.M,
+                            p.state[self.k_name].stride(0),
                             p.state[self.ks_sec].data_ptr(), p.rb["scratch"][self.ks_sc].data_ptr(),
                             p.state[self.vs_sec].data_ptr(), p.rb["scratch"][self.vs_sc].data_ptr(),
                             p.state[self.k_name].data_ptr(), p.state[self.v_name].data_ptr(),
@@ -1035,6 +1072,7 @@ class Inkling2AttnOp(Op):
                     dkey = tuple(
                         (
                             p.M,
+                            p.state[self.k_name].stride(0),
                             p.state[self.ks_sec].data_ptr(), p.rb["scratch"][self.ks_sc].data_ptr(),
                             p.state[self.vs_sec].data_ptr(), p.rb["scratch"][self.vs_sc].data_ptr(),
                             p.state[self.k_name].data_ptr(), p.state[self.v_name].data_ptr(),
@@ -1044,9 +1082,9 @@ class Inkling2AttnOp(Op):
                         )
                         for p in parts
                     )
-                desc = cache.get(dkey)
-                if desc is None:
-                    dev = q_all.device
+                dev = q_all.device
+
+                def _build_attn_desc():
                     lane_of_row_l, local_row_l, row_base_l, m_offs_l = [], [], [], [0]
                     acc_m = 0
                     for bi, p in enumerate(parts):
@@ -1056,36 +1094,73 @@ class Inkling2AttnOp(Op):
                             row_base_l.append(acc_m)
                         acc_m += p.M
                         m_offs_l.append(acc_m)
-                    i64 = lambda vals: torch.tensor(vals, dtype=torch.int64, device=dev)
-                    i32 = lambda vals: torch.tensor(vals, dtype=torch.int32, device=dev)
-                    desc = {
+                    lane_m_l = [p.M for p in parts]
+                    slab32 = torch.tensor(
+                        lane_of_row_l + local_row_l + row_base_l + lane_m_l + m_offs_l,
+                        dtype=torch.int32, device=dev,
+                    )
+                    m_tot = acc_m
+                    o1 = m_tot
+                    o2 = o1 + m_tot
+                    o3 = o2 + m_tot
+                    o4 = o3 + n_parts
+                    kb_ptrs = (
+                        [p.rb["scratch"][self.bk_name].data_ptr() for p in parts]
+                        if self.window is not None
+                        else [p.state[self.k_name].data_ptr() for p in parts]
+                    )
+                    vb_ptrs = (
+                        [p.rb["scratch"][self.bv_name].data_ptr() for p in parts]
+                        if self.window is not None
+                        else [p.state[self.v_name].data_ptr() for p in parts]
+                    )
+                    slab64 = torch.tensor([
+                        [p.state[self.ks_sec].data_ptr() for p in parts],
+                        [p.rb["scratch"][self.ks_sc].data_ptr() for p in parts],
+                        [p.state[self.vs_sec].data_ptr() for p in parts],
+                        [p.rb["scratch"][self.vs_sc].data_ptr() for p in parts],
+                        [p.state[self.k_name].data_ptr() for p in parts],
+                        [p.state[self.v_name].data_ptr() for p in parts],
+                        [p.state[self.k_name].stride(0) for p in parts],
+                        kb_ptrs,
+                        vb_ptrs,
+                        [p.d["csrc"].data_ptr() for p in parts],
+                        [p.d["slot"].data_ptr() for p in parts],
+                        [p.d["pos"].data_ptr() for p in parts],
+                        [p.d["ctl"].data_ptr() for p in parts],
+                        [p.d["anc"].data_ptr() for p in parts],
+                        [p.state[self.as_sec].data_ptr() for p in parts],
+                        [p.rb["scratch"][self.as_sc].data_ptr() for p in parts],
+                    ], dtype=torch.int64, device=dev)
+                    return {
                         "B": n_parts,
-                        "max_m": max(p.M for p in parts),
-                        "lane_of_row": i32(lane_of_row_l),
-                        "local_row": i32(local_row_l),
-                        "row_base": i32(row_base_l),
-                        "lane_m": i32([p.M for p in parts]),
-                        "m_offs": i32(m_offs_l),
-                        "ks_sec": i64([p.state[self.ks_sec].data_ptr() for p in parts]),
-                        "ks_sc": i64([p.rb["scratch"][self.ks_sc].data_ptr() for p in parts]),
-                        "vs_sec": i64([p.state[self.vs_sec].data_ptr() for p in parts]),
-                        "vs_sc": i64([p.rb["scratch"][self.vs_sc].data_ptr() for p in parts]),
-                        "kc": i64([p.state[self.k_name].data_ptr() for p in parts]),
-                        "vc": i64([p.state[self.v_name].data_ptr() for p in parts]),
-                        "k_stride_h": i64([p.state[self.k_name].stride(0) for p in parts]),
-                        "kb": i64([p.rb["scratch"][self.bk_name].data_ptr() for p in parts]) if self.window is not None else i64([p.state[self.k_name].data_ptr() for p in parts]),
-                        "vb": i64([p.rb["scratch"][self.bv_name].data_ptr() for p in parts]) if self.window is not None else i64([p.state[self.v_name].data_ptr() for p in parts]),
-                        "csrc": i64([p.d["csrc"].data_ptr() for p in parts]),
-                        "slot": i64([p.d["slot"].data_ptr() for p in parts]),
-                        "pos": i64([p.d["pos"].data_ptr() for p in parts]),
-                        "ctl": i64([p.d["ctl"].data_ptr() for p in parts]),
-                        "anc": i64([p.d["anc"].data_ptr() for p in parts]),
-                        "as_sec": i64([p.state[self.as_sec].data_ptr() for p in parts]),
-                        "as_sc": i64([p.rb["scratch"][self.as_sc].data_ptr() for p in parts]),
+                        "max_m": max(lane_m_l),
+                        "_slab32": slab32,
+                        "_slab64": slab64,
+                        "lane_of_row": slab32[0:o1],
+                        "local_row": slab32[o1:o2],
+                        "row_base": slab32[o2:o3],
+                        "lane_m": slab32[o3:o4],
+                        "m_offs": slab32[o4:],
+                        "ks_sec": slab64[0],
+                        "ks_sc": slab64[1],
+                        "vs_sec": slab64[2],
+                        "vs_sc": slab64[3],
+                        "kc": slab64[4],
+                        "vc": slab64[5],
+                        "k_stride_h": slab64[6],
+                        "kb": slab64[7],
+                        "vb": slab64[8],
+                        "csrc": slab64[9],
+                        "slot": slab64[10],
+                        "pos": slab64[11],
+                        "ctl": slab64[12],
+                        "anc": slab64[13],
+                        "as_sec": slab64[14],
+                        "as_sc": slab64[15],
                     }
-                    if len(cache) >= 128:
-                        cache.pop(next(iter(cache)))
-                    cache[dkey] = desc
+
+                desc = _get_multi_desc(self, "_multi_attn_cache", "_multi_attn_pinned", dkey, dev, _build_attn_desc)
 
                 p0 = parts[0]
                 if self.window is not None:
@@ -1588,7 +1663,6 @@ class Inkling2MoEOp(Op):
             ):
                 from tools.k_sm121_mma import is_sm12x_cuda, sconv_static_multi_cuda
                 if is_sm12x_cuda(moe_y.device) and (len(parts) == 1 or len({p.d["csrc"].stride(0) for p in parts}) == 1):
-                    cache = self.__dict__.setdefault("_multi_moe_cache", {})
                     dkey = tuple(
                         (
                             p.M,
@@ -1598,9 +1672,9 @@ class Inkling2MoEOp(Op):
                         )
                         for p in parts
                     )
-                    desc = cache.get(dkey)
-                    if desc is None:
-                        dev = moe_y.device
+                    dev = moe_y.device
+
+                    def _build_moe_desc():
                         lane_of_row_l, local_row_l, row_base_l = [], [], []
                         acc_m = 0
                         for bi, p in enumerate(parts):
@@ -1609,18 +1683,32 @@ class Inkling2MoEOp(Op):
                                 local_row_l.append(lr)
                                 row_base_l.append(acc_m)
                             acc_m += p.M
-                        desc = {
-                            "sec": torch.tensor([p.state[self.ms_sec].data_ptr() for p in parts], dtype=torch.int64, device=dev),
-                            "sc": torch.tensor([p.rb["scratch"][self.ms_sc].data_ptr() for p in parts], dtype=torch.int64, device=dev),
-                            "csrc": torch.tensor([p.d["csrc"].data_ptr() for p in parts], dtype=torch.int64, device=dev),
-                            "lane_of_row": torch.tensor(lane_of_row_l, dtype=torch.int32, device=dev),
-                            "local_row": torch.tensor(local_row_l, dtype=torch.int32, device=dev),
-                            "row_base": torch.tensor(row_base_l, dtype=torch.int32, device=dev),
-                            "lane_m": torch.tensor([p.M for p in parts], dtype=torch.int32, device=dev),
+                        lane_m_l = [p.M for p in parts]
+                        slab32 = torch.tensor(
+                            lane_of_row_l + local_row_l + row_base_l + lane_m_l,
+                            dtype=torch.int32, device=dev,
+                        )
+                        o1 = acc_m
+                        o2 = o1 + acc_m
+                        o3 = o2 + acc_m
+                        slab64 = torch.tensor([
+                            [p.state[self.ms_sec].data_ptr() for p in parts],
+                            [p.rb["scratch"][self.ms_sc].data_ptr() for p in parts],
+                            [p.d["csrc"].data_ptr() for p in parts],
+                        ], dtype=torch.int64, device=dev)
+                        return {
+                            "_slab32": slab32,
+                            "_slab64": slab64,
+                            "sec": slab64[0],
+                            "sc": slab64[1],
+                            "csrc": slab64[2],
+                            "lane_of_row": slab32[0:o1],
+                            "local_row": slab32[o1:o2],
+                            "row_base": slab32[o2:o3],
+                            "lane_m": slab32[o3:],
                         }
-                        if len(cache) >= 128:
-                            cache.pop(next(iter(cache)))
-                        cache[dkey] = desc
+
+                    desc = _get_multi_desc(self, "_multi_moe_cache", "_multi_moe_pinned", dkey, dev, _build_moe_desc)
                     w_pm = self.post_mlp_conv_w.reshape(-1, self.taps_post)
                     return sconv_static_multi_cuda(
                         moe_y, w_pm, desc["sec"], desc["sc"], desc["csrc"],

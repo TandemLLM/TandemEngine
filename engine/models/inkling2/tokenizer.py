@@ -8,7 +8,9 @@ from server.stream import CLOSE_THINK, OPEN_THINK, REPLACEMENT
 
 THINK_OPEN = "<|message_model|><|content_thinking|>"
 TEXT_OPEN = "<|message_model|><|content_text|>"
+MSG_USER = "<|message_user|>"
 MSG_MODEL = "<|message_model|>"
+MSG_TOOL = "<|message_tool|>"
 CONTENT_THINK = "<|content_thinking|>"
 CONTENT_TEXT = "<|content_text|>"
 INVOKE_TAG = "<|content_invoke_tool_json|>"
@@ -247,7 +249,7 @@ class Inkling2Tokenizer:
         fn = getattr(tok, "convert_tokens_to_ids", None)
         unk = getattr(tok, "unk_token_id", None)
         if not callable(fn):
-            return {"msg": None, "think": None, "text": None, "invoke": None, "end": None, "eos": None}
+            return {"user": None, "tool": None, "msg": None, "think": None, "text": None, "invoke": None, "end": None, "eos": None}
 
         def one(tag: str) -> int | None:
             try:
@@ -259,12 +261,55 @@ class Inkling2Tokenizer:
             return tid
 
         return {
+            "user": one(MSG_USER),
+            "tool": one(MSG_TOOL),
             "msg": one(MSG_MODEL),
             "think": one(CONTENT_THINK),
             "text": one(CONTENT_TEXT),
             "invoke": one(INVOKE_TAG),
             "end": one(END_MSG),
             "eos": one(END_SAMPLE),
+        }
+
+    def template_marks(self):
+        """User-turn marks `(user_open_id, user_role_ids, turn_end_id)` for server `_marks_of`.
+
+        User turns in the chat template are `<|message_user|><|content_text|>...<|end_message|>`.
+        """
+        u = self._channel_ids.get("user")
+        t = self._channel_ids.get("text")
+        e = self._channel_ids.get("end")
+        if u is None or t is None or e is None:
+            return None
+        return (int(u), [int(t)], int(e))
+
+    def assistant_end_id(self) -> int | None:
+        """Assistant turn terminator token id (`<|content_model_end_sampling|>`)."""
+        eos = self._channel_ids.get("eos")
+        return int(eos) if eos is not None else None
+
+    def think_marks(self) -> tuple[bytes, bytes] | None:
+        """Native `(think_open_bytes, think_end_bytes)` for end-anchor reasoning alignment."""
+        if not self._has_channel_ids:
+            return None
+        return (CONTENT_THINK.encode(), END_MSG.encode())
+
+    def conductor_templates(self) -> dict[str, str] | None:
+        """Native channel templates for Conductor SP2/SP3/SP4 prompt splices."""
+        if not self._has_channel_ids or self._channel_ids.get("user") is None:
+            return None
+        tool_open = MSG_TOOL if self._channel_ids.get("tool") is not None else MSG_USER
+        end_turn = END_MSG + (END_SAMPLE if self._channel_ids.get("eos") is not None else "")
+        return {
+            "turn_start": MSG_MODEL,
+            "turn_end": END_MSG,
+            "think_open": THINK_OPEN,
+            "think_off": TEXT_OPEN,
+            "think_close": CLOSE_THINK,
+            "hidden_turn": f"{end_turn}{MSG_USER}{CONTENT_TEXT}{{text}}{END_MSG}{TEXT_OPEN}",
+            "regen_turn": f"{end_turn}{tool_open}{CONTENT_TEXT}{{text}}{END_MSG}{TEXT_OPEN}",
+            "image_tag": "<|content_image|>",
+            "note_turn": f"{MSG_USER}{CONTENT_TEXT}{{text}}{END_MSG}",
         }
 
     def __getattr__(self, name: str):

@@ -462,3 +462,101 @@ def give_up_due(stops: list) -> bool:
             break
         same_tool += 1
     return identical(stops) >= GIVE_UP_IDENTICAL or same_tool >= GIVE_UP_ANY
+
+
+# ------------------------------------------------------------------ visible answer text loop guard
+TEXT_DEFAULTS = {
+    "every": 64,              # tokens between checks in visible answer text
+    "min_tokens": 512,        # no check before visible answer text reaches this many tokens
+    "max_period": 4096,       # periodic: longest repeating unit in characters
+    "probe": 128,             # periodic: tail probe characters
+    "min_repeats": 8,         # periodic (period < long_period): consecutive copies
+    "span_chars": 2048,       # periodic (period < long_period): minimum repeated span in chars
+    "long_period": 256,       # periodic: paragraph-scale unit threshold in chars
+    "long_repeats": 4,        # periodic (period >= long_period): consecutive copies
+    "long_span_chars": 1024,  # periodic (period >= long_period): minimum repeated span in chars
+    "window_chars": 24576,    # rolling tail buffer cap in characters
+    "novelty_tokens": 1024,   # near-verbatim arm: min visible tokens before word-novelty check
+    "novelty_words": 200,     # words per half-window (400 words compared)
+    "novelty_gram": 6,        # word n-gram size
+    "novelty_below": 0.35,    # < 35% new 6-grams in the newer half-window
+    "novelty_ratio": 10.0,    # AND zlib ratio >= 10x over the tail
+}
+
+_WORD_RE = re.compile(r"\S+")
+
+
+def _word_novelty(text: str, half_words: int, gram: int) -> float | None:
+    words = _WORD_RE.findall(text)
+    if len(words) < 2 * half_words or half_words < gram:
+        return None
+    prev = words[-2 * half_words:-half_words]
+    curr = words[-half_words:]
+    seen = {tuple(prev[i:i + gram]) for i in range(len(prev) - gram + 1)}
+    total = len(curr) - gram + 1
+    if total <= 0:
+        return None
+    fresh = sum(1 for i in range(total) if tuple(curr[i:i + gram]) not in seen)
+    return fresh / total
+
+
+def check_text_loop(text: str, tokens: int, cfg: dict | None = None) -> Verdict | None:
+    """Detect verbatim or near-verbatim repetition loops in visible answer text.
+
+    Guards the answer phase outside `<think>` and outside open tool calls so a forced
+    `CLOSE_REASONING` or degenerate generation cannot loop to `max_tokens`.
+    """
+    c = dict(TEXT_DEFAULTS, **(cfg or {}))
+    if not text:
+        return None
+    p, span = periodic_tail(text, c["max_period"], c["probe"])
+    if p:
+        long_ = p >= c["long_period"]
+        reps = c["long_repeats"] if long_ else c["min_repeats"]
+        min_span = c["long_span_chars"] if long_ else c["span_chars"]
+        if span >= reps * p and span >= min_span:
+            at = len(text) - span
+            return Verdict("periodic", tokens, len(text), period=p, repeats=span / p,
+                           span_tokens=int(round(span / 3.5)), piece=text[at:at + PIECE_CHARS],
+                           detail={"tier": "long" if long_ else "short", "scope": "text"})
+    if tokens >= c["novelty_tokens"]:
+        nov = _word_novelty(text, c["novelty_words"], c["novelty_gram"])
+        if nov is not None and nov < c["novelty_below"]:
+            r = ratio(text[-min(len(text), 8192):])
+            if r >= c["novelty_ratio"]:
+                return Verdict("novelty", tokens, len(text), ratio=r,
+                               detail={"novelty": round(nov, 4), "scope": "text"})
+    return None
+
+
+class TextLoopGuard:
+    """Rolling visible-answer repetition guard checked every `every` answer tokens."""
+
+    def __init__(self, cfg: dict | None = None):
+        self.cfg = dict(TEXT_DEFAULTS, **(cfg or {}))
+        self.fired: Verdict | None = None
+        self.checks = 0
+        self._tokens = 0
+        self._next = int(self.cfg["min_tokens"])
+        self._buf = ""
+
+    def push(self, piece: str) -> None:
+        if self.fired is not None or not piece:
+            return
+        self._buf += piece
+        cap = int(self.cfg["window_chars"])
+        if len(self._buf) > cap + 4096:
+            self._buf = self._buf[-cap:]
+
+    def tick(self) -> Verdict | None:
+        if self.fired is not None:
+            return None
+        self._tokens += 1
+        if self._tokens < self._next:
+            return None
+        self._next = self._tokens + int(self.cfg["every"])
+        self.checks += 1
+        v = check_text_loop(self._buf, self._tokens, self.cfg)
+        if v is not None:
+            self.fired = v
+        return v

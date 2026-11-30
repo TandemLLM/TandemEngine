@@ -54,7 +54,7 @@ def _load_sm121_mma_ext():
             os.environ["PATH"] = f"{_d}{os.pathsep}{os.environ.get('PATH', '')}"
     src = nb.source(__file__, "sm121_mma.cu")
     return nb.load(
-        name="tandem_sm121_mma_v24",
+        name=f"tandem_sm121_mma_{nb.tag(src)}",
         cpp_sources="",
         cuda_sources=src,
         extra_cuda_cflags=["-O3", "--use_fast_math", *_gpu.arch_flags("nvfp4_skinny")],
@@ -139,7 +139,13 @@ def _get_fi_nvfp4_pf_ws(dev: torch.device, M: int, N_pairs: int, E: int, H: int,
     cum_sf = ((cum_cap + E * 128 + 127) // 128) * 128
     key = (dev, E, H, I)
     ws = _FI_NVFP4_PF_WS.get(key)
-    if ws is None or ws[0].shape[0] < M or ws[8].shape[0] < cum_cap:
+    if (
+        ws is None
+        or ws[0].shape[0] < M
+        or ws[3].shape[0] < N_pairs
+        or ws[8].shape[0] < cum_cap
+        or ws[9].shape[0] < cum_sf
+    ):
         ws = _FI_NVFP4_PF_WS[key] = (
             torch.empty((M, H // 2), dtype=torch.uint8, device=dev),          # 0: x_q0
             torch.empty((M, H // 16), dtype=torch.uint8, device=dev),         # 1: x_sf0
