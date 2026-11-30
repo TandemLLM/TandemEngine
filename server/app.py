@@ -4240,15 +4240,15 @@ def _open_call_text(tbuf, pyc=None) -> str | None:
 
 def _argloop_fired(v, tbuf, sup, rec, cid: str, pyc=None) -> bool:
     """The loop guard fired on the open call (server/api/argloop.py). True: the generation stops
-    here, the open block is dropped and `v.text` is the sentence the client gets after it; the
-    session's next request carries the hidden note (Supervisor.at_request). A held call never
-    reaches the client. A call that streamed live (the coding profile's tool gate off: nothing is
-    held) has sent its name and part of its arguments: the client keeps a call whose arguments
-    never close, which opencode runs as an `invalid` tool and answers with the parse error, so
-    the model's next step comes at once, with the note. That is what the token limit gave too,
-    63,000 tokens later. False (logged only): `--argloop log`, or no acting monitor."""
+    here, the open block is dropped and `v.text` is the sentence the client gets after it; when a
+    session supervisor is active, the next request carries the hidden note (Supervisor.at_request).
+    A held call never reaches the client. A call that streamed live (bare engine or tool gate off:
+    nothing is held) has sent its name and part of its arguments: the client keeps a call whose
+    arguments never close, which opencode runs as an `invalid` tool and answers with the parse
+    error, so the model's next step comes at once. False (logged only): `--argloop log`, or a
+    shadow supervisor (`sup.mode != "on"`)."""
     name = _tool_format().open_call_name(_open_call_text(tbuf, pyc) or "")
-    act = STATE.get("argloop", "on") == "on" and sup is not None and sup.mode == "on"
+    act = STATE.get("argloop", "on") == "on" and (sup is None or sup.mode == "on")
     v.detail["streamed"] = bool(tbuf.open_streamed)
     print(f"[argloop] {cid} {'stopped' if act else 'would stop'} {name or '?'}: "
           + " ".join(f"{k}={x}" for k, x in v.as_dict().items()), flush=True)
@@ -4259,7 +4259,8 @@ def _argloop_fired(v, tbuf, sup, rec, cid: str, pyc=None) -> bool:
     if pyc is not None and hasattr(pyc, "drop_open"):
         pyc.drop_open()
     v.text = argloop_mod.stop_text(v, name)
-    sup.argloop_stopped(v, name)
+    if sup is not None:
+        sup.argloop_stopped(v, name)
     return True
 
 
@@ -12352,7 +12353,7 @@ class Handler(BaseHTTPRequestHandler):
                                   learn=getattr(rec, "learn_suffix", True), own=bool(me.get("own")),
                                   defer=True, cid=cid, turn=(body, client, left_out, fmt, hid_tail))
                         if rkey is not None and not ci and not (sup is not None and sup.acted) \
-                                and not mem_taken[0]:
+                                and ns_tloop is None and not mem_taken[0]:
                             rcache.put(rkey, ids, prompt_ids)
                     if shadow_key is not None and not ci:
                         shadow_svc.end_turn(shadow_key, ids)       # SR1
@@ -13036,7 +13037,7 @@ class Handler(BaseHTTPRequestHandler):
                                   learn=getattr(rec, "learn_suffix", True), own=bool(me.get("own")),
                                   defer=True, cid=cid, turn=(body, client, left_out, fmt, hid_tail))
                 if rkey is not None and not (sup is not None and sup.acted) and \
-                        not mem_taken[0]:
+                        aloop is None and tloop is None and not mem_taken[0]:
                     rcache.put(rkey, ids, prompt_ids)
             if shadow_key is not None and failed is None:
                 shadow_svc.end_turn(shadow_key, ids)           # SR1

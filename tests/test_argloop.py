@@ -194,16 +194,34 @@ def test_4_a_call_streamed_live_is_stopped_too():
     assert len(rows(mon, task="A1", decision="PROMPT_TAIL_NOTE")) == 1
 
 
-def test_5_without_a_monitor_the_guard_only_logs():
+def test_5_without_a_monitor_the_guard_acts_and_shadow_or_log_only_logs():
+    # SRV-973: on a bare engine (no monitor, default --argloop on), ArgLoopGuard stops runaway
+    # tool arguments cleanly instead of burning through max_tokens.
     serve(mode="raw")
-    got = ask("FAKE_ARG_LOOP write the game", max_tokens=6000)
-    assert got["finish"] == "length", got["finish"]
-    assert "stopped the" not in got["content"]
-    # 2026-10-05: the call streamed live and the token limit cut it; the client keeps the call as it was
-    # sent and gets none of the block's text as content (it came twice until 2026-10-05)
+    got = ask("FAKE_ARG_LOOP write the game", max_tokens=60000)
+    assert got["finish"] == "stop", got["finish"]
     assert list(got["calls"]) == [0] and got["calls"][0]["name"] == "write", got["calls"].keys()
+    assert 1000 < len(got["calls"][0]["args"]) < 6000, len(got["calls"][0]["args"])
+    assert "[TandemLLM stopped the `write` call" in got["content"], got["content"][-300:]
     assert "<tool_call>" not in got["content"] and "LEVEL" not in got["content"], \
         got["content"][:200]
+    n = len(app.STATE["last_ctx"]) - len(app.STATE["tok"].encode_text(""))
+    assert n < 10000, n
+
+    # With --argloop log (or a shadow monitor), the guard only logs and leaves the stream alone.
+    # 2026-10-05: a live call cut by max_tokens keeps the streamed call and never duplicates its
+    # block text as content.
+    for setup_fn in (
+        lambda: (serve(mode="raw"), app.STATE.__setitem__("argloop", "log")),
+        lambda: serve(mode="shadow"),
+    ):
+        setup_fn()
+        got = ask("FAKE_ARG_LOOP write the game", max_tokens=6000)
+        assert got["finish"] == "length", got["finish"]
+        assert "stopped the" not in got["content"]
+        assert list(got["calls"]) == [0] and got["calls"][0]["name"] == "write", got["calls"].keys()
+        assert "<tool_call>" not in got["content"] and "LEVEL" not in got["content"], \
+            got["content"][:200]
 
 
 def test_6_off_and_log():
@@ -477,6 +495,30 @@ def test_11_channel_json_and_pythonic_arg_loops_are_stopped_cleanly():
         notes = rows(mon, task="A1", decision="PROMPT_TAIL_NOTE")
         assert len(notes) == 1, (fmt_name, notes)
         assert "Runtime note: your last tool call was stopped" in ctx_text(), fmt_name
+
+
+def test_11_bare_engine_channel_json_and_pythonic_arg_loops_stop_cleanly():
+    """SRV-973: without a monitor/conductor (`sup is None`), `channel_json` and `pythonic` open
+    tool-call loops still trigger `ArgLoopGuard`, drop their open rewriter buffer, and return
+    `finish="stop"` without leaking raw markup."""
+    from engine.models.adapter import ServeSpec
+
+    cases = (
+        ("channel_json", "FAKE_CHANNEL_ARG_LOOP run chunk 11", "bash",
+         ("<|message_model|>", "<|content_invoke_tool_json|>", "orb.mesh.position.x")),
+        ("pythonic", "FAKE_PY_ARG_LOOP write the game", "write",
+         ("<|tool_call_start|>", "const C0")),
+    )
+    for fmt_name, prompt, want_tool, forbidden in cases:
+        serve(mode="raw")
+        app.STATE["spec"] = ServeSpec(tool_format=fmt_name)
+        got = ask(prompt, max_tokens=60000, system=LONG)
+        assert got["calls"] == {}, (fmt_name, got["calls"])
+        for bad in forbidden:
+            assert bad not in got["content"], (fmt_name, bad, got["content"][:200])
+        assert got["content"].strip().startswith(f"[TandemLLM stopped the `{want_tool}` call"), \
+            (fmt_name, got["content"])
+        assert got["finish"] == "stop", (fmt_name, got["finish"])
 
 
 if __name__ == "__main__":

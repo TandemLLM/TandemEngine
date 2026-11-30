@@ -1063,7 +1063,7 @@
     "test_4_a_call_streamed_live_is_stopped_too": [
      "pair"
     ],
-    "test_5_without_a_monitor_the_guard_only_logs": [
+    "test_5_without_a_monitor_the_guard_acts_and_shadow_or_log_only_logs": [
      "pair"
     ],
     "test_6_off_and_log": [
