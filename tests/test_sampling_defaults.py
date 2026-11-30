@@ -55,6 +55,22 @@ def test_the_27b_card_end_to_end():
     assert (got["top_k"], got["top_p"], got["min_p"], got["source"]) == (20, 0.95, 0.0, "card")
 
 
+def test_card_with_top_k_minus_one_end_to_end():
+    from server.api import loopescape as api_le
+    with tempfile.TemporaryDirectory() as d:
+        with open(os.path.join(d, "generation_config.json"), "w") as f:
+            json.dump({"do_sample": True, "temperature": 0.9, "top_p": 1, "top_k": -1}, f)
+        card_app = le.card_sampling(d)
+        card_api = api_le.card_sampling(d)
+    assert card_app == card_api and card_api is not None
+    assert (card_api["temperature"], card_api["top_p"], card_api["top_k"]) == (0.9, 1.0, 0)
+    got = sd.resolve({"temperature": 0.9, "max_tokens": 8}, {"top_p": None, "top_k": None}, card_api)
+    assert got == {"top_p": 1.0, "top_k": 0, "min_p": 0.0, "source": "card"}
+    # Escape sampling also picks up the normalized card rather than returning None
+    esc = le.sampling_of(card_app, None)
+    assert esc is not None and (esc["temperature"], esc["top_p"], esc["top_k"]) == (0.9, 1.0, 0)
+
+
 if __name__ == "__main__":
     from scriptmode import run
     run(globals())

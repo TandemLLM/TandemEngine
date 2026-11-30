@@ -117,20 +117,69 @@ def test_4_different_calls_with_the_same_result_are_progress():
     assert le.signal(poll + [{"role": "user", "content": "check again"}]) is None
 
 
+def test_4b_multi_tool_cycles_and_volatile_outputs_signal_escape():
+    """SRV-975: period-2 (edit -> bash) and period-3 (grep -> read -> bash) cycles with
+    volatile timestamps/durations trigger loop escape without false positives on progress."""
+    cmd = {"command": "npm test"}
+    msgs2 = [USER] + turn(
+        ("edit", edit("    if line.startswith('>From '):"), "Edit applied."),
+        ("bash", cmd, "FAIL parser.test.ts (2.11s) at 2026-11-30T09:00:01Z pid=101"),
+        ("edit", edit("    if line.startswith('>From'):"), "Edit applied."),
+        ("bash", cmd, "FAIL parser.test.ts (2.43s) at 2026-11-30T09:00:09Z pid=144"),
+    )
+    assert le.signal(msgs2) == {"why": "cycle", "name": "edit -> bash", "count": 2, "period": 2}
+    msgs3 = [USER] + turn(
+        ("grep", {"pattern": "From"}, "parser.py:10"),
+        ("read", READ_A, "10: if line.startswith('>From ')"),
+        ("bash", cmd, "FAIL (1.10s)"),
+        ("grep", {"pattern": "From"}, "parser.py:10"),
+        ("read", READ_A, "10: if line.startswith('>From ')"),
+        ("bash", cmd, "FAIL (1.55s)"),
+    )
+    assert le.signal(msgs3) == {"why": "cycle", "name": "grep -> read -> bash", "count": 2,
+                                "period": 3}
+    # Progress (failure count changes) does not trigger
+    prog = [USER] + turn(
+        ("edit", edit("    if line.startswith('>From '):"), "Edit applied."),
+        ("bash", cmd, "FAIL: 3 failed (2.11s)"),
+        ("edit", edit("    if line.startswith('>From '):"), "Edit applied."),
+        ("bash", cmd, "FAIL: 1 failed (2.43s)"),
+    )
+    assert le.signal(prog) is None
+
+
 def test_the_card_is_read_from_the_checkpoint():
+    from server.api import loopescape as api_le
     d = tempfile.mkdtemp(prefix="card-")
     assert le.card_sampling(d) is None and le.card_sampling(None) is None
+    assert api_le.card_sampling(d) is None and api_le.card_sampling(None) is None
     with open(os.path.join(d, "generation_config.json"), "w") as f:
         json.dump({"do_sample": True, "temperature": 1.0, "top_k": 20, "top_p": 0.95,
                    "eos_token_id": [1, 2]}, f)
     got = le.card_sampling(d)
     assert got == {"temperature": 1.0, "top_p": 0.95, "top_k": 20,
                    "source": os.path.join(d, "generation_config.json")}
+    assert api_le.card_sampling(d) == got
+    # SRV-971: Hugging Face / vLLM cards write top_k: -1 to disable top-k -> normalize to 0
+    with open(os.path.join(d, "generation_config.json"), "w") as f:
+        json.dump({"do_sample": True, "temperature": 0.9, "top_p": 1, "top_k": -1}, f)
+    want_disabled = {"temperature": 0.9, "top_p": 1.0, "top_k": 0,
+                     "source": os.path.join(d, "generation_config.json")}
+    assert le.card_sampling(d) == want_disabled
+    assert api_le.card_sampling(d) == want_disabled
+    for ok_top_k in (0, None):
+        cfg = {"do_sample": True, "temperature": 0.9, "top_p": 1.0}
+        if ok_top_k is not None:
+            cfg["top_k"] = ok_top_k
+        with open(os.path.join(d, "generation_config.json"), "w") as f:
+            json.dump(cfg, f)
+        assert le.card_sampling(d) == want_disabled and api_le.card_sampling(d) == want_disabled
     for bad in ({"do_sample": False, "temperature": 0.7}, {"top_p": 0.9}, {"temperature": 0},
-                {"temperature": "hot"}):
+                {"temperature": "hot"}, {"do_sample": True, "temperature": 0.9, "top_k": -2},
+                {"do_sample": True, "temperature": 0.9, "top_p": 0.0}):
         with open(os.path.join(d, "generation_config.json"), "w") as f:
             json.dump(bad, f)
-        assert le.card_sampling(d) is None, bad
+        assert le.card_sampling(d) is None and api_le.card_sampling(d) is None, bad
     # the escape's sampling: the card's with a fresh seed, else the regenerate's settings
     card = {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "source": "/m/generation_config.json"}
     a, b = le.sampling_of(card, None), le.sampling_of(card, None)

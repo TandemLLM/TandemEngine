@@ -21,7 +21,8 @@ import threading
 
 def card_sampling(model_dir: str | None) -> dict | None:
     """The checkpoint's own sampling (generation_config.json): {temperature, top_p, top_k,
-    source}, or None when the file is missing, says `do_sample: false` or has no temperature."""
+    source}, or None when the file is missing, says `do_sample: false` or has no temperature.
+    Hugging Face / vLLM cards write `top_k: -1` to disable top-k; normalize `-1` to `0`."""
     if not model_dir:
         return None
     path = os.path.join(model_dir, "generation_config.json")
@@ -38,6 +39,8 @@ def card_sampling(model_dir: str | None) -> dict | None:
         k = int(cfg.get("top_k", 0) or 0)
     except (KeyError, TypeError, ValueError):
         return None
+    if k == -1:
+        k = 0
     if not 0.0 < t <= 2.0 or not 0.0 < p <= 1.0 or k < 0:
         return None
     return {"temperature": t, "top_p": p, "top_k": k, "source": path}

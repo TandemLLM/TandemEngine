@@ -252,6 +252,34 @@ def test_4_a_third_identical_call_with_identical_results_is_broken():
         assert "You ran `bash` with these arguments 2 times" in ctx_text()
 
 
+def test_4b_a_third_pass_of_a_multi_tool_cycle_is_broken():
+    """SRV-975: C3 catches a period-2 cycle (edit -> bash -> edit -> bash) with volatile test
+    timings and forces regeneration when the 3rd pass repeats the cycle's opening call."""
+    cyc = []
+    for i, dur in enumerate(("2.10s", "2.48s")):
+        cyc += [
+            {"role": "assistant", "content": "", "tool_calls": [{
+                "id": f"e{i}", "type": "function",
+                "function": {"name": "edit", "arguments": json.dumps({"filePath": "src/a.js"})}}]},
+            {"role": "tool", "tool_call_id": f"e{i}", "content": "Edit applied."},
+            {"role": "assistant", "content": "", "tool_calls": [{
+                "id": f"b{i}", "type": "function",
+                "function": {"name": "bash", "arguments": json.dumps({"command": "npm test"})}}]},
+            {"role": "tool", "tool_call_id": f"b{i}",
+             "content": f"FAIL src/a.test.js ({dur}) at 2026-11-30T10:00:0{i}Z"},
+        ]
+    for stream in (True, False):
+        mon = serve()
+        got = ask(call_json("edit", filePath="src/a.js"), history=cyc, stream=stream)
+        assert list(got["calls"]) == [0], got
+        assert got["calls"][0]["name"] != "edit" or json.loads(got["calls"][0]["args"]) != {
+            "filePath": "src/a.js"}, got
+        act = rows(mon, task="C3", decision="REGENERATE_CALL", mode="act")
+        assert len(act) == 1, mon.journal.events()
+        assert act[0]["reason"] == "repeated_cycle(edit -> bash x3)", act[0]
+        assert "edit -> bash" in act[0]["text"]
+
+
 # ------------------------------------------------------------------ 5: changing results pass
 
 def test_5_repeated_screenshots_with_changing_results_pass():
