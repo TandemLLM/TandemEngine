@@ -96,3 +96,8 @@ def test_cli_exit_codes_for_fail_and_pass():
                         "--eval-domains", "prose"]) == 1
         assert ca.main(["--report", rep_ok, "--router-hist", hist,
                         "--eval-domains", "prose,code,thinking,tool_call"]) == 0
+
+
+if __name__ == "__main__":
+    from scriptmode import run
+    run(globals())
