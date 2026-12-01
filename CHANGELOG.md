@@ -2,6 +2,15 @@
 
 Releases of TandemEngine, TandemLLM's inference engine (TandemLLM up to 0.15.4; TandemApp's releases are in its own repository). Speed numbers are the benchmark row `serve-single-i256-o256-v1` (one request at a time, 256 prompt tokens, 256 generated, thinking off, greedy), mean tok/s with the lookup store off unless noted. [docs/measurement.md](docs/measurement.md) explains the row. Every release produces the same text as the one before it, except where an entry says otherwise.
 
+## 0.18.1, 2026-12-01
+
+### Reliability and tool-call serving
+
+- `server/api/loopescape.py` `card_sampling()` accepts Hugging Face's `top_k: -1` in `generation_config.json` and maps it to `0` (off) instead of rejecting the checkpoint's sampling card (SRV-971). Hy4-flash now exposes its recommended card sampling (`temperature: 0.9`, `top_p: 1.0`, `top_k: 0`) on `/health`, for unnamed-filter defaults, and for loop-escape recovery.
+- `ArgLoopGuard` now protects bare-engine (`X-Tandem: raw` and `--conductor off`) requests whenever tool calling is active, without requiring a session monitor supervisor (SRV-973). Also guards `_open_call_len()` and `_open_call_text()` when `tbuf` is `None` (streaming requests without tools or with `tool_choice: "none"`), preventing an HTTP 500 `AttributeError`.
+- Added `tools/calib_audit.py` and `tests/test_calib_audit.py` to gate MoE EXL3 calibration coverage and affinity-weighted Hessian rank floors (`-mae`) before conversion (ENG-635), paired with the balanced 4-domain Hy4-flash EXL3 3.56 requantization (`0xBakeer/TandemLLM-Hy4-flash-EXL3-3.5`, `-mae 0.25 -mar 600000`, improving held-out perplexity across all five domains and lifting `tool-eval-bench 2.8.0` from `90/100` to `92/100`).
+- Added pair and unit regression tests across `tests/test_sampling_defaults.py`, `tests/test_argloop.py`, `tests/test_loop_escape.py`, `tests/test_toolcheck.py`, and `tests/test_calib_audit.py` (SRV-971, SRV-973, SRV-975, ENG-635).
+
 ## 0.18.0, 2026-11-29
 
 ### Models

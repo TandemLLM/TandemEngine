@@ -57,7 +57,10 @@ set -euo pipefail
 # Pinned versions
 # ---------------------------------------------------------------------------------------------
 
-# The engine release. v0.18.0 adds Thinking Machines Lab's Inkling-2-Mini (looped 26.4B MoE with
+# The engine release. v0.18.1 fixes card sampling normalization for HF top_k=-1 (Hy4-flash),
+# enforces ArgLoopGuard on bare-engine requests without an active supervisor, guards streaming when
+# no tool buffer is active (fixing an HTTP 500 on tool_choice="none" or tool-free streams), and adds
+# tools/calib_audit.py alongside the balanced 4-domain Hy4-flash EXL3 3.56 weights; v0.18.0 adds Thinking Machines Lab's Inkling-2-Mini (looped 26.4B MoE with
 # 48 logical visits, Block AttnRes, 23-layer ViT, and channel_json tool calls) on custom CUDA sm_121a
 # MMA MoE and two-split FlashInfer/ldmatrix chunk prefill kernels with standalone DFlash2 drafting,
 # plus the generic engine/methods ops and passes framework; v0.17.3 adds Hy4-flash's native model.vit vision tower (fp32/TF32-off encode,
@@ -113,7 +116,7 @@ set -euo pipefail
 # engines. The raw path (X-Tandem: raw) decodes as in v0.3.0; v0.2.0-staircut is the StairCut paper's
 # version (merge c111fa7).
 # Any tag, branch or commit of the repository works here (TANDEM_REF=main for the newest code).
-TANDEM_REF="${TANDEM_REF:-v0.18.0}"
+TANDEM_REF="${TANDEM_REF:-v0.18.1}"
 TANDEM_REPO="${TANDEM_REPO:-https://github.com/TandemLLM/TandemEngine.git}"
 
 # The weights. The base checkpoint gives every tensor the NVFP4 overlays do not replace
