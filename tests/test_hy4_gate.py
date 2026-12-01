@@ -83,13 +83,13 @@ def test_a_whole_pass_on_stand_ins():
                         'echo "[hy4] stand-in check: $*"\necho \'{"check": "self_check", "ok": true}\'\n')
             os.chmod(py, 0o755)
             out = os.path.join(d, "out")
-            rc, text = _run(["--uploaded", "--skip-download", "--idle", "2", "--minutes", "90", "--dir", os.path.join(d, "pack"), "--out", out],
+            rc, text = _run(["--uploaded", "--skip-download", "--idle", "3", "--minutes", "90", "--dir", os.path.join(d, "pack"), "--out", out],
                             {"HY4_LIVE": live, "HY4_PY": py, "HY4_GATE_IDLE_MIN": "1", "HY4_GATE_POLL": "1",
                              "HY4_HEALTH": f"http://127.0.0.1:{srv.server_address[1]}/health",
                              "HY4_BOX_LOCK": os.path.join(d, "lock"), "HOLD_LOG": os.path.join(d, "hold.log")}, timeout=120)
             assert rc == 0, text
             log = open(os.path.join(out, "gate.log")).read()
-            for step in ("START tree", "audit: start", "audit: done", "idle: waiting for 2 s", "hold: start (budget 90 min)", "hold: done rc=0; live /health 200"):
+            for step in ("START tree", "audit: start", "audit: done", "idle: waiting for 3 s", "hold: start (budget 90 min)", "hold: done rc=0; live /health 200"):
                 assert step in log, (step, log)
             order = [log.index(s) for s in ("audit: done", "idle: waiting", "hold: start", "hold: done")]
             assert order == sorted(order)

@@ -206,3 +206,6 @@ kernels:
       - tests/gpu/test_hy4_joint_kernels_gpu.py
       - tests/gpu/test_linear_rowinv_gpu.py
       - tests/gpu/test_fn_moe_grouped_pin_gpu.py
+  - paths: ['engine/models/inkling2/**', 'tools/k_sm121_*.py', 'tools/csrc/sm121_*/**']
+    tests:
+      - tests/gpu/test_sm121_rel_sink_chunk_bounds_gpu.py
