@@ -672,3 +672,198 @@ void hy4_prefill_gud_35(torch::Tensor xh, torch::Tensor cnt, torch::Tensor pstar
         (const __half*)xh.data_ptr(), R, H, I, (const int*)cnt.data_ptr(), (const int*)pstart.data_ptr(),
         (const int*)iend.data_ptr(), G, moe_args(tr, kb, su, sv), (__half*)xd.data_ptr(), clim);
 }
+
+// ------------------------------------------------------------------- SPD-374: Fused prefill EXL3 input rotations (0-bit diff)
+// Matches exl3.cu::rot_in_kernel / rot_in_silu_kernel, K_._mul_sigmoid, and fn_moe_combine bit-for-bit.
+
+__global__ void __launch_bounds__(128) hy4_rot_in_multi_kernel(
+        const __nv_bfloat16* __restrict__ X, int ldx,
+        const __half* __restrict__ SUH0, const __half* __restrict__ SUH1, const __half* __restrict__ SUH2,
+        __half* __restrict__ XH0, __half* __restrict__ XH1, __half* __restrict__ XH2, int M, int Kin) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int blk = blockIdx.x * 4 + warp;
+    if (blk * 128 >= Kin) return;
+    const int m = blockIdx.y;
+    const int k = blk * 128 + 4 * lane;
+    const uint2 xr = *reinterpret_cast<const uint2*>(X + (size_t)m * ldx + k);
+    const float x0 = bf_lo(xr.x), x1 = bf_hi(xr.x), x2 = bf_lo(xr.y), x3 = bf_hi(xr.y);
+    auto do_one = [&](const __half* suh, __half* xh) {
+        const uint2 sr = *reinterpret_cast<const uint2*>(suh + k);
+        const __half2 s01 = *reinterpret_cast<const __half2*>(&sr.x), s23 = *reinterpret_cast<const __half2*>(&sr.y);
+        float v0 = x0 * __low2float(s01), v1 = x1 * __high2float(s01);
+        float v2 = x2 * __low2float(s23), v3 = x3 * __high2float(s23);
+        wht128(v0, v1, v2, v3, lane);
+        __half2 o01 = __floats2half2_rn(v0 * RSQRT128, v1 * RSQRT128);
+        __half2 o23 = __floats2half2_rn(v2 * RSQRT128, v3 * RSQRT128);
+        uint2 o; o.x = *reinterpret_cast<uint32_t*>(&o01); o.y = *reinterpret_cast<uint32_t*>(&o23);
+        *reinterpret_cast<uint2*>(xh + (size_t)m * Kin + k) = o;
+    };
+    do_one(SUH0, XH0);
+    do_one(SUH1, XH1);
+    if (SUH2 != nullptr) do_one(SUH2, XH2);
+}
+
+__global__ void __launch_bounds__(128) hy4_mul_sigmoid_rot_in_kernel(
+        const __nv_bfloat16* __restrict__ X, int ldx, const __nv_bfloat16* __restrict__ G, int ldg,
+        const __half* __restrict__ SUH, __half* __restrict__ XH, int M, int Kin) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int blk = blockIdx.x * 4 + warp;
+    if (blk * 128 >= Kin) return;
+    const int m = blockIdx.y;
+    const int k = blk * 128 + 4 * lane;
+    const uint2 xr = *reinterpret_cast<const uint2*>(X + (size_t)m * ldx + k);
+    const uint2 gr = *reinterpret_cast<const uint2*>(G + (size_t)m * ldg + k);
+    const uint2 sr = *reinterpret_cast<const uint2*>(SUH + k);
+    float xv[4] = {bf_lo(xr.x), bf_hi(xr.x), bf_lo(xr.y), bf_hi(xr.y)};
+    float gv[4] = {bf_lo(gr.x), bf_hi(gr.x), bf_lo(gr.y), bf_hi(gr.y)};
+    float v[4];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        const float sg = bfr(__fdiv_rn(1.0f, 1.0f + ::expf(-gv[e])));
+        v[e] = bfr(xv[e] * sg);
+    }
+    const __half2 s01 = *reinterpret_cast<const __half2*>(&sr.x), s23 = *reinterpret_cast<const __half2*>(&sr.y);
+    float v0 = v[0] * __low2float(s01), v1 = v[1] * __high2float(s01);
+    float v2 = v[2] * __low2float(s23), v3 = v[3] * __high2float(s23);
+    wht128(v0, v1, v2, v3, lane);
+    __half2 o01 = __floats2half2_rn(v0 * RSQRT128, v1 * RSQRT128);
+    __half2 o23 = __floats2half2_rn(v2 * RSQRT128, v3 * RSQRT128);
+    uint2 o; o.x = *reinterpret_cast<uint32_t*>(&o01); o.y = *reinterpret_cast<uint32_t*>(&o23);
+    *reinterpret_cast<uint2*>(XH + (size_t)m * Kin + k) = o;
+}
+
+__global__ void __launch_bounds__(128) hy4_silu_mul_rot_in_kernel(
+        const __nv_bfloat16* __restrict__ G, int ldg, const __nv_bfloat16* __restrict__ U, int ldu,
+        const __half* __restrict__ SUH, __half* __restrict__ XH, int M, int Kin) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int blk = blockIdx.x * 4 + warp;
+    if (blk * 128 >= Kin) return;
+    const int m = blockIdx.y;
+    const int k = blk * 128 + 4 * lane;
+    const uint2 gr = *reinterpret_cast<const uint2*>(G + (size_t)m * ldg + k);
+    const uint2 ur = *reinterpret_cast<const uint2*>(U + (size_t)m * ldu + k);
+    const uint2 sr = *reinterpret_cast<const uint2*>(SUH + k);
+    float gv[4] = {bf_lo(gr.x), bf_hi(gr.x), bf_lo(gr.y), bf_hi(gr.y)};
+    float uv[4] = {bf_lo(ur.x), bf_hi(ur.x), bf_lo(ur.y), bf_hi(ur.y)};
+    float v[4];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        const float sl = bfr(__fdiv_rn(gv[e], 1.0f + ::expf(-gv[e])));
+        v[e] = bfr(sl * uv[e]);
+    }
+    const __half2 s01 = *reinterpret_cast<const __half2*>(&sr.x), s23 = *reinterpret_cast<const __half2*>(&sr.y);
+    float v0 = v[0] * __low2float(s01), v1 = v[1] * __high2float(s01);
+    float v2 = v[2] * __low2float(s23), v3 = v[3] * __high2float(s23);
+    wht128(v0, v1, v2, v3, lane);
+    __half2 o01 = __floats2half2_rn(v0 * RSQRT128, v1 * RSQRT128);
+    __half2 o23 = __floats2half2_rn(v2 * RSQRT128, v3 * RSQRT128);
+    uint2 o; o.x = *reinterpret_cast<uint32_t*>(&o01); o.y = *reinterpret_cast<uint32_t*>(&o23);
+    *reinterpret_cast<uint2*>(XH + (size_t)m * Kin + k) = o;
+}
+
+__global__ void __launch_bounds__(128) hy4_combine_rot_prefill_kernel(
+        const float* __restrict__ YD, const int* __restrict__ IDS, const float* __restrict__ WTS, int S,
+        const __half* __restrict__ SUH, __half* __restrict__ XH, int M, int Kin) {
+    __shared__ int ord[64];
+    const int m = blockIdx.y;
+    if (threadIdx.x < S) {
+        const int e = IDS[m * S + threadIdx.x];
+        int r = 0;
+        for (int s = 0; s < S; ++s) r += IDS[m * S + s] < e || (IDS[m * S + s] == e && s < (int)threadIdx.x);
+        ord[r] = threadIdx.x;
+    }
+    __syncthreads();
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int blk = blockIdx.x * 4 + warp;
+    if (blk * 128 >= Kin) return;
+    const int k = blk * 128 + 4 * lane;
+    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+    for (int r = 0; r < S; ++r) {
+        const int s = ord[r];
+        const float w = WTS[m * S + s];
+        const float4 y4 = *reinterpret_cast<const float4*>(YD + (size_t)(m * S + s) * Kin + k);
+        a0 = fmaf(w, y4.x, a0);
+        a1 = fmaf(w, y4.y, a1);
+        a2 = fmaf(w, y4.z, a2);
+        a3 = fmaf(w, y4.w, a3);
+    }
+    const uint2 sr = *reinterpret_cast<const uint2*>(SUH + k);
+    const __half2 s01 = *reinterpret_cast<const __half2*>(&sr.x), s23 = *reinterpret_cast<const __half2*>(&sr.y);
+    float v0 = bfr(a0) * __low2float(s01), v1 = bfr(a1) * __high2float(s01);
+    float v2 = bfr(a2) * __low2float(s23), v3 = bfr(a3) * __high2float(s23);
+    wht128(v0, v1, v2, v3, lane);
+    __half2 o01 = __floats2half2_rn(v0 * RSQRT128, v1 * RSQRT128);
+    __half2 o23 = __floats2half2_rn(v2 * RSQRT128, v3 * RSQRT128);
+    uint2 o; o.x = *reinterpret_cast<uint32_t*>(&o01); o.y = *reinterpret_cast<uint32_t*>(&o23);
+    *reinterpret_cast<uint2*>(XH + (size_t)m * Kin + k) = o;
+}
+
+void hy4_rot_in_multi(torch::Tensor x, torch::Tensor suh0, torch::Tensor suh1, c10::optional<torch::Tensor> suh2,
+                      torch::Tensor xh0, torch::Tensor xh1, c10::optional<torch::Tensor> xh2) {
+    const at::cuda::OptionalCUDAGuard guard(x.device());
+    cudaStream_t st = at::cuda::getCurrentCUDAStream().stream();
+    const int M = (int)x.size(0), Kin = (int)x.size(1);
+    TORCH_CHECK(x.dtype() == torch::kBFloat16 && x.dim() == 2 && x.stride(1) == 1 && x.stride(0) % 4 == 0 && Kin % 128 == 0, "x");
+    TORCH_CHECK(suh0.dtype() == torch::kHalf && suh0.is_contiguous() && suh0.numel() == Kin, "suh0");
+    TORCH_CHECK(suh1.dtype() == torch::kHalf && suh1.is_contiguous() && suh1.numel() == Kin, "suh1");
+    TORCH_CHECK(xh0.dtype() == torch::kHalf && xh0.is_contiguous() && xh0.numel() == (int64_t)M * Kin, "xh0");
+    TORCH_CHECK(xh1.dtype() == torch::kHalf && xh1.is_contiguous() && xh1.numel() == (int64_t)M * Kin, "xh1");
+    const __half* s2 = nullptr;
+    __half* h2 = nullptr;
+    if (suh2.has_value() && xh2.has_value()) {
+        TORCH_CHECK(suh2->dtype() == torch::kHalf && suh2->is_contiguous() && suh2->numel() == Kin, "suh2");
+        TORCH_CHECK(xh2->dtype() == torch::kHalf && xh2->is_contiguous() && xh2->numel() == (int64_t)M * Kin, "xh2");
+        s2 = (const __half*)suh2->data_ptr();
+        h2 = (__half*)xh2->data_ptr();
+    }
+    if (M == 0) return;
+    hy4_rot_in_multi_kernel<<<dim3((Kin / 128 + 3) / 4, M), dim3(128), 0, st>>>(
+        (const __nv_bfloat16*)x.data_ptr(), (int)x.stride(0),
+        (const __half*)suh0.data_ptr(), (const __half*)suh1.data_ptr(), s2,
+        (__half*)xh0.data_ptr(), (__half*)xh1.data_ptr(), h2, M, Kin);
+}
+
+void hy4_mul_sigmoid_rot_in(torch::Tensor x, torch::Tensor g, torch::Tensor suh, torch::Tensor xh) {
+    const at::cuda::OptionalCUDAGuard guard(x.device());
+    cudaStream_t st = at::cuda::getCurrentCUDAStream().stream();
+    const int M = (int)x.size(0), Kin = (int)x.size(1);
+    TORCH_CHECK(x.dtype() == torch::kBFloat16 && x.dim() == 2 && x.stride(1) == 1 && x.stride(0) % 4 == 0 && Kin % 128 == 0, "x");
+    TORCH_CHECK(g.dtype() == torch::kBFloat16 && g.dim() == 2 && g.stride(1) == 1 && g.stride(0) % 4 == 0 && g.size(0) == M && g.size(1) == Kin, "g");
+    TORCH_CHECK(suh.dtype() == torch::kHalf && suh.is_contiguous() && suh.numel() == Kin, "suh");
+    TORCH_CHECK(xh.dtype() == torch::kHalf && xh.is_contiguous() && xh.numel() == (int64_t)M * Kin, "xh");
+    if (M == 0) return;
+    hy4_mul_sigmoid_rot_in_kernel<<<dim3((Kin / 128 + 3) / 4, M), dim3(128), 0, st>>>(
+        (const __nv_bfloat16*)x.data_ptr(), (int)x.stride(0),
+        (const __nv_bfloat16*)g.data_ptr(), (int)g.stride(0),
+        (const __half*)suh.data_ptr(), (__half*)xh.data_ptr(), M, Kin);
+}
+
+void hy4_silu_mul_rot_in(torch::Tensor g, torch::Tensor u, torch::Tensor suh, torch::Tensor xh) {
+    const at::cuda::OptionalCUDAGuard guard(g.device());
+    cudaStream_t st = at::cuda::getCurrentCUDAStream().stream();
+    const int M = (int)g.size(0), Kin = (int)g.size(1);
+    TORCH_CHECK(g.dtype() == torch::kBFloat16 && g.dim() == 2 && g.stride(1) == 1 && g.stride(0) % 4 == 0 && Kin % 128 == 0, "g");
+    TORCH_CHECK(u.dtype() == torch::kBFloat16 && u.dim() == 2 && u.stride(1) == 1 && u.stride(0) % 4 == 0 && u.size(0) == M && u.size(1) == Kin, "u");
+    TORCH_CHECK(suh.dtype() == torch::kHalf && suh.is_contiguous() && suh.numel() == Kin, "suh");
+    TORCH_CHECK(xh.dtype() == torch::kHalf && xh.is_contiguous() && xh.numel() == (int64_t)M * Kin, "xh");
+    if (M == 0) return;
+    hy4_silu_mul_rot_in_kernel<<<dim3((Kin / 128 + 3) / 4, M), dim3(128), 0, st>>>(
+        (const __nv_bfloat16*)g.data_ptr(), (int)g.stride(0),
+        (const __nv_bfloat16*)u.data_ptr(), (int)u.stride(0),
+        (const __half*)suh.data_ptr(), (__half*)xh.data_ptr(), M, Kin);
+}
+
+void hy4_combine_rot_prefill(torch::Tensor yd, torch::Tensor ids, torch::Tensor wts,
+                             torch::Tensor suh, torch::Tensor xh) {
+    const at::cuda::OptionalCUDAGuard guard(yd.device());
+    cudaStream_t st = at::cuda::getCurrentCUDAStream().stream();
+    const int M = (int)ids.size(0), S = (int)ids.size(1), Kin = (int)yd.size(1);
+    TORCH_CHECK(yd.dtype() == torch::kFloat && yd.is_contiguous() && yd.size(0) == (int64_t)M * S && Kin % 128 == 0, "yd");
+    TORCH_CHECK(ids.dtype() == torch::kInt && ids.is_contiguous() && wts.dtype() == torch::kFloat && wts.is_contiguous() && S <= 64, "ids/wts");
+    TORCH_CHECK(suh.dtype() == torch::kHalf && suh.is_contiguous() && suh.numel() == Kin, "suh");
+    TORCH_CHECK(xh.dtype() == torch::kHalf && xh.is_contiguous() && xh.numel() == (int64_t)M * Kin, "xh");
+    if (M == 0) return;
+    hy4_combine_rot_prefill_kernel<<<dim3((Kin / 128 + 3) / 4, M), dim3(128), 0, st>>>(
+        (const float*)yd.data_ptr(), (const int*)ids.data_ptr(), (const float*)wts.data_ptr(), S,
+        (const __half*)suh.data_ptr(), (__half*)xh.data_ptr(), M, Kin);
+}

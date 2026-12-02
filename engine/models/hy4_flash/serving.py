@@ -36,6 +36,7 @@ MODULES = ("engine/models/hy4_flash/__init__.py", "engine/models/hy4_flash/confi
            "engine/models/hy4_flash/kernels.py", "engine/models/hy4_flash/kernels_opt.py", "engine/models/hy4_flash/native.py",
            "engine/models/hy4_flash/dfly.py", "engine/models/hy4_flash/table.py", "engine/models/hy4_flash/pack.py",
            "engine/models/hy4_flash/load.py", "engine/models/hy4_flash/joint_prefill.py",
+           "engine/models/hy4_flash/layer_major.py",
            "engine/models/hy4_flash/vision.py", "engine/vision.py",
            "engine/models/flashnext/ref.py", "engine/models/flashnext/ple.py", "engine/settings.py")
 #: the model's name in ops/prices/ and models/
@@ -337,7 +338,99 @@ class Hy4FlashServing:
         return True
 
     def window_ok(self, i: int) -> bool:
-        return False
+        """SPD-374 (HY4_PF_WINDOW): whether engine/cache.py may run consecutive prompt chunks layer-major."""
+        if type(self) is not Hy4FlashServing:
+            return False
+        from engine.models.hy4_flash import layer_major as LM
+        return LM.ROWS > PREFILL_CHUNK and LM.ok(self.fn, self.st)
+
+    def window_bytes(self, plan: list, lines: bool) -> int:
+        """SPD-374: extra bytes asked of the memory policy (`WINDOW_GRANT`) before running a layer-major window."""
+        from engine.models.hy4_flash import layer_major as LM
+        sec = self.__dict__.get("_sec_bytes")
+        if sec is None:
+            sec = self._sec_bytes = sum(int(t.numel() * t.element_size()) for t in self.state.sections().values())
+        return LM.plan_bytes([int(t) for _, t in plan], LM.ROWS, PREFILL_CHUNK, sec, lines)
+
+    @torch.no_grad()
+    def prefill_window(self, toks: list, starts: list, bufs: list | None = None) -> tuple:
+        """SPD-374: engine/cache.py layer-major prefill window over consecutive chunks `toks` at `starts`."""
+        from engine import cache as _cache
+        from engine.models.hy4_flash import layer_major as LM
+        fn, st = self.fn, self.st
+        self._pre_committed = None
+        self.graph_set.used()
+        self._settle_chain()
+        self._at(int(starts[0]))
+        C = len(toks)
+        self._ensure(int(starts[-1]) + int(toks[-1].numel()) + BLOCK)
+        idx = {k: i for i, k in enumerate(self.state.sections())}
+        hs: list = [None] * C
+        picks: list = [None] * C
+        # Pre-compute each chunk's trailing Engram token history for mid-window state snapshots
+        n_ctx = st.hist.shape[0]
+        cur_h = torch.tensor(st.hist_host, dtype=torch.int64) if st.hist_host is not None else st.hist.cpu()
+        hist_after = []
+        for t in toks:
+            full = torch.cat((cur_h, t.reshape(-1).to(torch.int64).cpu()))
+            cur_h = full[-n_ctx:]
+            hist_after.append(cur_h)
+
+        def snap_of(c0: int):
+            def snap(ci: int, li: int) -> None:
+                c = c0 + ci
+                if li in st.pick_layers:
+                    pi = st.pick_layers.index(li)
+                    if picks[c] is None:
+                        picks[c] = {}
+                    picks[c][pi] = (st.pick_q[pi].clone(), st.pick_ok[pi].clone())
+                if bufs is not None and li in st.win:
+                    bufs[c][idx[f"win.{li}"]].copy_(st.win[li])
+            return snap
+
+        lg = None
+        cap = LM.rows_now(PREFILL_CHUNK, LM.ROWS)
+        wins = LM.groups([int(t.numel()) for t in toks], cap)
+        for g in wins:
+            if len(g) == 1:
+                lg = fn.prefill(toks[g[0]].view(-1), st)
+                hs[g[0]] = st.prompt_hidden
+            else:
+                lg, got = LM.window(fn, [toks[c] for c in g], st, head=g[-1] == C - 1, snap=snap_of(g[0]))
+                for c, h in zip(g, got):
+                    hs[c] = h
+            c = g[-1]
+            if st.pick_layers:
+                picks[c] = {pi: (st.pick_q[pi].clone(), st.pick_ok[pi].clone()) for pi in range(len(st.pick_layers))}
+            if bufs is not None and c < C - 1:
+                _cache.state_save(bufs[c], self)
+        if bufs is not None:
+            for c in range(C - 1):
+                bufs[c][idx["engram.hist"]].copy_(hist_after[c])
+        T = sum(int(t.numel()) for t in toks)
+        self._hidden = hs[-1].unsqueeze(0)
+        self._last = hs[-1][-1:]
+        self.stats["prefill_rows"] += T
+        taps = [{"hidden": h, "picks": p, "length": int(s) + int(t.numel())}
+                for h, p, s, t in zip(hs, picks, starts, toks)]
+        return lg.view(1, 1, -1), [h.unsqueeze(0) for h in hs], taps
+
+    def replay_taps(self, kept) -> None:
+        """SPD-374: restore per-chunk hidden inputs and drafter picks when cache.py replays window lines."""
+        if not kept:
+            return
+        st = self.st
+        if kept.get("hidden") is not None:
+            h = kept["hidden"]
+            self._hidden = h.unsqueeze(0)
+            self._last = h[-1:]
+            st.prompt_hidden = h
+        for pi, (pq, pok) in (kept.get("picks") or {}).items():
+            st.pick_q[pi].copy_(pq)
+            st.pick_ok[pi].copy_(pok)
+        if self.fn.pick_layers and kept.get("length") is not None:
+            st.picks_at = int(kept["length"])
+        st.hist_host = [int(v) for v in st.hist.cpu().tolist()]
 
     def reset(self) -> None:
         self.restart()

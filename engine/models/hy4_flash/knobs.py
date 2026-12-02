@@ -77,5 +77,5 @@ KNOBS: dict[str, tuple] = {
     # SPD-370: zero-materialization decode attention kernels (direct gather into m16n8k16 score & PV, 0-bit diff)
     'HY4_ZMAT': ('1', 'engine/models/hy4_flash/engine.py'),
     # SPD-374: layer-major text prefill window size in rows (8192 = 2x4096, 0-bit diff, WINDOW_GRANT-gated; 0 off)
-    'HY4_PF_WINDOW': ('0', 'engine/models/hy4_flash/serving.py'),
+    'HY4_PF_WINDOW': ('8192', 'engine/models/hy4_flash/serving.py'),
 }

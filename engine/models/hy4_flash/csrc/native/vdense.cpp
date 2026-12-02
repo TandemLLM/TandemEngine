@@ -5,5 +5,9 @@ void hy4_prefill_gud(torch::Tensor xh, torch::Tensor cnt, torch::Tensor pstart, 
 void hy4_group_plan(torch::Tensor sorted_e, torch::Tensor order, int64_t G, torch::Tensor cnt, torch::Tensor pstart, torch::Tensor raw_start, torch::Tensor iend16, torch::Tensor iend64, torch::Tensor dst);
 void hy4_pair_rot(torch::Tensor x, int64_t S, torch::Tensor cnt, torch::Tensor pstart, torch::Tensor iend16, torch::Tensor dst, torch::Tensor tr, torch::Tensor kb, torch::Tensor su, torch::Tensor sv, torch::Tensor xh);
 void hy4_prefill_gud_35(torch::Tensor xh, torch::Tensor cnt, torch::Tensor pstart, torch::Tensor iend, torch::Tensor tr, torch::Tensor kb, torch::Tensor su, torch::Tensor sv, torch::Tensor xd, int64_t items, double lim);
+void hy4_rot_in_multi(torch::Tensor x, torch::Tensor suh0, torch::Tensor suh1, c10::optional<torch::Tensor> suh2, torch::Tensor xh0, torch::Tensor xh1, c10::optional<torch::Tensor> xh2);
+void hy4_mul_sigmoid_rot_in(torch::Tensor x, torch::Tensor g, torch::Tensor suh, torch::Tensor xh);
+void hy4_silu_mul_rot_in(torch::Tensor g, torch::Tensor u, torch::Tensor suh, torch::Tensor xh);
+void hy4_combine_rot_prefill(torch::Tensor yd, torch::Tensor ids, torch::Tensor wts, torch::Tensor suh, torch::Tensor xh);
 void hy4_zmat_score(torch::Tensor qa, torch::Tensor qr, torch::Tensor base_or_ptrs, torch::Tensor scr, torch::Tensor idx, torch::Tensor aux1, torch::Tensor aux2, torch::Tensor lane, torch::Tensor s_out, int64_t mode, int64_t layer_off, int64_t cap, int64_t block, double scale, bool sep_part);
 void hy4_zmat_pv(torch::Tensor p, torch::Tensor base_or_ptrs, torch::Tensor scr, torch::Tensor idx, torch::Tensor aux1, torch::Tensor aux2, torch::Tensor lane, torch::Tensor mix_out, int64_t mode, int64_t layer_off, int64_t cap, int64_t block, bool sep_part);

@@ -450,10 +450,77 @@ class Hy4FlashEngine(Hy4FlashRef):
                 n += 1
         return {"weights": n, "shapes": len(R._BOUND), "cross": R.CROSS, "failed": len(R.FAILED)}
 
+    @staticmethod
+    def _slab_tiling(w) -> tuple | None:
+        if w.K == 8192 and w.N == 3072:
+            return (128, 128, 8, 4)
+        if w.K == 1536 and w.N == 3072:
+            return (64, 128, 8, 3)
+        return None
+
+    def _can_slab_fused(self, M: int, K: int, w) -> bool:
+        if not (self.kernels and self.fused and self.dtype == torch.bfloat16 and self.device.type == "cuda"
+                and hasattr(w, "bf16_cached") and NV.available(self.device)):
+            return False
+        from tools import exl3_rows as R
+        if not R._on_kernels(w.suh):
+            return False
+        return w.suh.shape[0] == 1 and w.K == K and id(w) not in self.cuts and (M > R.CROSS or R.half(w))
+
+    def _lin_prompt_multi(self, x: torch.Tensor, ws: tuple) -> list[torch.Tensor]:
+        """SPD-374: read `x` once for 2 or 3 EXL3 weights sharing `x`, feeding pre-rotated `xh` to `R.slab` (0-bit diff)."""
+        x2 = x.reshape(-1, x.shape[-1])
+        M, K = x2.shape
+        if len(ws) in (2, 3) and all(self._can_slab_fused(M, K, w) for w in ws):
+            from tools import exl3_rows as R
+            for w in ws:
+                R.bind(w)
+            xhs = NV.rot_in_multi(x2, tuple(w.suh for w in ws))
+            return [R.slab(None, w, xh=xh, tiling=self._slab_tiling(w)).view(*x.shape[:-1], -1)
+                    for w, xh in zip(ws, xhs)]
+        return [self.lin_prompt(x, w) for w in ws]
+
+    def _mul_sigmoid_lin_prompt(self, x: torch.Tensor, g: torch.Tensor, w) -> torch.Tensor:
+        """SPD-374: fused `K_.mul_sigmoid(x, g)` + EXL3 `rot_in` + `R.slab(w)` (0-bit diff)."""
+        x2 = x.reshape(-1, x.shape[-1])
+        g2 = g.reshape(-1, g.shape[-1])
+        M, K = x2.shape
+        if self._ms and self._can_slab_fused(M, K, w):
+            from tools import exl3_rows as R
+            R.bind(w)
+            xh = NV.mul_sigmoid_rot_in(x2, g2, w.suh)
+            return R.slab(None, w, xh=xh, tiling=self._slab_tiling(w)).view(*x.shape[:-1], -1)
+        y = K_.mul_sigmoid(x2, g2) if self._ms else (x2 * torch.sigmoid(g2))
+        return self.lin_prompt(y, w).view(*x.shape[:-1], -1)
+
+    def _silu_mul_lin_prompt(self, g: torch.Tensor, u: torch.Tensor, w) -> torch.Tensor:
+        """SPD-374: fused `F.silu(g) * u` + EXL3 `rot_in` + `R.slab(w)` (0-bit diff)."""
+        g2 = g.reshape(-1, g.shape[-1])
+        u2 = u.reshape(-1, u.shape[-1])
+        M, K = g2.shape
+        if self._can_slab_fused(M, K, w):
+            from tools import exl3_rows as R
+            R.bind(w)
+            xh = NV.silu_mul_rot_in(g2, u2, w.suh)
+            return R.slab(None, w, xh=xh, tiling=self._slab_tiling(w)).view(*g.shape[:-1], -1)
+        return self.lin_prompt(F.silu(g2) * u2, w).view(*g.shape[:-1], -1)
+
+    def _combine_lin_prompt(self, yd: torch.Tensor, idx: torch.Tensor, wts: torch.Tensor, w) -> torch.Tensor:
+        """SPD-374: fused ascending-ID `moe_combine` + EXL3 `rot_in` + `R.slab(w)` (0-bit diff)."""
+        M = idx.shape[0]
+        K = yd.shape[1]
+        if self._can_slab_fused(M, K, w):
+            from tools import exl3_rows as R
+            R.bind(w)
+            xh = NV.combine_rot_prefill(yd, idx, wts, w.suh)
+            return R.slab(None, w, xh=xh, tiling=self._slab_tiling(w))
+        return self.lin_prompt(self.combine(yd, idx, wts), w)
+
     def _dense_v2(self, x: torch.Tensor, p: str) -> torch.Tensor:
         """`dense` (the reference's SwiGLU MLP) on `lin_prompt`: the prompt pass's dense MLPs and shared experts."""
-        g = F.silu(self.lin_prompt(x, self.w(p + "gate_proj.weight")))
-        return self.lin_prompt(g * self.lin_prompt(x, self.w(p + "up_proj.weight")), self.w(p + "down_proj.weight"))
+        wg, wu, wd = self.w(p + "gate_proj.weight"), self.w(p + "up_proj.weight"), self.w(p + "down_proj.weight")
+        g, u = self._lin_prompt_multi(x, (wg, wu))
+        return self._silu_mul_lin_prompt(g, u, wd)
 
     def pos3(self, positions: torch.Tensor) -> torch.Tensor:
         return positions.reshape(1, -1).expand(3, -1)
@@ -1934,6 +2001,38 @@ class Hy4FlashEngine(Hy4FlashRef):
         return {"st": st, "T": T, "L0": L0, "slots": slots, "live": live.to(self.device), "full": full, "reads": reads,
                 "h": self._embed_chunk(tokens, st, L0).unsqueeze(1).expand(-1, cfg.hc_mult, -1).contiguous(), "pend": None, "rope": rope}
 
+    def _engram_add_fused(self, h: torch.Tensor, rows: torch.Tensor, li: int, live: torch.Tensor) -> torch.Tensor:
+        """SPD-374: 3-launch in-place `h += engram_r(h, rows, li, live)` (0-bit diff vs `engram_r`)."""
+        cfg = self.cfg
+        H, nh, d = cfg.hidden_size, cfg.engram_heads, cfg.engram_head_dim
+        if (self.fused and K_OPT.HAVE_TRITON and h.is_contiguous() and cfg.hc_mult == 4
+                and nh == 16 and d <= 128 and H % 64 == 0):
+            cache = self.__dict__.setdefault("_eg_cache", {})
+            entry = cache.get(li)
+            if entry is None:
+                p = f"layers.{li}.engram_layer."
+                ws = [self.w(f"{p}key_projs.{k}.weight") for k in range(4)] + [self.w(f"{p}value_proj.weight")]
+                if all(torch.is_tensor(w) and w.dtype == torch.bfloat16 and w.is_contiguous() and w.shape == (H, nh * d) for w in ws):
+                    dev = self.device
+                    hw = torch.stack([self.w(f"{p}lookup_per_head_norms.{k}.weight") for k in range(nh)]).to(self.dtype).contiguous()
+                    bs = [self.w(f"{p}key_projs.{k}.bias").to(self.dtype).contiguous() for k in range(4)] + [self.w(f"{p}value_proj.bias").to(self.dtype).contiguous()]
+                    w_ptrs = torch.tensor([w.data_ptr() for w in ws], dtype=torch.int64, device=dev)
+                    b_ptrs = torch.tensor([b.data_ptr() for b in bs], dtype=torch.int64, device=dev)
+                    nk = torch.stack([self.w(f"{p}norm_key.{k}.weight").to(self.dtype) for k in range(4)]).contiguous()
+                    nq = torch.stack([self.w(f"{p}norm_query.{k}.weight").to(self.dtype) for k in range(4)]).contiguous()
+                    pre_g = self.w(f"{p}unified_pre_gamma").to(self.dtype).expand(H).contiguous()
+                    hc_sc = torch.stack([self.w(f"{p}unified_per_hc_scales.{k}").to(self.dtype).expand(H) for k in range(4)]).contiguous()
+                    entry = cache[li] = (hw, w_ptrs, b_ptrs, nk, nq, pre_g, hc_sc, bs)
+                else:
+                    entry = cache[li] = False
+            if entry:
+                hw, w_ptrs, b_ptrs, nk, nq, pre_g, hc_sc, _ = entry
+                K_OPT.engram_fused(h, rows, live, hw, w_ptrs, b_ptrs, nk, nq, pre_g, hc_sc, ENGRAM_NORM_EPS)
+                return h
+        out = (h + self.engram_r(h, rows, li, live, lin=self._rows_mm)).contiguous()
+        h.copy_(out)
+        return h
+
     def _v2_attn(self, c: dict, li: int) -> tuple:
         """Layer li of a chunk up to its MLP: the Engram rows, the attention's hyper-connection with the pending inject,
         the attention, the MLP's hyper-connection -> (the MLP's input, its post gates); the streams stay in `c`."""
@@ -1944,7 +2043,7 @@ class Hy4FlashEngine(Hy4FlashRef):
             self.stats["engram_rows"] += rows.shape[0] * rows.shape[1]
             if c["pend"] is not None:
                 c["h"], c["pend"] = self._inject_v2(c["h"], c["pend"]), None
-            c["h"] = (c["h"] + self.engram_r(c["h"], rows, li, c["live"], lin=self._rows_mm)).contiguous()
+            c["h"] = self._engram_add_fused(c["h"], rows, li, c["live"])
         x, post, c["h"] = self._hc_v2(c["h"], c["pend"], p + "hc_attn_layer.hc_pre.", self.w(p + "input_layernorm.weight"))
         y = self._attention_chunk_v2(x, li, st, c["slots"], rope=c["rope"])
         x, post, c["h"] = self._hc_v2(c["h"], (y, post), p + "hc_mlp_layer.hc_pre.", self.w(p + "post_attention_layernorm.weight"))
@@ -1989,10 +2088,28 @@ class Hy4FlashEngine(Hy4FlashRef):
         if self.cfg.is_dense_mlp(li):
             return self._norm_v2(self._dense_v2(x, p), self.w(p + "post_fc2_norm.weight"))
         idx, wts = self.route_r(x, li, lin=self._rows_mm)
-        z = self.lin_prompt(x, self.w(p + "routed_expert_down_proj.weight"))
-        routed = self._experts_chunk(z, idx, wts, li) if li in self.banks else self._experts_grouped(z, idx, wts, li)
-        routed = self.lin_prompt(routed, self.w(p + "routed_expert_up_proj.weight"))
-        return self._norm_v2(routed + self._dense_v2(x, p + "shared_experts."), self.w(p + "combine_output_norm.weight"))
+        sp = p + "shared_experts."
+        z, sg, su = self._lin_prompt_multi(
+            x, (self.w(p + "routed_expert_down_proj.weight"), self.w(sp + "gate_proj.weight"), self.w(sp + "up_proj.weight")))
+        shared = self._silu_mul_lin_prompt(sg, su, self.w(sp + "down_proj.weight"))
+        del sg, su
+        if li in self.banks:
+            if self.prefill_experts == "group" and z.shape[0] >= self.experts_min and self._group_inline(z.device):
+                from tools import fn_prefill_kernels as PK
+                ids = idx.to(torch.int32).contiguous()
+                zc = z.contiguous()
+                if self.opt_prefill_moe and NV.available(zc.device):
+                    yd = NV.moe_grouped_hy4(zc, ids, self.banks[li], clamp=self.cfg.swiglu_limit)
+                elif NV.available(zc.device):
+                    yd = NV.moe_grouped_clamp(zc, ids, self.banks[li], rows=GROUP_ROWS, clamp=self.cfg.swiglu_limit)
+                else:
+                    yd = PK.moe_grouped(zc, ids, self.banks[li], rows=GROUP_ROWS, clamp=self.cfg.swiglu_limit)
+                routed = self._combine_lin_prompt(yd, idx, wts, self.w(p + "routed_expert_up_proj.weight"))
+            else:
+                routed = self.lin_prompt(self._experts_chunk(z, idx, wts, li), self.w(p + "routed_expert_up_proj.weight"))
+        else:
+            routed = self.lin_prompt(self._experts_grouped(z, idx, wts, li), self.w(p + "routed_expert_up_proj.weight"))
+        return self._norm_v2(routed + shared, self.w(p + "combine_output_norm.weight"))
 
     def _experts_joinable(self, xs: list) -> bool:
         """SPD-347: whether a joint prefill's prompts may share one call of the prefill kernel for a layer's routed
@@ -2006,23 +2123,32 @@ class Hy4FlashEngine(Hy4FlashRef):
         `moe_grouped` call (a pair's output is its own whatever call it is in) -> each prompt's MLP output."""
         from tools import fn_prefill_kernels as PK
         p = f"layers.{li}.mlp."
+        sp = p + "shared_experts."
+        w_rd = self.w(p + "routed_expert_down_proj.weight")
+        w_ru = self.w(p + "routed_expert_up_proj.weight")
+        w_sg, w_su, w_sd = self.w(sp + "gate_proj.weight"), self.w(sp + "up_proj.weight"), self.w(sp + "down_proj.weight")
         parts = []
         for x in xs:
             idx, wts = self.route_r(x, li, lin=self._rows_mm)
-            parts.append((idx, wts, self.lin_prompt(x, self.w(p + "routed_expert_down_proj.weight"))))
+            z, sg, su = self._lin_prompt_multi(x, (w_rd, w_sg, w_su))
+            shared = self._silu_mul_lin_prompt(sg, su, w_sd)
+            del sg, su
+            parts.append((idx, wts, z, shared))
         ids = torch.cat([q[0].to(torch.int32) for q in parts]).contiguous()
         cat_z = torch.cat([q[2] for q in parts]).contiguous()
+        parts = [(q[0], q[1], q[3]) for q in parts]
         if self.opt_prefill_moe and NV.available(cat_z.device):
             yd = NV.moe_grouped_hy4(cat_z, ids, self.banks[li], clamp=self.cfg.swiglu_limit)
         elif NV.available(cat_z.device):
             yd = NV.moe_grouped_clamp(cat_z, ids, self.banks[li], rows=GROUP_ROWS, clamp=self.cfg.swiglu_limit)
         else:
             yd = PK.moe_grouped(cat_z, ids, self.banks[li], rows=GROUP_ROWS, clamp=self.cfg.swiglu_limit)
+        del cat_z, ids
         out, r0 = [], 0
-        for x, (idx, wts, _) in zip(xs, parts):
+        for idx, wts, shared in parts:
             r1 = r0 + idx.numel()
-            routed = self.lin_prompt(self.combine(yd[r0:r1], idx, wts), self.w(p + "routed_expert_up_proj.weight"))
-            out.append(self._norm_v2(routed + self._dense_v2(x, p + "shared_experts."), self.w(p + "combine_output_norm.weight")))
+            routed = self._combine_lin_prompt(yd[r0:r1], idx, wts, w_ru)
+            out.append(self._norm_v2(routed + shared, self.w(p + "combine_output_norm.weight")))
             r0 = r1
         return out
 
@@ -2060,8 +2186,8 @@ class Hy4FlashEngine(Hy4FlashRef):
             n_rows, w_dim = pk_np.shape
             hd_np = np.clip(np.searchsorted(t.offsets.numpy(), arr, side="right") - 1, 0, t.offsets.numel() - 1).astype(np.int32)
             if self.device.type == "cuda":
-                slot = self._epin.setdefault(li, {"idx": 0, "bufs": [None, None]})
-                bi = slot["idx"] & 1
+                slot = self._epin.setdefault(li, {"idx": 0, "bufs": [None, None, None, None]})
+                bi = slot["idx"] & 3
                 slot["idx"] += 1
                 cur = slot["bufs"][bi]
                 if cur is None or cur[0].shape[0] < n_rows or cur[0].shape[1] != w_dim:
@@ -2277,10 +2403,11 @@ class Hy4FlashEngine(Hy4FlashRef):
         cfg, dev = self.cfg, self.device
         a, kind, p_ = cfg.attn(li), cfg.layer_types[li], f"layers.{li}.self_attn."
         T, R, L0, Wn = x.shape[0], cfg.kv_lora_rank, st.length, cfg.sliding_window
-        gate = self.lin_prompt(x, self.w(p_ + "linear_gate.weight"))
-        qres = self._norm_v2(self.lin_prompt(x, self.w(p_ + "q_a_proj.weight")), self.w(p_ + "q_a_layernorm.weight"))
+        gate, q_a, ckv = self._lin_prompt_multi(
+            x, (self.w(p_ + "linear_gate.weight"), self.w(p_ + "q_a_proj.weight"), self.w(p_ + "kv_a_proj_with_mqa.weight")))
+        qres = self._norm_v2(q_a, self.w(p_ + "q_a_layernorm.weight"))
+        del q_a
         q = self.lin_prompt(qres, self.w(p_ + "q_b_proj.weight")).view(T, a.heads, a.qk)
-        ckv = self.lin_prompt(x, self.w(p_ + "kv_a_proj_with_mqa.weight"))
         fast = rope is not None and self.fused
         if fast:
             # SPD-347: the rotary and the latent's norm in place (`rot_exact`: `rotate`'s bits; `K_.norm` on the rows
@@ -2321,11 +2448,12 @@ class Hy4FlashEngine(Hy4FlashRef):
             mix = self._mla(qa, qr, buf, ctl, torch.zeros(T, 1, dtype=torch.int32, device=dev), li, L0, Wn)
             st.win[li][slots[-Wn:] % Wn] = lat[-Wn:]
         out = self._heads_mm(mix, self.wv[li], True)
-        if fast and self._ms:
-            y = K_.mul_sigmoid(out.reshape(T, a.heads * a.v), gate)
+        if fast:
+            yo = self._mul_sigmoid_lin_prompt(out.reshape(T, a.heads * a.v), gate, self.w(p_ + "o_proj.weight"))
         else:
             y = (out * torch.sigmoid(gate).view(T, a.heads, a.v)).reshape(T, a.heads * a.v)
-        return self._norm_v2(self.lin_prompt(y, self.w(p_ + "o_proj.weight")), self.w(p_ + "post_proj_norm.weight"))
+            yo = self.lin_prompt(y, self.w(p_ + "o_proj.weight"))
+        return self._norm_v2(yo, self.w(p_ + "post_proj_norm.weight"))
 
     def attend_chunk_latent(self, q: torch.Tensor, K: torch.Tensor, allowed: torch.Tensor, w: tuple,
                             return_fp32: bool = False) -> torch.Tensor:

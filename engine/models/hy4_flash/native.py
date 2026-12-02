@@ -39,6 +39,8 @@ def _module():
         _MOD = nb.load(f"hy4_native_{nb.tag(cpp, src)}", cpp_sources=[cpp], cuda_sources=[src],
                        functions=["hy4_vdense", "hy4_moe_gud_clamp", "hy4_pair_silu_rot_clamp", "hy4_prefill_gud",
                                   "hy4_group_plan", "hy4_pair_rot", "hy4_prefill_gud_35",
+                                  "hy4_rot_in_multi", "hy4_mul_sigmoid_rot_in", "hy4_silu_mul_rot_in",
+                                  "hy4_combine_rot_prefill",
                                   "hy4_zmat_score", "hy4_zmat_pv",
                                   "fn_set_pdl", "fn_set_moe_warps", "fn_set_moe_gr", "fn_set_moe_st"],
                        extra_cuda_cflags=["-O3", "-lineinfo", *_gpu.arch_flags("fn_kernels")], verbose=False)
@@ -219,3 +221,45 @@ def zmat_pv(p: torch.Tensor, base_or_ptrs: torch.Tensor, scr: torch.Tensor,
     _module().hy4_zmat_pv(p_c, base_or_ptrs, scr, idx_c, aux1, aux2, lane, mix_out,
                           mode, layer_off, cap, block, bool(sep_part))
     return mix_out
+
+
+def rot_in_multi(x: torch.Tensor, suhs: tuple) -> list[torch.Tensor]:
+    """Read `x [M, K]` bf16 once and produce rotated `xh [1, M, K]` fp16 for 2 or 3 weights sharing `x` (0-bit diff)."""
+    x2 = x if (x.stride(1) == 1 and x.stride(0) % 4 == 0 and x.data_ptr() % 8 == 0) else x.contiguous()
+    M, K = x2.shape
+    dev = x2.device
+    n = len(suhs)
+    assert n in (2, 3)
+    xhs = [torch.empty(1, M, K, dtype=torch.float16, device=dev) for _ in range(n)]
+    _module().hy4_rot_in_multi(x2, suhs[0], suhs[1], suhs[2] if n == 3 else None,
+                               xhs[0], xhs[1], xhs[2] if n == 3 else None)
+    return xhs
+
+
+def mul_sigmoid_rot_in(x: torch.Tensor, g: torch.Tensor, suh: torch.Tensor) -> torch.Tensor:
+    """Fused `K_.mul_sigmoid(x, g)` + EXL3 `rot_in` -> `xh [1, M, K]` fp16 (0-bit diff)."""
+    x2 = x if (x.stride(1) == 1 and x.stride(0) % 4 == 0 and x.data_ptr() % 8 == 0) else x.contiguous()
+    g2 = g if (g.stride(1) == 1 and g.stride(0) % 4 == 0 and g.data_ptr() % 8 == 0) else g.contiguous()
+    M, K = x2.shape
+    xh = torch.empty(1, M, K, dtype=torch.float16, device=x2.device)
+    _module().hy4_mul_sigmoid_rot_in(x2, g2, suh, xh)
+    return xh
+
+
+def silu_mul_rot_in(g: torch.Tensor, u: torch.Tensor, suh: torch.Tensor) -> torch.Tensor:
+    """Fused `F.silu(g) * u` + EXL3 `rot_in` -> `xh [1, M, K]` fp16 (0-bit diff)."""
+    g2 = g if (g.stride(1) == 1 and g.stride(0) % 4 == 0 and g.data_ptr() % 8 == 0) else g.contiguous()
+    u2 = u if (u.stride(1) == 1 and u.stride(0) % 4 == 0 and u.data_ptr() % 8 == 0) else u.contiguous()
+    M, K = g2.shape
+    xh = torch.empty(1, M, K, dtype=torch.float16, device=g2.device)
+    _module().hy4_silu_mul_rot_in(g2, u2, suh, xh)
+    return xh
+
+
+def combine_rot_prefill(yd: torch.Tensor, ids: torch.Tensor, wts: torch.Tensor, suh: torch.Tensor) -> torch.Tensor:
+    """Fused ascending-ID `moe_combine` + EXL3 `rot_in` -> `xh [1, M, K]` fp16 (0-bit diff)."""
+    M, _ = ids.shape
+    K = yd.shape[1]
+    xh = torch.empty(1, M, K, dtype=torch.float16, device=yd.device)
+    _module().hy4_combine_rot_prefill(yd.contiguous(), ids.to(torch.int32).contiguous(), wts.contiguous(), suh, xh)
+    return xh

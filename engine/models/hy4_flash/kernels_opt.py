@@ -265,6 +265,173 @@ if HAVE_TRITON:
         o2 = a2 * (ea2 / (l2 * ea2 + tl.exp(sink - mx2)))[:, None]
         tl.store(OUT + t2 * s_o_t + hs[:, None].to(tl.int64) * s_o_h + r[None, :], o2.to(tl.bfloat16), mask=hm[:, None])
 
+    @triton.jit
+    def _mla_sparse_hb16x2(QA, QR, LAT, CTL, SEL, SINK, OUT, scale, s_qa_t, s_qa_h, s_qr_t, s_qr_h, s_lat, s_sel,
+                           s_o_t, s_o_h, R: tl.constexpr, RP: tl.constexpr, HB: tl.constexpr, BN: tl.constexpr):
+        """SPD-374: H=32 sparse MLA in one CTA per row: loads `(sel, k, kr)` ONCE per BN=32 tile and runs `_mla_step`
+        on heads `0..15` and `16..31`, halving sparse KV gathers & DRAM reads with 0-bit diff vs `K_._mla_rows`."""
+        t = tl.program_id(0).to(tl.int64)
+        hs0 = tl.arange(0, HB)
+        hs1 = HB + tl.arange(0, HB)
+        base = tl.load(CTL + t * 3)
+        n = tl.load(CTL + t * 3 + 1)
+        lst = tl.load(CTL + t * 3 + 2)
+        r = tl.arange(0, R)
+        rp = tl.arange(0, RP)
+        qa0 = tl.load(QA + t * s_qa_t + hs0[:, None].to(tl.int64) * s_qa_h + r[None, :])
+        qr0 = tl.load(QR + t * s_qr_t + hs0[:, None].to(tl.int64) * s_qr_h + rp[None, :])
+        qa1 = tl.load(QA + t * s_qa_t + hs1[:, None].to(tl.int64) * s_qa_h + r[None, :])
+        qr1 = tl.load(QR + t * s_qr_t + hs1[:, None].to(tl.int64) * s_qr_h + rp[None, :])
+        m0 = tl.full([HB], -float("inf"), dtype=tl.float32)
+        l0 = tl.zeros([HB], dtype=tl.float32)
+        a0 = tl.zeros([HB, R], dtype=tl.float32)
+        m1 = tl.full([HB], -float("inf"), dtype=tl.float32)
+        l1 = tl.zeros([HB], dtype=tl.float32)
+        a1 = tl.zeros([HB, R], dtype=tl.float32)
+        for c0 in range(0, n, BN):
+            cols = c0 + tl.arange(0, BN)
+            cm = cols < n
+            sel = tl.load(SEL + t * s_sel + cols, mask=cm & (lst != 0), other=0)
+            pos = tl.where(lst != 0, sel, base + cols).to(tl.int64)
+            k = tl.load(LAT + pos[:, None] * s_lat + r[None, :], mask=cm[:, None], other=0.0)
+            kr = tl.load(LAT + pos[:, None] * s_lat + R + rp[None, :], mask=cm[:, None], other=0.0)
+            m0, l0, a0 = _mla_step(qa0, qr0, k, kr, cm, m0, l0, a0, scale)
+            m1, l1, a1 = _mla_step(qa1, qr1, k, kr, cm, m1, l1, a1, scale)
+        sink0 = tl.load(SINK + hs0)
+        mx0 = tl.maximum(m0, sink0)
+        ea0 = tl.exp(m0 - mx0)
+        o0 = a0 * (ea0 / (l0 * ea0 + tl.exp(sink0 - mx0)))[:, None]
+        tl.store(OUT + t * s_o_t + hs0[:, None].to(tl.int64) * s_o_h + r[None, :], o0.to(tl.bfloat16))
+        sink1 = tl.load(SINK + hs1)
+        mx1 = tl.maximum(m1, sink1)
+        ea1 = tl.exp(m1 - mx1)
+        o1 = a1 * (ea1 / (l1 * ea1 + tl.exp(sink1 - mx1)))[:, None]
+        tl.store(OUT + t * s_o_t + hs1[:, None].to(tl.int64) * s_o_h + r[None, :], o1.to(tl.bfloat16))
+
+    # ------------------------------------------------------------------ 2b. Fused 3-launch engram_r (SPD-374)
+    @triton.jit
+    def _engram_emb_kernel(ROWS, HW, EMB, M, s_r_m, s_r_h, eps, NH: tl.constexpr, D: tl.constexpr):
+        """Token-parallel `[16, 64] @ [64, 16]` diagonal `tl.dot` RMSNorm + per-head scale -> `[M, 1536]` bf16.
+        Exact `BK=64` Tensor-Core summation order matching `K_.mm` -> 0-bit diff."""
+        m = tl.program_id(0).to(tl.int64)
+        hh = tl.arange(0, NH)
+        k0 = tl.arange(0, 64)
+        k1 = 64 + tl.arange(0, 64)
+        m1 = k1 < D
+        base = ROWS + m * s_r_m + hh[:, None].to(tl.int64) * s_r_h
+        x0 = tl.load(base + k0[None, :])
+        x1 = tl.load(base + k1[None, :], mask=m1[None, :], other=0.0)
+        acc = tl.dot(x0, tl.trans(x0))
+        acc += tl.dot(x1, tl.trans(x1))
+        ss = tl.sum(tl.where(hh[:, None] == hh[None, :], acc, 0.0), axis=1)
+        rs = _ld.rsqrt(ss * (1.0 / float(D)) + eps)
+        hw0 = tl.load(HW + hh[:, None] * D + k0[None, :])
+        hw1 = tl.load(HW + hh[:, None] * D + k1[None, :], mask=m1[None, :], other=0.0)
+        n0 = (x0.to(tl.float32) * rs[:, None]).to(tl.bfloat16)
+        n1 = (x1.to(tl.float32) * rs[:, None]).to(tl.bfloat16)
+        o0 = (n0.to(tl.float32) * hw0.to(tl.float32)).to(tl.bfloat16)
+        o1 = (n1.to(tl.float32) * hw1.to(tl.float32)).to(tl.bfloat16)
+        eb = EMB + m * (NH * D) + hh[:, None].to(tl.int64) * D
+        tl.store(eb + k0[None, :], o0)
+        tl.store(eb + k1[None, :], o1, mask=m1[None, :])
+
+    @triton.jit
+    def _mm_big_5w_kernel(A, W_PTRS, B_PTRS, OUT, M, J, K,
+                          BI: tl.constexpr, BJ: tl.constexpr, BK_: tl.constexpr):
+        """Zero-copy 5-weight bf16 GEMM (`key_projs.0..3`, `value_proj`) reading `emb` once into L2, with exact
+        `.to(bf16) + bias.to(bf16)` epilogue -> `[5, M, J]` bf16 (0-bit diff vs `K_OPT.mm_big` + bias)."""
+        wid = tl.program_id(0).to(tl.int64)
+        oj = tl.program_id(1) * BJ + tl.arange(0, BJ)
+        oi = tl.program_id(2) * BI + tl.arange(0, BI)
+        w_ptr = tl.load(W_PTRS + wid).to(tl.pointer_type(tl.bfloat16))
+        b_ptr = tl.load(B_PTRS + wid).to(tl.pointer_type(tl.bfloat16))
+        acc = tl.zeros([BI, BJ], dtype=tl.float32)
+        for k0 in range(0, K, BK_):
+            ok = k0 + tl.arange(0, BK_)
+            a = tl.load(A + oi[:, None].to(tl.int64) * K + ok[None, :].to(tl.int64),
+                        mask=(oi[:, None] < M) & (ok[None, :] < K), other=0.0)
+            b = tl.load(w_ptr + oj[None, :].to(tl.int64) * K + ok[:, None].to(tl.int64),
+                        mask=(ok[:, None] < K) & (oj[None, :] < J), other=0.0)
+            acc += tl.dot(a, b)
+        v = acc.to(tl.bfloat16)
+        bias = tl.load(b_ptr + oj, mask=oj < J, other=0.0)
+        res = (v.to(tl.float32) + bias[None, :].to(tl.float32)).to(tl.bfloat16)
+        tl.store(OUT + (wid * M + oi[:, None].to(tl.int64)) * J + oj[None, :].to(tl.int64), res,
+                 mask=(oi[:, None] < M) & (oj[None, :] < J))
+
+    @triton.jit
+    def _engram_gate_apply_kernel(KV, H_IO, NK, NQ, PRE_G, HC_SC, LIVE, M, eps, inv_sqrt_h,
+                                  H: tl.constexpr, BK_: tl.constexpr):
+        """Fused norm_key + norm_query + dot(key, query) + gate + value norm + main/branch + `h += out` in-place.
+        Packs all 9 vectors (4 keys, 4 queries, 1 value) into `[16, 64]` bf16 tiles and uses diagonal `tl.dot` so
+        every sumsq & dot matches `K_.mm` (`BK=64`) bit-for-bit."""
+        m = tl.program_id(0).to(tl.int64)
+        is_live = tl.load(LIVE + m) != 0
+        rr = tl.arange(0, 16)
+        rm9 = rr < 9
+        # Row pointers for the 9 vectors: 0..3 -> KV[0..3, m], 4..7 -> H_IO[m, 0..3], 8 -> KV[4, m]
+        kv_base = KV + (rr.to(tl.int64) * M + m) * H
+        h_base = H_IO + (m * 4 + (rr - 4).to(tl.int64)) * H
+        v_base = KV + (4 * M + m) * H
+        v_base16 = v_base + tl.zeros([16], dtype=tl.int64)
+        ptrs9 = tl.where(rr < 4, kv_base, tl.where(rr < 8, h_base, v_base16))
+
+        # Pass 1: all 9 sumsq via one [16, 64] @ [64, 16] diagonal tl.dot over k0 = 0..H step 64
+        acc_ss = tl.zeros([16, 16], dtype=tl.float32)
+        for k0 in range(0, H, BK_):
+            ok = k0 + tl.arange(0, BK_)
+            x = tl.load(ptrs9[:, None] + ok[None, :], mask=rm9[:, None], other=0.0)
+            acc_ss += tl.dot(x, tl.trans(x))
+        ss = tl.sum(tl.where(rr[:, None] == rr[None, :], acc_ss, 0.0), axis=1)
+        rs9 = _ld.rsqrt(ss * (1.0 / float(H)) + eps)  # [16]: 0..3 = rk, 4..7 = rq, 8 = rv
+        rk4 = tl.where(rr < 4, rs9, 0.0)
+        rq4 = tl.sum(tl.where((rr[:, None] + 4) == rr[None, :], rs9[None, :], 0.0), axis=1)
+        rv_sc = tl.sum(tl.where(rr == 8, rs9, 0.0), axis=0)
+
+        # Pass 2: 4 key @ query dots via [16, 64] @ [64, 16] diagonal tl.dot (rows 0..3 active)
+        rm4 = rr < 4
+        k_ptrs = KV + (rr.to(tl.int64) * M + m) * H
+        q_ptrs = H_IO + (m * 4 + rr.to(tl.int64)) * H
+        nk_ptrs = NK + rr.to(tl.int64) * H
+        nq_ptrs = NQ + rr.to(tl.int64) * H
+        acc_kq = tl.zeros([16, 16], dtype=tl.float32)
+        for k0 in range(0, H, BK_):
+            ok = k0 + tl.arange(0, BK_)
+            kv_x = tl.load(k_ptrs[:, None] + ok[None, :], mask=rm4[:, None], other=0.0)
+            q_x = tl.load(q_ptrs[:, None] + ok[None, :], mask=rm4[:, None], other=0.0)
+            nk_w = tl.load(nk_ptrs[:, None] + ok[None, :], mask=rm4[:, None], other=0.0)
+            nq_w = tl.load(nq_ptrs[:, None] + ok[None, :], mask=rm4[:, None], other=0.0)
+            kn = (kv_x.to(tl.float32) * rk4[:, None]).to(tl.bfloat16)
+            kn = (nk_w.to(tl.float32) * kn.to(tl.float32)).to(tl.bfloat16)
+            qn = (q_x.to(tl.float32) * rq4[:, None]).to(tl.bfloat16)
+            qn = (nq_w.to(tl.float32) * qn.to(tl.float32)).to(tl.bfloat16)
+            acc_kq += tl.dot(kn, tl.trans(qn))
+        dots = tl.sum(tl.where(rr[:, None] == rr[None, :], acc_kq, 0.0), axis=1)
+        g = dots * inv_sqrt_h
+        sgn = tl.where(g > 0.0, 1.0, tl.where(g < 0.0, -1.0, 0.0))
+        g = _ld.sqrt(tl.maximum(tl.abs(g), 1e-6)) * sgn
+        gates = _ld.div_rn(tl.full([16], 1.0, tl.float32), 1.0 + _ld.exp(-g)).to(tl.bfloat16)
+
+        # Pass 3: value norm -> main -> branch -> gates*main + branch -> h += out (in-place)
+        s4 = tl.arange(0, 4)
+        g4 = tl.sum(tl.where(s4[:, None] == rr[None, :], gates[None, :].to(tl.float32), 0.0), axis=1).to(tl.bfloat16)
+        h4_ptrs = H_IO + (m * 4 + s4.to(tl.int64)) * H
+        sc4_ptrs = HC_SC + s4.to(tl.int64) * H
+        for k0 in range(0, H, BK_):
+            ok = k0 + tl.arange(0, BK_)
+            vx = tl.load(v_base + ok)
+            vn = (vx.to(tl.float32) * rv_sc).to(tl.bfloat16)
+            pg = tl.load(PRE_G + ok)
+            main = (pg.to(tl.float32) * vn.to(tl.float32)).to(tl.bfloat16)
+            sc = tl.load(sc4_ptrs[:, None] + ok[None, :])
+            br = (sc.to(tl.float32) * main[None, :].to(tl.float32)).to(tl.bfloat16)
+            gm = (g4[:, None].to(tl.float32) * main[None, :].to(tl.float32)).to(tl.bfloat16)
+            out = (gm.to(tl.float32) + br.to(tl.float32)).to(tl.bfloat16)
+            out = tl.where(is_live, out, tl.zeros([4, BK_], dtype=tl.bfloat16))
+            h_cur = tl.load(h4_ptrs[:, None] + ok[None, :])
+            h_new = (h_cur.to(tl.float32) + out.to(tl.float32)).to(tl.bfloat16)
+            tl.store(h4_ptrs[:, None] + ok[None, :], h_new)
+
     # ------------------------------------------------------------------ 3. Single-launch 1-slot KV/index gather
     @triton.jit
     def _gather_1slot_kernel(OUT, BY_SLOT, SCRATCH, Q, LT, ANC, cap, C, n, s_a, s_b, s_anc,
@@ -508,8 +675,9 @@ _MLA_Q_OOR: set = set()
 
 def mla_rows_opt(qa: torch.Tensor, qr: torch.Tensor, lat: torch.Tensor, ctl: torch.Tensor, sel: torch.Tensor,
                  sink: torch.Tensor, scale: float, *, L0: int = -1, Wn: int = 0, qt: int = 3,
-                 stages: int | None = None) -> torch.Tensor:
-    """Bit-equal `_mla_rows` with L2-friendly `(head_block, row)` grid order and stride-32 `QT=3/2` tiling."""
+                 stages: int | None = None, hb16x2: bool = True) -> torch.Tensor:
+    """Bit-equal `_mla_rows` with L2-friendly `(head_block, row)` grid order, stride-32 `QT=3/2` window tiling,
+    and single-CTA `hb16x2` for H=32 sparse layers (1x KV gather for both head blocks)."""
     T, H, R = qa.shape
     RP = qr.shape[2]
     assert lat.shape[1] == R + RP and lat.stride(1) == 1 and qa.stride(2) == 1 and qr.stride(2) == 1
@@ -531,6 +699,22 @@ def mla_rows_opt(qa: torch.Tensor, qr: torch.Tensor, lat: torch.Tensor, ctl: tor
         )
 
     st_ = stages if stages is not None else MLA_STAGES
+    if hb16x2 and Wn == 0 and H == 2 * MLA_HB:
+        for st_try in (st_, 1) if st_ > 1 else (st_,):
+            key = ("sp2", st_try, R, RP)
+            if key in _MLA_Q_OOR:
+                continue
+            try:
+                _mla_sparse_hb16x2[(T,)](
+                    qa, qr, lat, ctl, sel, sink_c, out, float(scale),
+                    qa.stride(0), qa.stride(1), qr.stride(0), qr.stride(1), lat.stride(0), sel.stride(0),
+                    out.stride(0), out.stride(1), R=R, RP=RP, HB=MLA_HB, BN=MLA_BN,
+                    num_warps=MLA_WARPS, num_stages=st_try,
+                )
+                return out
+            except triton.OutOfResources:
+                _MLA_Q_OOR.add(key)
+
     if Wn > 0 and L0 >= 0 and qt >= 2 and Wn % MLA_BN == 0 and Wn >= 2 * MLA_BN:
         t_warm = min(T, max(0, Wn - 1 - L0))
         cur = t_warm
@@ -572,6 +756,38 @@ def mla_rows_opt(qa: torch.Tensor, qr: torch.Tensor, lat: torch.Tensor, ctl: tor
 
     _run_swapped(0, T)
     return out
+
+
+def engram_fused(h: torch.Tensor, rows: torch.Tensor, live: torch.Tensor,
+                 hw: torch.Tensor, w_ptrs: torch.Tensor, b_ptrs: torch.Tensor,
+                 nk: torch.Tensor, nq: torch.Tensor, pre_g: torch.Tensor, hc_sc: torch.Tensor,
+                 eps: float) -> None:
+    """SPD-374: 3-launch bit-equal `engram_r` adding `out` into `h [M, 4, H]` bf16 in-place (0-bit diff)."""
+    M, S, H = h.shape
+    nh, d = rows.shape[1], rows.shape[2]
+    assert S == 4 and nh == 16 and d <= 128 and H % BK == 0
+    if M == 0:
+        return
+    dev = h.device
+    rows_c = rows if rows.stride(2) == 1 else rows.contiguous()
+    emb = torch.empty(M, nh * d, dtype=torch.bfloat16, device=dev)
+    _engram_emb_kernel[(M,)](
+        rows_c, hw, emb, M, rows_c.stride(0), rows_c.stride(1), float(eps),
+        NH=nh, D=d, num_warps=4, enable_fp_fusion=False,
+    )
+    kv = torch.empty(5, M, H, dtype=torch.bfloat16, device=dev)
+    BI = 128 if M >= 128 else (64 if M >= 64 else (32 if M >= 32 else 16))
+    BJ = 64
+    _mm_big_5w_kernel[(5, triton.cdiv(H, BJ), triton.cdiv(M, BI))](
+        emb, w_ptrs, b_ptrs, kv, M, H, nh * d,
+        BI=BI, BJ=BJ, BK_=BK, num_warps=4, num_stages=3,
+    )
+    del emb
+    live_c = live.contiguous()
+    _engram_gate_apply_kernel[(M,)](
+        kv, h, nk, nq, pre_g, hc_sc, live_c, M, float(eps), float(H ** -0.5),
+        H=H, BK_=BK, num_warps=4, enable_fp_fusion=False,
+    )
 
 
 def gather_1slot(by_slot: torch.Tensor, scratch: torch.Tensor, q: torch.Tensor, Lt: torch.Tensor, anc: torch.Tensor,
