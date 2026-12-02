@@ -37,8 +37,9 @@ def _module():
         src = "#define EXL3_ST 3\n" + FK._HELPERS + FK._CUDA + _CUDA + _PREFILL_CUDA + _ZMAT_CUDA
         cpp = FK._CPP + _CPP
         _MOD = nb.load(f"hy4_native_{nb.tag(cpp, src)}", cpp_sources=[cpp], cuda_sources=[src],
-                       functions=["hy4_vdense", "hy4_moe_gud_clamp", "hy4_pair_silu_rot_clamp",
-                                  "hy4_prefill_gud", "hy4_zmat_score", "hy4_zmat_pv",
+                       functions=["hy4_vdense", "hy4_moe_gud_clamp", "hy4_pair_silu_rot_clamp", "hy4_prefill_gud",
+                                  "hy4_group_plan", "hy4_pair_rot", "hy4_prefill_gud_35",
+                                  "hy4_zmat_score", "hy4_zmat_pv",
                                   "fn_set_pdl", "fn_set_moe_warps", "fn_set_moe_gr", "fn_set_moe_st"],
                        extra_cuda_cflags=["-O3", "-lineinfo", *_gpu.arch_flags("fn_kernels")], verbose=False)
         gpu = _gpu.profile()
@@ -65,27 +66,91 @@ def vdense(x: torch.Tensor, w, heads: int, per: int, off: int, V: int, out: torc
     return out
 
 
+# Ephemeral per-prefill workspace pool (allocated on first MoE layer of a prefill pass and freed in finally:)
+_PF_WS: dict | None = None
+
+
+class pf_workspace:
+    """Context manager reusing prefill MoE buffers across all 41 MoE layers (zero allocator churn, 0 B held at idle)."""
+
+    def __enter__(self):
+        global _PF_WS
+        self._prev = _PF_WS
+        if _PF_WS is None:
+            _PF_WS = {}
+        return self
+
+    def __exit__(self, *exc):
+        global _PF_WS
+        if self._prev is None and _PF_WS is not None:
+            _PF_WS.clear()
+        _PF_WS = self._prev
+
+
+def _ws_get(key, shape, dtype, device):
+    if _PF_WS is None:
+        return torch.empty(shape, dtype=dtype, device=device)
+    t = _PF_WS.get(key)
+    elem = torch.empty((), dtype=dtype).element_size()
+    need_elems = 1
+    for s in shape:
+        need_elems *= s
+    need_bytes = need_elems * elem
+    if t is None or t.device != device or t.numel() < need_bytes:
+        t = torch.empty(need_bytes, dtype=torch.uint8, device=device)
+        _PF_WS[key] = t
+    return t[:need_bytes].view(dtype).view(shape)
+
+
+def _all_35(bank) -> bool:
+    return len(bank.ks) == 1 and bank.ks[0] == 35
+
+
 def moe_gud_clamp(gt: torch.Tensor, ng: torch.Tensor, bank, xs: torch.Tensor, xd: torch.Tensor, lim: float) -> None:
     """Fused gate + up + bf16 SwiGLU clamp + SiLU + down-stage rotation into `xd` (0-bit diff vs separate clamp)."""
     _module().hy4_moe_gud_clamp(gt, ng, bank.tr, bank.kb, bank.su, bank.sv, xs, xd, bank.ks[-1], float(lim))
 
 
 def moe_grouped_hy4(x: torch.Tensor, ids: torch.Tensor, bank, clamp: float | None = None) -> torch.Tensor:
-    """SM121a fused prefill MoE: `pre_pair_rot` + single-pass fused `hy4_prefill_gud` (MT=4, 64 rows/item,
-    49 KiB overlaid SMEM, zero YGU) + single-pass `pre_group_gemm(down)` (MT=4). 0-bit diff vs `PK.moe_grouped`."""
+    """SM121a fused prefill MoE: ascending-sorted `hy4_group_plan` + SMEM-staged coalesced `hy4_pair_rot` +
+    specialized kb=35 `hy4_prefill_gud_35` (zero YGU, coalesced XD) + `pre_group_gemm(down)` (0-bit diff)."""
     from tools import fn_prefill_kernels as PK
+    pk_mod = PK._module()
     M, S = ids.shape
     P = M * S
+    G = bank.n
     mod = _module()
+    lim = float(clamp) if (clamp is not None and clamp > 0) else 0.0
+    if _all_35(bank) and G <= 1024:
+        R = ((P + 15 * G + 15) // 16) * 16
+        items = P // 64 + G
+        dev = x.device
+        cnt = _ws_get("cnt", (G,), torch.int32, dev)
+        pstart = _ws_get("pstart", (G,), torch.int32, dev)
+        raw_start = _ws_get("raw_start", (G,), torch.int32, dev)
+        iend16 = _ws_get("iend16", (G,), torch.int32, dev)
+        iend64 = _ws_get("iend64", (G,), torch.int32, dev)
+        dst = _ws_get("dst", (R,), torch.int32, dev)
+        sorted_e, order = torch.sort(ids.reshape(-1).to(torch.int32), stable=True)
+        mod.hy4_group_plan(sorted_e, order, G, cnt, pstart, raw_start, iend16, iend64, dst)
+        # xh and yd are never live concurrently: alias one byte buffer to save 402 MB (4k) / 855 MB (8k)
+        xh = _ws_get("xh_yd", (2, R, bank.H), torch.float16, dev)
+        mod.hy4_pair_rot(x, S, cnt, pstart, iend16, dst, bank.tr, bank.kb, bank.su, bank.sv, xh)
+        xd = _ws_get("xd", (1, R, bank.I), torch.float16, dev)
+        mod.hy4_prefill_gud_35(xh, cnt, pstart, iend64, bank.tr, bank.kb, bank.su, bank.sv, xd, items, lim)
+        del xh
+        yd = _ws_get("xh_yd", (P, bank.H), torch.float32, dev)
+        pk_mod.pre_group_gemm(xd, cnt, pstart, iend64, bank.tr, bank.kb, bank.su, bank.sv, 2, bank.H, yd, dst, items, 4, 35)
+        return yd
+    from tools import fn_prefill_kernels as PK
     pk_mod = PK._module()
-    g = PK.group_plan(ids.reshape(-1), bank.n, 64)
+    g = PK.group_plan(ids.reshape(-1), G, 64)
     R, prow, cnt, pstart, iend, items = g["R"], g["prow"], g["cnt"], g["pstart"], g["iend"], g["items"]
     row = torch.div(g["order"], S, rounding_mode="floor").to(torch.int32)
     kbmax = bank.ks[-1]
     xh = torch.empty(2, R, bank.H, dtype=torch.float16, device=x.device)
     pk_mod.pre_pair_rot(x, row, g["eid"], prow, bank.tr, bank.kb, bank.su, bank.sv, 0, xh)
     xd = torch.empty(1, R, bank.I, dtype=torch.float16, device=x.device)
-    lim = float(clamp) if (clamp is not None and clamp > 0) else 0.0
     mod.hy4_prefill_gud(xh, cnt, pstart, iend, bank.tr, bank.kb, bank.su, bank.sv, xd, items, kbmax, lim)
     del xh
     dst = torch.empty(R, dtype=torch.int32, device=x.device)

@@ -1911,11 +1911,12 @@ class Hy4FlashEngine(Hy4FlashRef):
         if next_grams is not None and next_box is not None and self.hashes:
             # Queue chunk c+1's Engram reads right behind chunk c's layers in the priority 1-worker FIFO
             next_box["reads"] = self._engram_reads(next_grams)
-        for li in range(cfg.num_hidden_layers):
-            x, post = self._v2_attn(c, li)
-            c["pend"] = (self._mlp_chunk_v2(x, li), post)
-            if li + 1 < cfg.num_hidden_layers:
-                self._yield_layer()
+        with NV.pf_workspace():
+            for li in range(cfg.num_hidden_layers):
+                x, post = self._v2_attn(c, li)
+                c["pend"] = (self._mlp_chunk_v2(x, li), post)
+                if li + 1 < cfg.num_hidden_layers:
+                    self._yield_layer()
         return self._v2_end(c)
 
     def _v2_begin(self, tokens: torch.Tensor, st: Hy4EngState, reads: dict | None = None) -> dict:

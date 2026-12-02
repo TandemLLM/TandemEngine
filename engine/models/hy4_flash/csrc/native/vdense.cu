@@ -386,3 +386,28 @@ void hy4_pair_silu_rot_clamp(torch::Tensor y, torch::Tensor eid, torch::Tensor p
         (const __nv_bfloat16*)y.data_ptr(), (const int*)eid.data_ptr(), (const int*)prow.data_ptr(),
         moe_args(tr, kb, su, sv), (__half*)xh.data_ptr(), I, clim);
 }
+
+// ------------------------------------------------------------------- SPD-372: SM121a 3.5-bit fast dequant (kb == 35)
+// Exact bit-identical replacement for dq8_frac<3> (kb == 35) on bits 0..15 consumed by dec2:
+// hoists (i0, i1, i2, o0) once per thread before the K-loop and uses hardware shf.r.wrap.b32 (__funnelshift_r).
+__device__ __forceinline__ void hy4_dq35_init(int lane, int& i0, int& i1, int& i2, int& o0) {
+    const int s0 = (28 * lane + 883) % 896;
+    i0 = s0 >> 5;
+    o0 = s0 & 31;
+    i1 = (i0 + 1 < 28) ? (i0 + 1) : 0;
+    i2 = (i1 + 1 < 28) ? (i1 + 1) : 0;
+}
+
+__device__ __forceinline__ void dq8_frac35_fast(const uint32_t* ptr, int i0, int i1, int i2, int o0,
+                                                FragB& frag0, FragB& frag1) {
+    const uint32_t a = ptr[i0], b = ptr[i1], c = ptr[i2];
+    constexpr int D[8] = {0, 4, 7, 11, 14, 18, 21, 25};
+    uint32_t w[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int r = o0 + D[j];
+        w[j] = r < 32 ? fshift(b, a, 48 - r) : fshift(c, b, 80 - r);
+    }
+    frag0.r[0] = dec2(w[0], w[1]); frag0.r[1] = dec2(w[2], w[3]);
+    frag1.r[0] = dec2(w[4], w[5]); frag1.r[1] = dec2(w[6], w[7]);
+}

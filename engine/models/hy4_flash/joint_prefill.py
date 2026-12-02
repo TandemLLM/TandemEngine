@@ -85,21 +85,23 @@ def _joint(fn, jobs: list) -> list:
                 reads[k][li] = (tuple(ids.shape), fn._reader.submit(fn._engram_read, li, ids))
     cs = [fn._v2_begin(t, st, reads=r) for t, (_, st), r in zip(toks, jobs, reads)]
     X.slab_cache_on()
+    from engine.models.hy4_flash import native as NV
     try:
-        for li in range(cfg.num_hidden_layers):
-            xs = []
-            for c in cs:
-                xs.append(fn._v2_attn(c, li))
-            if cfg.is_dense_mlp(li) or li not in fn.banks or not fn._experts_joinable([x for x, _ in xs]):
-                for c, (x, post) in zip(cs, xs):
-                    c["pend"] = (fn._mlp_chunk_v2(x, li), post)
-            else:
-                ys = fn._moe_joint([x for x, _ in xs], li)
-                for c, (x, post), y in zip(cs, xs, ys):
-                    c["pend"] = (y, post)
-            X.slab_cache_clear()
-            if li + 1 < cfg.num_hidden_layers:
-                fn._yield_layer()
+        with NV.pf_workspace():
+            for li in range(cfg.num_hidden_layers):
+                xs = []
+                for c in cs:
+                    xs.append(fn._v2_attn(c, li))
+                if cfg.is_dense_mlp(li) or li not in fn.banks or not fn._experts_joinable([x for x, _ in xs]):
+                    for c, (x, post) in zip(cs, xs):
+                        c["pend"] = (fn._mlp_chunk_v2(x, li), post)
+                else:
+                    ys = fn._moe_joint([x for x, _ in xs], li)
+                    for c, (x, post), y in zip(cs, xs, ys):
+                        c["pend"] = (y, post)
+                X.slab_cache_clear()
+                if li + 1 < cfg.num_hidden_layers:
+                    fn._yield_layer()
     finally:
         X.slab_cache_off()
     res = []

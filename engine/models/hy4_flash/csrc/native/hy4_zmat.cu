@@ -442,16 +442,13 @@ void hy4_zmat_score(torch::Tensor qa, torch::Tensor qr, torch::Tensor base_or_pt
     const at::cuda::OptionalCUDAGuard guard(qa.device());
     cudaStream_t st = at::cuda::getCurrentCUDAStream().stream();
     const int M = (int)qa.size(0), H = (int)qa.size(1), n = (int)idx.size(1);
+    TORCH_CHECK(!sep_part, "hy4_zmat_score: sep_part=true removed (sep_part=false is 0-bit diff on SM121a)");
     TORCH_CHECK(qa.dtype() == torch::kBFloat16 && qr.dtype() == torch::kBFloat16 && s_out.dtype() == torch::kFloat32, "dtypes");
     TORCH_CHECK(qa.size(2) == 512 && qr.size(2) == 64 && qa.stride(2) == 1 && qr.stride(2) == 1 && n % 64 == 0, "shapes");
     TORCH_CHECK(idx.is_contiguous() && s_out.is_contiguous(), "contiguous");
     if (M == 0 || n == 0) return;
     ZMatSrc src = make_zm_src((int)mode, base_or_ptrs, scr, idx, aux1, aux2, lane, layer_off, cap, block);
-    if (sep_part) {
-        zm_score_dispatch<true>((int)mode, H, M, n, qa, qr, src, s_out, (float)scale, st);
-    } else {
-        zm_score_dispatch<false>((int)mode, H, M, n, qa, qr, src, s_out, (float)scale, st);
-    }
+    zm_score_dispatch<false>((int)mode, H, M, n, qa, qr, src, s_out, (float)scale, st);
 }
 
 void hy4_zmat_pv(torch::Tensor p, torch::Tensor base_or_ptrs, torch::Tensor scr,
@@ -461,13 +458,10 @@ void hy4_zmat_pv(torch::Tensor p, torch::Tensor base_or_ptrs, torch::Tensor scr,
     const at::cuda::OptionalCUDAGuard guard(p.device());
     cudaStream_t st = at::cuda::getCurrentCUDAStream().stream();
     const int M = (int)p.size(0), H = (int)p.size(1), n = (int)idx.size(1);
+    TORCH_CHECK(!sep_part, "hy4_zmat_pv: sep_part=true removed (sep_part=false is 0-bit diff on SM121a)");
     TORCH_CHECK(p.dtype() == torch::kBFloat16 && mix_out.dtype() == torch::kBFloat16, "dtypes");
     TORCH_CHECK(p.is_contiguous() && idx.is_contiguous() && mix_out.is_contiguous() && n % 64 == 0 && mix_out.size(2) == 512, "shapes");
     if (M == 0 || n == 0) return;
     ZMatSrc src = make_zm_src((int)mode, base_or_ptrs, scr, idx, aux1, aux2, lane, layer_off, cap, block);
-    if (sep_part) {
-        zm_pv_dispatch<true>((int)mode, H, M, p, src, mix_out, st);
-    } else {
-        zm_pv_dispatch<false>((int)mode, H, M, p, src, mix_out, st);
-    }
+    zm_pv_dispatch<false>((int)mode, H, M, p, src, mix_out, st);
 }
