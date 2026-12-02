@@ -8,6 +8,8 @@ tools/fn_kernels (its source is compiled in as a library; nothing of it is chang
 
 from __future__ import annotations
 
+import threading
+
 import torch
 
 from engine import native_build as nb
@@ -68,40 +70,43 @@ def vdense(x: torch.Tensor, w, heads: int, per: int, off: int, V: int, out: torc
     return out
 
 
-# Ephemeral per-prefill workspace pool (allocated on first MoE layer of a prefill pass and freed in finally:)
-_PF_WS: dict | None = None
+# Ephemeral refcounted prefill workspace pool (shared across interleaved prefill threads; 0 B held at idle)
+_PF_WS_LOCK = threading.Lock()
+_PF_WS_DEPTH = 0
+_PF_WS: dict = {}
 
 
 class pf_workspace:
     """Context manager reusing prefill MoE buffers across all 41 MoE layers (zero allocator churn, 0 B held at idle)."""
 
     def __enter__(self):
-        global _PF_WS
-        self._prev = _PF_WS
-        if _PF_WS is None:
-            _PF_WS = {}
+        global _PF_WS_DEPTH
+        with _PF_WS_LOCK:
+            _PF_WS_DEPTH += 1
         return self
 
     def __exit__(self, *exc):
-        global _PF_WS
-        if self._prev is None and _PF_WS is not None:
-            _PF_WS.clear()
-        _PF_WS = self._prev
+        global _PF_WS_DEPTH
+        with _PF_WS_LOCK:
+            _PF_WS_DEPTH = max(0, _PF_WS_DEPTH - 1)
+            if _PF_WS_DEPTH == 0:
+                _PF_WS.clear()
 
 
 def _ws_get(key, shape, dtype, device):
-    if _PF_WS is None:
-        return torch.empty(shape, dtype=dtype, device=device)
-    t = _PF_WS.get(key)
     elem = torch.empty((), dtype=dtype).element_size()
     need_elems = 1
     for s in shape:
         need_elems *= s
     need_bytes = need_elems * elem
-    if t is None or t.device != device or t.numel() < need_bytes:
-        t = torch.empty(need_bytes, dtype=torch.uint8, device=device)
-        _PF_WS[key] = t
-    return t[:need_bytes].view(dtype).view(shape)
+    with _PF_WS_LOCK:
+        if _PF_WS_DEPTH <= 0:
+            return torch.empty(shape, dtype=dtype, device=device)
+        t = _PF_WS.get(key)
+        if t is None or t.device != device or t.numel() < need_bytes:
+            t = torch.empty(need_bytes, dtype=torch.uint8, device=device)
+            _PF_WS[key] = t
+        return t[:need_bytes].view(dtype).view(shape)
 
 
 def _all_35(bank) -> bool:

@@ -280,6 +280,52 @@ def test_runner_busy_flushes_before_gc_and_idle_resets_ev_last():
         busy_mod.opened = saved_opened
 
 
+def test_layer_major_layer_marks_and_pf_workspace_refcount():
+    from engine import cache as _cache
+    from engine.models.hy4_flash import layer_major as LM
+    from engine.models.hy4_flash import native as NV
+    from tests.test_hy4_engine import tiny
+
+    cfg, _, eng = tiny(torch.bfloat16)
+    eng.prefill_v2 = True
+    st_cm = eng.new_state(64)
+    st_lm = eng.new_state(64)
+    g = torch.Generator().manual_seed(11)
+    toks = [torch.randint(4, 50, (12,), generator=g), torch.randint(4, 50, (10,), generator=g)]
+
+    # Chunk-major reference
+    eng.prefill(toks[0], st_cm)
+    lg_cm = eng.prefill(toks[1], st_cm)
+
+    # Layer-major with live _layer_marks (0-arg) wired through layer_yield like server/app.py
+    live = {"rows": (0, 22), "t0": 0.0, "layers": [], "n": cfg.num_hidden_layers}
+    _cache.LAYER.mark = _cache._layer_marks(live, "cpu")
+    prev_yield = eng.layer_yield
+    eng.layer_yield = _cache.layer_mark
+    try:
+        lg_lm, hs = LM.window(eng, toks, st_lm, head=True)
+    finally:
+        _cache.LAYER.mark = None
+        eng.layer_yield = prev_yield
+
+    assert len(live["layers"]) == cfg.num_hidden_layers - 1, f"expected {cfg.num_hidden_layers - 1} marks, got {len(live['layers'])}"
+    assert live["k"] == cfg.num_hidden_layers - 1
+    assert torch.equal(lg_cm, lg_lm), "layer_major logits differed from chunk_major"
+    assert [int(h.shape[0]) for h in hs] == [12, 10]
+
+    # Interleaved pf_workspace refcount: exiting outer thread early must not clear inner thread's pool
+    w1, w2 = NV.pf_workspace(), NV.pf_workspace()
+    w1.__enter__()
+    a = NV._ws_get("k", (8,), torch.float32, torch.device("cpu"))
+    w2.__enter__()
+    w1.__exit__(None, None, None)
+    assert "k" in NV._PF_WS and NV._PF_WS_DEPTH == 1
+    b = NV._ws_get("k", (8,), torch.float32, torch.device("cpu"))
+    assert b.data_ptr() == a.data_ptr()
+    w2.__exit__(None, None, None)
+    assert NV._PF_WS_DEPTH == 0 and len(NV._PF_WS) == 0
+
+
 if __name__ == "__main__":
     passed = 0
     for name, fn in sorted(globals().items()):

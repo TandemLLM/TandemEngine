@@ -84,7 +84,6 @@ def window(fn, toks: list, st, head: bool = True, snap=None) -> tuple:
     `snap(ci, li)` is called right after chunk `ci` (for `ci < len(toks) - 1`) finishes layer `li` attention
     so `Hy4FlashServing.prefill_window` can capture per-chunk `win.{li}` rings and `pick_q`/`pick_ok`.
     """
-    from engine import cache as _cache
     from engine.models.hy4_flash import engine as E_
     from engine.models.hy4_flash import native as NV
     from tools import exl3_linear as X
@@ -162,9 +161,6 @@ def window(fn, toks: list, st, head: bool = True, snap=None) -> tuple:
                     for c, (x, post), y in zip(cs, xs, ys):
                         c["pend"] = (y, post)
                 X.slab_cache_clear()
-                mk = getattr(_cache.LAYER, "mark", None)
-                if mk is not None:
-                    mk(li)
                 if li + 1 < cfg.num_hidden_layers:
                     fn._yield_layer()
     except Exception:
