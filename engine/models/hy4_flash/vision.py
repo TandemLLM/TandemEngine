@@ -30,10 +30,10 @@ Three differences from Qwen3.5's `engine/vision.py` (matched step for step again
 
 from __future__ import annotations
 
-import contextlib
 import json
 import math
 import os
+import threading
 import time
 from dataclasses import dataclass
 
@@ -46,18 +46,47 @@ from engine.vision import EmbedCache, Image, MMContext, Span, _sdpa, digest_of, 
 VIT_PREFIXES = ("model.vit.", "vit.")
 
 
-@contextlib.contextmanager
+class _Fp32Ops:
+    """Disable TF32 for fp32 matmuls and cuDNN convolutions while any vision encode is active.
+
+    With side-slot images enabled, concurrent slots may encode on separate threads. A reference count
+    under a lock ensures TF32 stays off until the last active encode exits, restoring the caller's
+    exact matmul precision and cuDNN flag afterwards.
+    """
+
+    _lk = threading.Lock()
+    _inside = 0
+    _saved = None
+
+    def __enter__(self):
+        cls = type(self)
+        with cls._lk:
+            if cls._inside == 0:
+                prec, cudnn = torch.get_float32_matmul_precision(), torch.backends.cudnn.allow_tf32
+                if prec != "highest":
+                    torch.set_float32_matmul_precision("highest")
+                if cudnn:
+                    torch.backends.cudnn.allow_tf32 = False
+                cls._saved = (prec, cudnn)
+            cls._inside += 1
+        return self
+
+    def __exit__(self, *exc):
+        cls = type(self)
+        with cls._lk:
+            cls._inside -= 1
+            if cls._inside == 0:
+                prec, cudnn = cls._saved
+                cls._saved = None
+                if cudnn:
+                    torch.backends.cudnn.allow_tf32 = True
+                if prec != "highest":
+                    torch.set_float32_matmul_precision(prec)
+        return False
+
+
 def _no_tf32():
-    """Run vision tower matmuls and convolutions in true IEEE fp32 without mutating global server state."""
-    matmul_prev = torch.backends.cuda.matmul.allow_tf32
-    cudnn_prev = torch.backends.cudnn.allow_tf32
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
-    try:
-        yield
-    finally:
-        torch.backends.cuda.matmul.allow_tf32 = matmul_prev
-        torch.backends.cudnn.allow_tf32 = cudnn_prev
+    return _Fp32Ops()
 
 
 # ------------------------------------------------------------------------------------ config
@@ -335,6 +364,8 @@ class Hy4VisionTower:
     """Tencent's `HYV4VLVisionModel` over checkpoint `vit.*` tensors (plain or EXL3), executed in fp32 with
     CUDA TF32 disabled and cast to `dtype` (`bf16`) at the merger output."""
 
+    side_images = True
+
     def __init__(self, cfg: Hy4VisionConfig, tensors: dict, device="cuda",
                  dtype: torch.dtype = torch.bfloat16):
         self.cfg = cfg
@@ -358,6 +389,7 @@ class Hy4VisionTower:
         if tuple(pos_w.shape) != (cfg.num_positions, cfg.hidden_size):
             raise ValueError(f"position_embedding.weight is {tuple(pos_w.shape)}, expected {(cfg.num_positions, cfg.hidden_size)}")
         self._pos_grid = pos_w[1:].reshape(1, edge, edge, cfg.hidden_size).permute(0, 3, 1, 2).contiguous()
+        self._stats_lk = threading.Lock()
         self.stats = {"images": 0, "patches": 0, "ms": 0.0}
 
     def _required(self) -> list[str]:
@@ -473,9 +505,10 @@ class Hy4VisionTower:
                                  self.t[p + "post_attention_layernorm.bias"], c.eps)
                 x = x + self._mlp(y, p)
             out = self._perceive(x, t_frames, h, w).to(self.dtype)
-        self.stats["images"] += 1
-        self.stats["patches"] += n
-        self.stats["ms"] += (time.perf_counter() - t0) * 1e3
+        with self._stats_lk:
+            self.stats["images"] += 1
+            self.stats["patches"] += n
+            self.stats["ms"] += (time.perf_counter() - t0) * 1e3
         return out
 
     # --- server/app.py `_load_vision` & `_vision_context` hooks ---
@@ -488,7 +521,7 @@ class Hy4VisionTower:
 
     def context(self, ids: list[int], images: list[Image], cache: EmbedCache | None = None,
                 on_encode=None) -> tuple[list[int], Hy4MMContext]:
-        full, spans = expand(ids, images, self.cfg.image_token_id, self.cfg.spatial_merge_size)
+        full, spans = expand(list(ids), images, self.cfg.image_token_id, self.cfg.spatial_merge_size)
         return full, Hy4MMContext(full, spans, images, self, cache=cache, on_encode=on_encode)
 
 

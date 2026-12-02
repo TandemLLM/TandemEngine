@@ -25,19 +25,59 @@ from collections import OrderedDict
 SPLIT_TOKENS = ("<|im_start|>", "<|im_end|>")
 
 
+def _clean_added(at) -> str | None:
+    content = getattr(at, "content", None)
+    if not content:
+        return None
+    if (getattr(at, "lstrip", False) or getattr(at, "rstrip", False)
+            or getattr(at, "single_word", False) or getattr(at, "normalized", False)):
+        return None
+    return str(content)
+
+
 def _split_ids(tok) -> dict[str, int]:
     """The split tokens this tokenizer has as plain added tokens, with their ids; {} if any is
-    missing or carries a flag that changes how the text around it is cut."""
+    missing or carries a flag that changes how the text around it is cut.
+
+    Checks the default chat-turn tokens first, then falls back to `tok.template_marks()` when a
+    tokenizer wrapper exposes custom turn opener/closer added tokens.
+    """
     added = getattr(tok, "added_tokens_decoder", None) or {}
     found: dict[str, int] = {}
     for tid, at in added.items():
         content = getattr(at, "content", None)
         if content in SPLIT_TOKENS:
-            if (getattr(at, "lstrip", False) or getattr(at, "rstrip", False)
-                    or getattr(at, "single_word", False) or getattr(at, "normalized", False)):
+            if _clean_added(at) is None:
                 return {}
             found[content] = int(tid)
-    return found if len(found) == len(SPLIT_TOKENS) else {}
+    if len(found) == len(SPLIT_TOKENS):
+        return found
+    marks_fn = getattr(tok, "template_marks", None)
+    if not callable(marks_fn):
+        return {}
+    try:
+        marks = marks_fn()
+    except Exception:                                              # noqa: BLE001
+        return {}
+    if not marks or len(marks) < 3:
+        return {}
+    start_id, _, end_id = int(marks[0]), marks[1], int(marks[2])
+    if start_id == end_id:
+        return {}
+    out: dict[str, int] = {}
+    for tid in (start_id, end_id):
+        at = added.get(tid)
+        content = _clean_added(at) if at is not None else None
+        if content is None:
+            return {}
+        try:
+            got = list(tok(content, add_special_tokens=False)["input_ids"])
+        except Exception:                                          # noqa: BLE001
+            return {}
+        if got != [tid]:
+            return {}
+        out[content] = tid
+    return out if len(out) == 2 else {}
 
 
 class SegmentCache:

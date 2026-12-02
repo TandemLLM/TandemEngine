@@ -575,8 +575,6 @@ class Runner:
             return
         self._busy_at = self.stats["rounds"]
         self.stats["busy"]["waits"] += 1
-        if GC_CTL and self._gc_off:
-            self._gc_collect(full=self._gc_rounds >= GC_FULL_ROUNDS, kind="busy")
         if BUSY_WORK:
             for t in self._held.values():
                 self.stats["busy"]["flushed"] += len(t.held)
@@ -590,6 +588,8 @@ class Runner:
                 self._busy_on = True
                 busy_mod.hold(True)
             busy_mod.opened()
+        if GC_CTL and self._gc_off:
+            self._gc_collect(full=self._gc_rounds >= GC_FULL_ROUNDS, kind="busy")
 
     def _acquire(self, turn) -> None:
         """The turn for a round. With QSE_RUNNER_BUSY_WORK, when it would wait (another holder has it or is owed it next), the held tokens
@@ -674,6 +674,7 @@ class Runner:
         """The runner's tasks all gone: held tokens out, the windows given up, Python's own collector back on
         at once (whatever runs while no round does, e.g. a prefill, collects as before); the full collection once the
         runner has been idle IDLE_GC_S and no request is in flight (a burst's prefill is not held up by it)."""
+        self._ev_last = None
         for t in self._held.values():
             t.flush()
         self._held.clear()
@@ -1265,10 +1266,11 @@ class Runner:
         self._hc_tree(trees)
         self._hc_seg("cut")
         t0 = time.perf_counter()
-        if HOST_BLOCKS and len(group) > 1 and getattr(group[0].eng, "host_blocks", False):
+        if HOST_BLOCKS and getattr(group[0].eng, "host_blocks", False):
             blocks = [torch.tensor(x.tokens, dtype=torch.long) for x in trees]
         else:
             blocks = [h2d(x.tokens, torch.long, t.device) for x, t in zip(trees, group)]
+        _busy_closed = False
         if len(group) == 1 and not (JOINT1 and getattr(group[0].eng, "forward_tree_multi", None) is not None):
             t = group[0]
             self._bind(t)
@@ -1290,6 +1292,7 @@ class Runner:
             if self._busy_at == self.stats["rounds"]:
                 # SPD-249: the pass's GPU wait is over: no new gated work, this round's pushes held for the next
                 self._defer = BUSY_WORK
+                _busy_closed = True
                 if BUSY_WORK:
                     from engine.methods import busy as busy_mod
                     busy_mod.closed()
@@ -1315,6 +1318,11 @@ class Runner:
             specs.append({"sampler": sm, "rows": lg, "tokens": x.tokens, "parents": x.parents,
                           "start": len(t.ctx), "q": x.q, "picks": None})
         walked = round_walks(specs)
+        if not _busy_closed and self._busy_at == self.stats["rounds"]:
+            self._defer = BUSY_WORK
+            if BUSY_WORK:
+                from engine.methods import busy as busy_mod
+                busy_mod.closed()
         t0 = self._t("walk", t0)
         self._hc_seg("walk")
         # 4. each task's tail, as the slot loop runs it

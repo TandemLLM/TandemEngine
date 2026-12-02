@@ -3049,13 +3049,21 @@ def _sampled_q_free() -> bool:
     return bool(STATE.get("sampled_tree") == "det" and STATE.get("tree"))
 
 
+def _mm_after(mm, pos: int) -> bool:
+    """Whether every image span in `mm` starts at or after `pos` (the prefix `[0, pos)` is pure text)."""
+    if mm is None:
+        return True
+    spans = getattr(mm, "spans", None)
+    return bool(spans is not None and all(int(s.start) >= int(pos) for s in spans))
+
+
 def _grid_mark(plan, prompt, mm) -> int | None:
     """SPD-249: the prefill's grid mark, the row where the plan's head notes end (`Plan.head_end`),
-    when the served prompt still begins with the head the plan spliced (no images, which move rows;
-    nothing put before it since). SRV-905: when the plan gives none, `_head_mark`."""
+    when the served prompt still begins with the head the plan spliced (any images must lie at or
+    after the mark so the prefix before it is unchanged). SRV-905: when the plan gives none, `_head_mark`."""
     end = getattr(plan, "head_end", None) if plan is not None else None
     head = getattr(plan, "head_ids", None)
-    if not end or head is None or mm is not None or int(prompt.numel()) <= end:
+    if not end or head is None or int(prompt.numel()) <= end or not _mm_after(mm, end):
         return _head_mark(prompt, mm)
     return int(end) if prompt[:end].tolist() == list(head) else _head_mark(prompt, mm)
 
@@ -3064,16 +3072,15 @@ def _head_mark(prompt, mm) -> int | None:
     """SRV-905: a prompt's grid mark without a plan, on an engine whose family sets
     `Capabilities.head_mark`: the row where its first user message starts (`_first_user`), when the
     head before it (the system turn: the conductor's question and its options, a chat's tools and
-    system text) is at least `StateStore.same_head_rows` long. Every read of that prompt cuts there,
-    and another prompt with the same head resumes at the mark bit for bit (engine/cache.py `Grid`).
-    The conductor's helper question has no plan: on a model that reads ~140 rows a second it read its
-    2,345-row head on every call (18.8 s). None without the flag, with images, or without a head."""
+    system text) is at least `StateStore.same_head_rows` long and contains no image spans. Every
+    read of that prompt cuts there, so text-only and multimodal turns of the same conversation share
+    one grid and resume bit for bit."""
     caps = getattr(STATE.get("engine"), "caps", None)
-    if mm is not None or not getattr(caps, "head_mark", False):
+    if not getattr(caps, "head_mark", False):
         return None
     ids = prompt.tolist() if hasattr(prompt, "tolist") else list(prompt)
     i = _first_user(ids)
-    if i is None or i < cache.StateStore.same_head_rows or i >= len(ids):
+    if i is None or i < cache.StateStore.same_head_rows or i >= len(ids) or not _mm_after(mm, i):
         return None
     return int(i)
 
@@ -4585,8 +4592,10 @@ def _next_rows(turn, committed: list[int], n_p: int) -> tuple[int | None, str]:
     if not msgs or continues_final(body, msgs):
         return None, "a continued answer"
     tok = STATE["tok"]
+    from engine.vision import KEY_BASE
     gen = [int(t) for t in committed[n_p:]]
-    in_think = opens_think(tok.decode([int(t) for t in committed[max(0, n_p - 8):n_p]], skip_special_tokens=False))
+    tail_ids = [int(t) for t in committed[max(0, n_p - 8):n_p] if 0 <= int(t) < KEY_BASE]
+    in_think = opens_think(tok.decode(tail_ids, skip_special_tokens=False))
     text = (tok.make_detokenizer(skip_special_tokens=True, in_think=in_think).flush(gen)
             if hasattr(tok, "make_detokenizer") else tok.decode(gen, skip_special_tokens=True))
     head, answer = _reasoning_head(text, in_think)
@@ -4630,7 +4639,7 @@ def _next_rows(turn, committed: list[int], n_p: int) -> tuple[int | None, str]:
 
 
 def _close_read(committed: list[int], conv_id: str | None, n_p: int, hidden: list, served_hidden,
-                cid: str | None = None, turn=None) -> str:
+                cid: str | None = None, turn=None, mm=None) -> str:
     """A turn's close on a family that reads its end again (`Capabilities.reread_end`): a guest on a side slot
     promoted first (SPD-257, as below), then the answer's rows read again on the prompt pass (`reread_end`, under the
     memory gate, the GPU turn offered between chunks as a prefill offers it), then the session snapshot and the end
@@ -4665,20 +4674,30 @@ def _close_read(committed: list[int], conv_id: str | None, n_p: int, hidden: lis
         if turn_hook is not None:
             turn_hook(done, total)
     top = min(len(committed), int(eng.kv.length))
+    prev_mm = getattr(eng, "mm", None)
+    prev_delta = getattr(eng, "pos_delta", 0)
     try:
         if _CLOSE_STOP.is_set():
             how = "stopped"                            # the server stops: no read starts
         else:
+            if mm is not None:
+                eng.mm = mm
+                if hasattr(eng, "pos_delta"):
+                    eng.pos_delta = int(mm.delta)
             with _prefill_mark(max(0, (top if upto is None else min(top, int(upto))) - n_p)):
                 how = res.reread_end(eng, drafter, committed, n_p, device=STATE.get("device"), on_chunk=hook,
-                                     gate=gate, upto=upto)
+                                     gate=gate, upto=upto, min_start=int(mm.n) if mm is not None else 0)
             if how == "error" and _CLOSE_STOP.is_set():
                 how = "stopped"                        # its chunk hook raised CloseStopped
     finally:
+        if mm is not None:
+            eng.mm = prev_mm
+            if hasattr(eng, "pos_delta"):
+                eng.pos_delta = prev_delta
         if held:
             dict.get(STATE, "mem").prefill_done()      # its workspace leaves the policy's prefills in flight
     read = how == "read"
-    if read and store is not None and STATE.get("session_cache"):
+    if read and mm is None and store is not None and STATE.get("session_cache"):
         # the session snapshot is the read's state (a cold read's: `StateStore.put(exact=True)`)
         est = cache._snapshot_estimate(eng, eng.kv.length, drafter)
         mem = STATE.get("mem")
@@ -4690,7 +4709,10 @@ def _close_read(committed: list[int], conv_id: str | None, n_p: int, hidden: lis
                 store.stats["declined_big"] = store.stats.get("declined_big", 0) + 1
         else:
             store.stats["declined_mem"] = store.stats.get("declined_mem", 0) + 1
-    why = res.keep_end(eng, drafter, committed, n_p, hidden, reread=read)
+    if mm is not None:
+        why = res.keep_end(eng, drafter, committed, n_p, hidden, delta=int(mm.delta), mm=True, reread=read)
+    else:
+        why = res.keep_end(eng, drafter, committed, n_p, hidden, reread=read)
     if why == "kept" and res.end is not None:
         res.end["served_hidden"] = [(int(a), int(b)) for a, b in (served_hidden or ()) if int(b) <= n_p]
     al = STATE.get("end_align")
@@ -4760,10 +4782,12 @@ def _remember_turn(prompt_ids: list[int], out_ids: list[int], conv_id: str | Non
     if not own_q and (getattr(res, "end_reread", False) if res is not None else _reread_family(eng)):
         # the end read again (the prefix the server built from `Capabilities.reread_end`; a slot without one, the
         # family's flag): nothing decode-written is kept, as a session snapshot or as an end
-        if (res is not None and getattr(res, "end_on", False) and committed and mm is None and not delta):
+        if (res is not None and getattr(res, "end_on", False) and committed
+                and ((mm is None and not delta) or (mm is not None and MM_END == "on"))):
             n_p = int(STATE.get("last_prompt_n") or 0)
             spans = list(hidden) + list(STATE.get("hidden_spans") or [])
-            job = functools.partial(_close_read, list(committed), conv_id, n_p, spans, served_hidden, turn=turn)
+            job = functools.partial(_close_read, list(committed), conv_id, n_p, spans, served_hidden,
+                                    turn=turn, mm=mm)
             if defer:
                 if getattr(_CLOSE, "job", None) is not None:
                     res.stats["end_close_dropped"] = res.stats.get("end_close_dropped", 0) + 1   # a later choice's
@@ -15499,8 +15523,27 @@ def _load_vision(a, path: str, tower_of=None, config_of=None) -> None:
            images_mod.Preprocessor(path, vcfg.spatial_merge_size,
                                    max_pixels=int(a.image_max_pixels), dtype=tower.dtype,
                                    backend=getattr(a, "image_backend", "torchvision")))
+    class _LockedEmbedCache(EmbedCache):
+        """Thread-safe `EmbedCache` wrapper for concurrent side-slot vision encodes."""
+
+        def __init__(self, budget_bytes: int):
+            super().__init__(budget_bytes)
+            self._mu = threading.Lock()
+
+        def get(self, digest: bytes):
+            with self._mu:
+                return super().get(digest)
+
+        def put(self, digest: bytes, x) -> None:
+            with self._mu:
+                super().put(digest, x)
+
+        def report(self) -> dict:
+            with self._mu:
+                return super().report()
+
     STATE.update(vision=tower, image_pre=pre,
-                 image_cache=EmbedCache(int(a.image_cache_mb * (1 << 20))),
+                 image_cache=_LockedEmbedCache(int(a.image_cache_mb * (1 << 20))),
                  image_limits=images_mod.Limits(
                      max_bytes=int(a.image_max_mb * (1 << 20)),
                      max_decode_pixels=int(a.image_max_decode_pixels),

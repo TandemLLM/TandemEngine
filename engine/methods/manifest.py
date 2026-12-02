@@ -210,7 +210,15 @@ SAME_ROWS = {("engine/loader.py", "823f9dd4c230ec45d133b52e0a5edc0343098184526d9
              # Sparse top-k and multi-sibling q-aware rejection sampling in engine/sample.py; sampling operates on
              # logits after the forward pass and computes no stored KV or recurrent rows
              ("engine/sample.py", "8a5d25ea419af64bf5633b46c16ce45d2561f40ff7cae0f3d4233c25a1f3a2fb"):
-             "73acd860c2f69ab611a9df2035f3072b37e14273511fd3fa9ae121e84fd6b80f"}
+             "73acd860c2f69ab611a9df2035f3072b37e14273511fd3fa9ae121e84fd6b80f",
+             # SPD-363: multimodal end re-read min_start guard, mm-tagged pend_offer, and locked PersistentSuffixStore
+             # recent_max=32 in engine/cache.py; cache policy bookkeeping only, no stored KV or recurrent row changes
+             ("engine/cache.py", "b772c35daed1e979d0ef4964949b14779cf2e35d02ab725d539da6424d7964a9"):
+             "b6d30d155f5b79d6e440e9aac934d6ba1d7b74cb01184bbda0f811ca70b40523",
+             # SPD-363: optional grid filter in Entry.offer (engine/spill.py); selects matching anchors only, stored
+             # rows read and written are identical
+             ("engine/spill.py", "5903c761eb3ae0beae54f9647dec401f5a205986a2afc3924d9960962889120d"):
+             "9e3cd7229aa7d241ce50530082656d84a89088cc2575591195dfdc0dd14f7236"}
 
 
 def adoption() -> str:

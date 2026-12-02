@@ -2203,7 +2203,7 @@ class ResidentPrefix:
         return b, ("resident" if b else "cold")
 
     def reread_end(self, eng, drafter, tokens, n_prompt: int, device=None, on_chunk=None, gate=None,
-                   upto: int | None = None) -> str:
+                   upto: int | None = None, min_start: int = 0) -> str:
         """At a turn's end, on a prefix with `end_reread`: the rows from the highest exact point at or below the
         prompt's end (`_read_start`) to the end `keep_end` would keep read again on the prompt pass, with the
         calls a prompt read makes (`forward(..., prompt=True)` on a `prompt_rows` family, the drafter's `sync`,
@@ -2242,12 +2242,18 @@ class ResidentPrefix:
                                                  "from": None, "at": n, "end": n, "ms": 0.0}
                 return "skip"
         start, how = self._read_start(n)
+        if min_start and start < int(min_start):
+            self._unread("images")
+            return "images"
         if gate is not None:
             if not gate(e, max(1, e - start)):
                 self._unread("memory")
                 return "memory"
             s2, how2 = self._read_start(n)          # the gate may have shed the anchor it was priced from
             if s2 != start:
+                if min_start and s2 < int(min_start):
+                    self._unread("images")
+                    return "images"
                 if not gate(e, max(1, e - s2)):
                     self._unread("memory")
                     return "memory"
@@ -2439,6 +2445,9 @@ class ResidentPrefix:
         eng.settle()
         state_save(self._pend_bufs, eng)
         self.pend = {"at": int(n), "tokens": [int(t) for t in tokens[:n]]}
+        from engine.vision import KEY_BASE
+        if any(t < 0 or t >= KEY_BASE for t in self.pend["tokens"]):
+            self.pend["mm"] = True
         if self.end_reread:
             # a prompt read on a row-invariant prompt pass over rows no session's state wrote: a cold read's
             # state, so a resume here writes a cold read's rows (`begin`) and the end read starts here, on the
@@ -2448,9 +2457,11 @@ class ResidentPrefix:
         self.stats["pend_kept"] += 1
         return "kept"
 
-    def pend_offer(self, c: int, max_len: int) -> int:
+    def pend_offer(self, c: int, max_len: int, mm_ok: bool = False) -> int:
         """SPD-215: the last prompt's end, when this prompt shares every token up to it (`c`), the rows in
         place hold them, and it beats the anchors in place; else 0."""
+        if self.pend is not None and self.pend.get("mm") and not mm_ok:
+            return 0
         p = int(self.pend["at"]) if self.pend is not None else 0
         if not p or c < p or p > max_len or p > int(self.valid) or p <= self.best(c, max_len):
             return 0
@@ -2486,7 +2497,7 @@ class ResidentPrefix:
         c = self.common(keys)
         b = self.best(c, n - 1)
         be = self.end_offer(c, n - 1, mm_ok=mm_ok)
-        bpe = self.pend_offer(c, n - 1) if not mm_ok else 0
+        bpe = self.pend_offer(c, n - 1, mm_ok=mm_ok)
         if be:
             return be, "end"
         if bpe:
@@ -3941,7 +3952,7 @@ def _prefill(eng, drafter, ids, device, *, store, chunk, conv_id, checkpoint, re
     # the server has replayed the client's copy already: the park's end only for every token
     bk = res.park_offer(keys, c, n - 1, align=False, mm_ok=end_mm) if res is not None else 0
     be = res.end_offer(c, n - 1, mm_ok=end_mm) if res is not None else 0
-    bpe = res.pend_offer(c, n - 1) if (res is not None and not end_mm) else 0
+    bpe = res.pend_offer(c, n - 1, mm_ok=end_mm) if res is not None else 0
     hit, via, dh = None, None, None
     if store is not None:
         hit = store.find(keys, hashes, max_len=n - 1, min_len=max(b, bp, bk, be, bpe), grid=grid)
@@ -4408,7 +4419,7 @@ class PersistentSuffixStore:
                       "turn_tokens": 0, "turn_shared": 0}
         # the prompts of the last few turns, to append only what a new turn adds to one of them
         self._recent: list[list[int]] = []
-        self.recent_max = 4
+        self.recent_max = 32
         # bumped by every lookup that matched: the metrics wrapper reads it once a block to count
         # the blocks the store had continuations for, never once a lookup
         self.matched = 0
@@ -4471,21 +4482,22 @@ class PersistentSuffixStore:
         the `max_order` tokens before that point in front, so every n-gram across the join is
         still in the store. Returns the number of tokens appended."""
         prompt = list(prompt)
-        shared, which = 0, -1
-        for j, doc in enumerate(self._recent):
-            c = _common_prefix(prompt, doc)
-            if c > shared:
-                shared, which = c, j
+        with self.lock:
+            shared, which = 0, -1
+            for j, doc in enumerate(self._recent):
+                c = _common_prefix(prompt, doc)
+                if c > shared:
+                    shared, which = c, j
+            if which >= 0:
+                self._recent.pop(which)
+            self._recent.append(prompt)
+            del self._recent[:-self.recent_max]
+            self.stats["turns"] += 1
+            self.stats["turn_tokens"] += len(prompt) + len(out)
+            self.stats["turn_shared"] += shared
         start = max(0, shared - self.max_order) if shared else 0
         doc = prompt[start:] + list(out)
         self.append(doc)
-        if which >= 0:
-            self._recent.pop(which)
-        self._recent.append(prompt)
-        del self._recent[:-self.recent_max]
-        self.stats["turns"] += 1
-        self.stats["turn_tokens"] += len(prompt) + len(out)
-        self.stats["turn_shared"] += shared
         return len(doc) if not self.readonly else 0
 
     def clear(self) -> int:

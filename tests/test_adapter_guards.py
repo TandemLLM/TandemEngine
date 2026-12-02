@@ -239,7 +239,8 @@ GOLDEN_FP4 = {
     # DFly2 head, host-read-free prompt pass + device Engram decode, joint_prefill.py, joint row pass + graphs,
     # gcap bucketing, wk-transposed attend_r, SPD-223 leased capture streams & whole-pool flush, and pre_commit guard
     # Hy4-flash native vision: engine/models/hy4_flash/vision.py, 3D mRoPE + device delta staging in engine.py & dfly.py
-    "hy_v4_flash": "61e83d791a629026dd06bf5b1f0fb440cd0ecca1246b65531987b95d32e6705b",
+    # SPD-363: side-slot vision + refcounted _Fp32Ops
+    "hy_v4_flash": "f5fb143c85987de97ad0d0fc60a51c265a28db84d4a7aa8574009149a3ac2022",
     # LingSante (ENG-599): a new family, its first golden (its description, the ops and passes that run it, the shared
     # loader, LFM2.5's reader and Hy4-flash's kernels; engine/models/lingsante/describe.py MODULES); ENG-605 round 4 P1:
     # a prompt chunk's experts in one grouped call (describe.py, ops/mlp_moe.py's handed chunk for a clamp pair,
@@ -289,7 +290,9 @@ MAY_MOVE = {"flint"}
 #: that keep the grid (engine/cache.py, engine/spill.py) on purpose: which states a family with `Capabilities.grid_only`
 #: keeps to resume from, no row of any family (its reasons there); Inkling-2 sparse top-k & multi-sibling q-aware
 #: rejection sampling adds engine/sample.py on purpose (sampling runs after logits and computes no stored rows)
-SAME_ROWS_SHA256 = "5608938fb971e55dbdf476906fc119326f36e88f3b4480550511e6d989d6b81d"   # 41 entries
+#: SPD-363 adds multimodal end re-read/pend_offer + PersistentSuffixStore recent_max=32 (engine/cache.py) and
+#: optional grid filter in Entry.offer (engine/spill.py): cache policy bookkeeping only, no stored rows change
+SAME_ROWS_SHA256 = "a6d6d943dde5d14aceb1ebdcc131d5a7cc022b318d73caa7d21e84b1801de2b1"   # 43 entries
 
 
 def _manifest(name: str):
