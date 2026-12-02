@@ -409,7 +409,7 @@ if HAVE_TRITON:
         dots = tl.sum(tl.where(rr[:, None] == rr[None, :], acc_kq, 0.0), axis=1)
         g = dots * inv_sqrt_h
         sgn = tl.where(g > 0.0, 1.0, tl.where(g < 0.0, -1.0, 0.0))
-        g = _ld.sqrt(tl.maximum(tl.abs(g), 1e-6)) * sgn
+        g = tl.sqrt_rn(tl.maximum(tl.abs(g), 1e-6)) * sgn
         gates = _ld.div_rn(tl.full([16], 1.0, tl.float32), 1.0 + _ld.exp(-g)).to(tl.bfloat16)
 
         # Pass 3: value norm -> main -> branch -> gates*main + branch -> h += out (in-place)

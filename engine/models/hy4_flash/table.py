@@ -293,7 +293,9 @@ class BatchRows(DirectRows):
 
     def _read(self, ids: np.ndarray) -> np.ndarray:
         if self._ctx is not None and ids.size > _AIO_DEPTH:
-            return self._read_sliding(ids)
+            if isinstance(self._ctx, ctypes.c_ulong) and "_submit" not in self.__dict__ and "_collect" not in self.__dict__:
+                return self._read_sliding(ids)
+            return np.concatenate([self._read(ids[i:i + _AIO_DEPTH]) for i in range(0, ids.size, _AIO_DEPTH)])
         job = self._submit(ids)
         return super()._read(ids) if job is None else self._collect(job)
 

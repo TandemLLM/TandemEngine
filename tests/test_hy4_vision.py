@@ -452,7 +452,7 @@ def test_engine_and_dfly_and_serving_with_images():
     raw_ids2 = raw_ids + [30, 31, 32, 33, 34]
     full2, mm_t2 = tower.context(raw_ids2, [im1], cache=ecache)
     srv_c.mm, srv_c.pos_delta = mm_t2, mm_t2.delta
-    lg_t2, reused2, fwd2 = cache.prefill(srv_c, None, full2, "cpu", chunk=16, resident=res, key_ids=mm_t2.key_ids)
+    lg_t2, reused2, fwd2 = cache.prefill(srv_c, None, full2, "cpu", chunk=16, resident=res, key_ids=mm_t2.key_ids, end_mm=True)
     assert reused2 == len(full) and fwd2 == 5                                    # resumed right at Turn 1's pend!
     assert tower.stats["images"] == enc_before                                   # zero extra tower encodes!
     # Cold check for Turn 2
