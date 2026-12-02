@@ -52,8 +52,8 @@ from engine.models.hy4_flash.ref import Hy4FlashRef, rotate
 BLOCK = 32
 #: rows `dense_rows` takes in one call (fn_dense_rows supports M=1..32 with MG=2, 0-bit diff)
 ROWS_TILE = 32
-#: SPD-349 / SPD-365: the joint row pass's padded row counts (finer 6/10/14 buckets cut 2-slot padding waste)
-JOINT_ROWS = (4, 6, 8, 10, 12, 14, 16, 24, 32, 40, 48, 64)
+#: SPD-349 / SPD-365 / SPD-376: the joint row pass's padded row counts (finer buckets cut 2-3 slot padding waste)
+JOINT_ROWS = (4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 32, 40, 48, 64)
 JOINT_LANES = 8
 #: SPD-349: sparse indexer group-key buckets (multiples of BJ=64); a pass scores only groups 0..gcap-1
 GCAP_BUCKETS = (1024, 2048, 4096, 8192, 16384, 32768, 65536)
@@ -661,6 +661,8 @@ class Hy4FlashEngine(Hy4FlashRef):
                       norm_prob: bool, fused: bool = False, lin=None) -> tuple[torch.Tensor, torch.Tensor]:
         """Shared sigmoid-topk + optional renormalization router (reused by target layers and MoE drafters)."""
         if fused and self.kernels and (k & (k - 1) == 0):
+            if K_OPT.HAVE_TRITON and x.dtype == torch.bfloat16 and x.shape[0] >= 6 and x.shape[1] <= 4096:
+                return K_OPT.router_tiled(x, gate_w, bias, k, scale, norm_prob)
             return K_.router(x, gate_w, bias, k, scale, norm_prob)
         scores = (lin or self.linr)(x, gate_w.float()).sigmoid()
         idx = topk_stable(scores + bias.float(), k)[1]
@@ -679,6 +681,10 @@ class Hy4FlashEngine(Hy4FlashRef):
         cfg, p = self.cfg, f"layers.{li}.self_attn.compressed_indexer."
         if self.fused:
             M, rr, D = tks.shape
+            if K_OPT.HAVE_TRITON and tks.dtype == torch.bfloat16 and rr == 4 and D <= 128 and 0 < M <= 64:
+                return K_OPT.group_keys_fused(
+                    tks, self.w(p + "key_value_projection.weight"), self.w(p + "key_gate_projection.weight"),
+                    self.w(p + "intra_group_ape"), self.w(p + "key_norm.weight").to(self.dtype), cfg.rms_norm_eps)
             flat = tks.reshape(M * rr, D)
             if self.opt_gemv_tile and M * rr >= 16:
                 from tools import k_gemv_tile as GT
@@ -768,16 +774,26 @@ class Hy4FlashEngine(Hy4FlashRef):
 
     def attend_lanes(self, q: torch.Tensor, Kl: torch.Tensor, valid: torch.Tensor, wk: torch.Tensor, wv: torch.Tensor | None,
                      sinks: torch.Tensor, a, B: int, Q: int, latent: bool = False, qa: torch.Tensor | None = None) -> torch.Tensor:
-        """SPD-345: B lanes of Q rows, each lane's rows over its own keys Kl [B, n, R + rope] (valid [B Q, n]), on `mm`
-        and the fused softmax: q [B Q, heads, qk] (turned) -> [B Q, heads, v] bf16 (`latent`: the weighted latents
-        [B Q, heads, R] fp32, before the value half). A lane's rows sit on `mm`'s tile axis (Q x heads of them), the
-        absorbed halves take the rows on it a head, so an element's bits never depend on B, Q or the other lanes:
-        one lane alone and among eight give the same bits (the DFly2 head's lone and packed rounds)."""
+        """SPD-345 / SPD-376: B lanes of Q rows, each lane's rows over its own keys Kl [B, n, R + rope]
+        (valid [B Q, n]): q [B Q, heads, qk] (turned) -> [B Q, heads, v] bf16 (`latent`: weighted latents
+        [B Q, heads, R] fp32). Uses heads_mm_bf16 + mm_big on CUDA bf16 (0-ULP vs K_.mm, B-invariant)."""
         R, n = self.cfg.kv_lora_rank, Kl.shape[1]
         H = a.heads
+        fast = self.opt_mm_big and self.fused and self.dtype == torch.bfloat16 and K_OPT.HAVE_TRITON
         if qa is None:
-            qa = self.mm(q[..., :a.nope].transpose(0, 1), wk).to(self.dtype).transpose(0, 1)
+            if fast:
+                qa = K_OPT.heads_mm_bf16(q[..., :a.nope], wk, bi=16)
+            else:
+                qa = self.mm(q[..., :a.nope].transpose(0, 1), wk).to(self.dtype).transpose(0, 1)
         qa = qa.reshape(B, Q * H, R)
+        if fast:
+            s = K_OPT.mm_big(qa, Kl[..., :R].transpose(1, 2), bi_bf16=16) + K_OPT.mm_big(
+                q[..., a.nope:].reshape(B, Q * H, a.rope), Kl[..., R:].transpose(1, 2), bi_bf16=16)
+            p = K_.softmax_sink((s * (a.qk ** -0.5)).view(B * Q, H, n), valid, sinks)
+            mix = K_OPT.mm_big(p.view(B, Q * H, n), Kl[..., :R], bi_bf16=16, out_bf16=not latent).view(B * Q, H, R)
+            if latent:
+                return mix
+            return K_OPT.heads_mm_bf16(mix, wv, bi=16)
         s = self.mm(qa, Kl[..., :R].transpose(1, 2)) + self.mm(q[..., a.nope:].reshape(B, Q * H, a.rope), Kl[..., R:].transpose(1, 2))
         p = K_.softmax_sink((s * (a.qk ** -0.5)).view(B * Q, H, n), valid, sinks)
         mix = self.mm(p.view(B, Q * H, n), Kl[..., :R]).view(B * Q, H, R)

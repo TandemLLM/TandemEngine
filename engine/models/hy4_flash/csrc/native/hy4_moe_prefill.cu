@@ -50,7 +50,7 @@ __device__ __forceinline__ void hy4_prefill_gemm_accum_1p(const __half* __restri
     auto load_x = [&](int kt, uint4* dst) {
 #pragma unroll
         for (int a = 0; a < MT; ++a)
-            dst[a] = 16 * a < nr ? __ldg(xf + ((size_t)a * KT + kt) * 32 + lane) : make_uint4(0u, 0u, 0u, 0u);
+            dst[a] = 16 * a < nr ? xf[((size_t)a * KT + kt) * 32 + lane] : make_uint4(0u, 0u, 0u, 0u);
     };
 #pragma unroll
     for (int s = 0; s < HP_ST - 1; ++s) issue(k0 + s, s);
@@ -234,7 +234,7 @@ void hy4_prefill_gud(torch::Tensor xh, torch::Tensor cnt, torch::Tensor pstart, 
         attr = true;
     }
     const float clim = lim > 0.0 ? (float)at::BFloat16((float)lim) : 0.0f;
-    launch(kern, dim3((int)(items * (I / 128))), dim3(256), smem, st,
+    hy4_launch_plain(kern, dim3((int)(items * (I / 128))), dim3(256), smem, st,
         (const __half*)xh.data_ptr(), R, H, I, (const int*)cnt.data_ptr(), (const int*)pstart.data_ptr(),
         (const int*)iend.data_ptr(), G, moe_args(tr, kb, su, sv), (__half*)xd.data_ptr(), clim);
 }
@@ -475,7 +475,7 @@ __device__ __forceinline__ void hy4_prefill_gemm_accum_35_z(
     auto load_x = [&](int kt, uint4* dst) {
 #pragma unroll
         for (int a = 0; a < MT; ++a)
-            dst[a] = (16 * a < nr) ? __ldg(xf + ((size_t)a * KT + kt) * 32 + lane) : make_uint4(0u, 0u, 0u, 0u);
+            dst[a] = (16 * a < nr) ? xf[((size_t)a * KT + kt) * 32 + lane] : make_uint4(0u, 0u, 0u, 0u);
     };
 #pragma unroll
     for (int s = 0; s < ST - 1; ++s) issue(k0 + s, s);

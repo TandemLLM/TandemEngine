@@ -544,9 +544,9 @@ class Hy4FlashServing:
     def tree_batchable(self, parents) -> bool:
         return len(parents) <= BLOCK
 
-    #: SPD-349: the rows a joint pass keeps by lanes (each lands directly on a JOINT_ROWS graph bucket; 5 rows/lane
-    #: at 8 lanes instead of cutting to 4)
-    JOINT_ROWS_AT = {2: 12, 3: 16, 4: 24, 5: 32, 6: 32, 7: 40, 8: 40}
+    #: SPD-349 / SPD-376: the rows a joint pass keeps by lanes (each lands directly on a JOINT_ROWS graph bucket;
+    #: 3 lanes get 18 = 3x6 full chains, 8 lanes keep 5 rows/lane)
+    JOINT_ROWS_AT = {2: 12, 3: 18, 4: 24, 5: 32, 6: 32, 7: 40, 8: 40}
     #: the round runner's say on a joint graph's capture (server/round_runner.py sets it a round)
     joint_capture_ok = True
 
@@ -819,6 +819,7 @@ def dfly_drafter(srv: Hy4FlashServing, path: str, corpus: str | None, log=print)
         log("[server] Hy4-flash drafter state frozen (HY4_DRAFT_FREEZE): the cut keeps the price file's prices")
     dr = MTPTreeDrafter(srv, head, cut, ng, freeze=freeze)
     dr.wants_rows = True
+    dr.mtp_look_backoff = 16
     return dr
 
 

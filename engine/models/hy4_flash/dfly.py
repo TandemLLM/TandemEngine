@@ -98,6 +98,75 @@ class DFlyHead:
         self.captures = 0
         self._ready = False
         self.stats = {"rounds": 0, "stale": 0}
+        self._groups = self._init_groups()
+
+    def _init_groups(self) -> dict:
+        """SPD-376: fuse shared-input DFly2 EXL3 projections via zero-copy EXL3Block.group + member views
+        and concat BF16 attentive-correction inputs once per engine (shared across all side slots, 0 extra bytes)."""
+        cache = self.fn.__dict__.setdefault("_dfly_groups_cache", {})
+        key = id(self.W)
+        if key in cache:
+            return cache[key]
+        grps: dict = {}
+        if self.fn.device.type != "cuda":
+            cache[key] = grps
+            return grps
+        from tools.exl3_linear import EXL3Block
+
+        def _try_exl3_group(gkey, rel_names: list[str]) -> None:
+            full_keys = [self._key(n) for n in rel_names]
+            if not all(k in self.W for k in full_keys):
+                return
+            blocks = [self.W[k] for k in full_keys]
+            if not all(hasattr(b, "suh") and b.t.is_cuda and not b.out_fp32 for b in blocks):
+                return
+            if len({b.kb for b in blocks}) != 1 or len({b.K for b in blocks}) != 1:
+                return
+            cuts = [self.fn.cuts.get(id(b), b.N) for b in blocks]
+            grp = EXL3Block.group(blocks, full_keys)
+            offs = []
+            off = 0
+            for idx_m, (fk, cut_n) in enumerate(zip(full_keys, cuts)):
+                mem = grp.member(idx_m)
+                self.W[fk] = mem
+                if cut_n != mem.N:
+                    self.fn.cuts[id(mem)] = cut_n
+                offs.append((off, cut_n))
+                off += mem.N
+            grps[gkey] = (grp, offs)
+
+        d = self.d
+        for i in range(d.layers):
+            _try_exl3_group(("qkv", i), [f"{i}.self_attn.linear_gate.weight", f"{i}.self_attn.q_a_proj.weight"])
+            if d.mlp_type != "dense":
+                _try_exl3_group(("mlp", i), [
+                    f"{i}.mlp.routed_expert_down_proj.weight",
+                    f"{i}.mlp.shared_experts.gate_proj.weight",
+                    f"{i}.mlp.shared_experts.up_proj.weight",
+                ])
+        if d.attentive_correction:
+            _try_exl3_group(("hc_exl3",), [
+                "hidden_correction.attention.q_in.weight",
+                "hidden_correction.gate_proj.weight",
+                "hidden_correction.up_proj.weight",
+            ])
+            sc = "hidden_correction.attention."
+            k_kv, k_bg = self._key(sc + "kv_in.weight"), self._key(sc + "block_gate.weight")
+            if k_kv in self.W and k_bg in self.W:
+                w_kv, w_bg = self.W[k_kv], self.W[k_bg]
+                if torch.is_tensor(w_kv) and torch.is_tensor(w_bg) and w_kv.shape[1] == w_bg.shape[1]:
+                    c_kv = self.fn.cuts.get(id(w_kv), w_kv.shape[0])
+                    c_bg = self.fn.cuts.get(id(w_bg), w_bg.shape[0])
+                    wk_b = self._wb(sc + "kv_in.weight")[:c_kv]
+                    wb_b = self._wb(sc + "block_gate.weight")[:c_bg]
+                    grps[("hc_bf16",)] = (torch.cat((wk_b, wb_b), dim=0).contiguous(), c_kv, c_bg)
+        cache[key] = grps
+        return grps
+
+    def _lin_group(self, x: torch.Tensor, gkey) -> list[torch.Tensor]:
+        grp, offs = self._groups[gkey]
+        y = self.fn.lin_any(x.contiguous(), grp)
+        return [y[:, off:off + n].contiguous() for off, n in offs]
 
     # --- the head interface ------------------------------------------------------------------------
     def reset(self) -> None:
@@ -456,15 +525,19 @@ class DFlyHead:
             bias = self.w(m + "gate.e_score_correction_bias")
         idx, wts = fn.route_weights(x, self.w(m + "gate.weight"), bias, self.d.num_experts_per_tok,
                                     self.d.routed_scaling_factor, self.d.norm_topk_prob, fused=True)
-        z = self._lin(x, m + "routed_expert_down_proj.weight")
+        sp = m + "shared_experts."
+        if ("mlp", i) in self._groups:
+            z, sg, su = self._lin_group(x, ("mlp", i))
+        else:
+            z = self._lin(x, m + "routed_expert_down_proj.weight")
+            sg = self._lin(x, sp + "gate_proj.weight")
+            su = self._lin(x, sp + "up_proj.weight")
         bank = self.banks.get(i)
         experts = None if bank is not None else (self.w(m + "experts.gate_proj"), self.w(m + "experts.up_proj"),
                                                  self.w(m + "experts.down_proj"))
         yd = fn.expert_pairs_bank(z, idx, bank=bank, experts=experts, lim=self.d.swiglu_limit, grouped=True)
         routed = self._lin(fn.combine(yd, idx, wts), m + "routed_expert_up_proj.weight")
-        sp = m + "shared_experts."
-        g = F.silu(self._lin(x, sp + "gate_proj.weight"))
-        shared = self._lin(g * self._lin(x, sp + "up_proj.weight"), sp + "down_proj.weight")
+        shared = self._lin(F.silu(sg) * su, sp + "down_proj.weight")
         return self._norm(routed + shared, m + "combine_output_norm.weight")
 
     @staticmethod
@@ -481,6 +554,7 @@ class DFlyHead:
         h0 = lanes[0][0]
         fn, d, c = h0.fn, h0.d, h0.cfg
         opt_dfly = bool(getattr(fn, "opt_dfly", True)) and K_OPT.HAVE_TRITON
+        grps = h0._groups
         depth, Q, B = h0.depth, h0.depth + 1, len(lanes)
         R, dt = c.kv_lora_rank, fn.dtype
         ctl = torch.stack([hd.buf["ctl"] for hd, _ in lanes])                  # [B, 3]: anchor, length, delta
@@ -493,13 +567,17 @@ class DFlyHead:
         cos, sin = cos.contiguous(), sin.contiguous()
         for i in range(d.layers):
             a, s = h0.shape[i], f"{i}.self_attn."
-            ctx = [h0._ctx(st, d.index_layers[i], d.kv_layers[i], ctl[b, 1]) for b, (_, st) in enumerate(lanes)]
             x = h0._norm(h, f"{i}.input_layernorm.weight")
-            gate = h0._lin(x, s + "linear_gate.weight")
-            qres = h0._norm(h0._lin(x, s + "q_a_proj.weight"), s + "q_a_layernorm.weight")
+            if ("qkv", i) in grps:
+                gate, q_a = h0._lin_group(x, ("qkv", i))
+            else:
+                gate = h0._lin(x, s + "linear_gate.weight")
+                q_a = h0._lin(x, s + "q_a_proj.weight")
+            qres = h0._norm(q_a, s + "q_a_layernorm.weight")
             q = h0._lin(qres, s + "q_b_proj.weight").contiguous().view(B * Q, a.heads, a.qk)
             K_.rot(q, cos, sin, a.nope)
             own = h0._key_rows(x, s + "kv_a_proj_with_mqa.weight", s + "kv_a_layernorm.weight", cos, sin)
+            ctx = [h0._ctx(st, d.index_layers[i], d.kv_layers[i], ctl[b, 1]) for b, (_, st) in enumerate(lanes)]
             n = ctx[0][0].shape[0]
             Kl = torch.cat((torch.stack([cx[0] for cx in ctx]), own.view(B, Q, -1)), dim=1)
             ok = torch.stack([cx[1] for cx in ctx])
@@ -527,17 +605,38 @@ class DFlyHead:
             rel_all = h0.w(sc + "block_rel_bias").float()
             sink_b = h0.w(sc + "block_sink").float()
             gbias = h0.w(sc + "block_gate_bias").float()
+            use_hc_exl3 = ("hc_exl3",) in grps
+            use_hc_bf16 = ("hc_bf16",) in grps
+            fast_hm = bool(fn.opt_mm_big and fn.fused and dt == torch.bfloat16 and K_OPT.HAVE_TRITON)
             for j in range(depth):
                 slot = j + 1
                 cs, ss = cq[:, slot].contiguous(), sq[:, slot].contiguous()
                 inp = h0._corr_f(hN[:, slot], fn.embed(prev))
-                blk[:, slot] = h0._key_rows(inp, sc + "kv_in.weight", sc + "kv_a_layernorm.weight", cs, ss)
-                qres = h0._norm(h0._lin(inp, sc + "q_in.weight"), sc + "q_a_layernorm.weight")
+                if use_hc_bf16 and inp.shape[-1] == grps[("hc_bf16",)][0].shape[1]:
+                    cat_w, n_kv, n_bg = grps[("hc_bf16",)]
+                    kv_bg = fn._rows_mm(inp.contiguous(), cat_w).to(dt)
+                    ckv = kv_bg[:, :n_kv].contiguous()
+                    K_.norm(ckv[:, :R], h0._wb(sc + "kv_a_layernorm.weight"), c.rms_norm_eps, out=ckv[:, :R])
+                    K_.rot(ckv.view(B, 1, ckv.shape[1]), cs, ss, R)
+                    blk[:, slot] = ckv
+                    gate_lin = kv_bg[:, n_kv:n_kv + n_bg].contiguous()
+                else:
+                    blk[:, slot] = h0._key_rows(inp, sc + "kv_in.weight", sc + "kv_a_layernorm.weight", cs, ss)
+                    gate_lin = h0._lin(inp, sc + "block_gate.weight")
+                if use_hc_exl3:
+                    q_in, hc_g, hc_u = h0._lin_group(inp, ("hc_exl3",))
+                else:
+                    q_in = h0._lin(inp, sc + "q_in.weight")
+                    hc_g = h0._lin(inp, "hidden_correction.gate_proj.weight")
+                    hc_u = h0._lin(inp, "hidden_correction.up_proj.weight")
+                qres = h0._norm(q_in, sc + "q_a_layernorm.weight")
                 qb = h0._lin(qres, sc + "q_b_proj.weight").contiguous().view(B, a.heads, a.qk)
                 K_.rot(qb, cs, ss, a.nope)
-                qa = fn.mm(qb[..., :a.nope].transpose(0, 1), h0.hc_wk).to(dt).transpose(0, 1).contiguous()     # [B, heads, R]
+                if fast_hm:
+                    qa = K_OPT.heads_mm_bf16(qb[..., :a.nope], h0.hc_wk, bi=16)
+                else:
+                    qa = fn.mm(qb[..., :a.nope].transpose(0, 1), h0.hc_wk).to(dt).transpose(0, 1).contiguous()
                 ctx_read = fn.attend_lanes(qb, ctx_hc, ok_hc, h0.hc_wk, None, h0.hc_sink, a, B, 1, latent=True, qa=qa)
-                gate_lin = h0._lin(inp, sc + "block_gate.weight")
                 if opt_dfly:
                     mix = K_OPT.dfly_blk_mix(qa, qb[..., a.nope:], ctx_read, blk, rel_all, sink_b,
                                              gate_lin, gbias, slot, depth, a.qk ** -0.5)
@@ -557,9 +656,11 @@ class DFlyHead:
                     blk_read = fn.mm(torch.exp(lg - tot.unsqueeze(-1)), kb[..., :R].float())                         # [B, heads, R]
                     gate_b = torch.tanh(gate_lin.float() + gbias[:, slot][None, :])
                     mix = (ctx_read + blk_read * gate_b.unsqueeze(-1)).to(dt)
-                attn_out = h0._lin(fn.mm(mix.transpose(0, 1), h0.hc_wv).transpose(0, 1).to(dt).reshape(B, -1), sc + "o_proj.weight")
-                gm = F.silu(h0._lin(inp, "hidden_correction.gate_proj.weight"))
-                mlp_out = h0._lin(gm * h0._lin(inp, "hidden_correction.up_proj.weight"), "hidden_correction.down_proj.weight")
+                if fast_hm:
+                    attn_out = h0._lin(K_OPT.heads_mm_bf16(mix, h0.hc_wv, bi=16).reshape(B, -1), sc + "o_proj.weight")
+                else:
+                    attn_out = h0._lin(fn.mm(mix.transpose(0, 1), h0.hc_wv).transpose(0, 1).to(dt).reshape(B, -1), sc + "o_proj.weight")
+                mlp_out = h0._lin(F.silu(hc_g) * hc_u, "hidden_correction.down_proj.weight")
                 cc = hN[:, slot] + attn_out + mlp_out
                 if opt_dfly:
                     lg_j = h0._head_f(cc)

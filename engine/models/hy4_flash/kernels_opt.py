@@ -910,3 +910,113 @@ def dfly_blk_mix(qa: torch.Tensor, qr: torch.Tensor, ctx_read: torch.Tensor, blk
         R_P2=_pow2(R), RP_P2=_pow2(RP), S_P2=s_p2, num_warps=4,
     )
     return out
+
+
+# ------------------------------------------------------------------------------------ Wave 3: Tiled Router, Fused Group-Keys & Zero-Copy DFly2 Flash-MLA
+
+if HAVE_TRITON:
+
+    @triton.jit
+    def _router_gemv_sig_tile(X, W, OUT, M, K, N, s_x, s_w,
+                              KB: tl.constexpr, TM: tl.constexpr, TN: tl.constexpr):
+        """SPD-376: weight-reusing tiled router GEMV + sigmoid, 0-bit diff with K_._gemv(sigmoid=True).
+        Loads each router row w[j] once into registers and sweeps all m in [m0, m_end) using the exact
+        1D KB-width tl.sum reduction (num_warps=8) of K_._gemv."""
+        m0 = tl.program_id(0).to(tl.int64) * TM
+        j0 = tl.program_id(1).to(tl.int64) * TN
+        m_end = tl.minimum(m0 + TM, M)
+        k = tl.arange(0, KB)
+        msk = k < K
+        for jj in tl.static_range(TN):
+            j = j0 + jj
+            if j < N:
+                w = tl.load(W + j * s_w + k, mask=msk, other=0.0).to(tl.float32)
+                for m in range(m0, m_end):
+                    x = tl.load(X + m * s_x + k, mask=msk, other=0.0).to(tl.float32)
+                    acc = tl.sigmoid(tl.sum(x * w, axis=0) + tl.zeros([1], dtype=tl.float32))
+                    tl.store(OUT + m * N + j + tl.arange(0, 1), acc)
+
+    @triton.jit
+    def _gk_proj_ape(X, WV, WG, APE, VAL, GAT, M_RR, D, RR, s_x, s_wv, s_wg, s_ape,
+                     KB: tl.constexpr, TN: tl.constexpr):
+        """SPD-376: fused key_value + key_gate projections + intra_group_ape for group_keys_r (0-bit diff).
+        Reads tks[m, r, :] once and computes both projections with K_._gemv's exact 1D KB=128 num_warps=8 tree."""
+        mr = tl.program_id(0).to(tl.int64)
+        j0 = tl.program_id(1).to(tl.int64) * TN
+        r = mr % RR
+        k = tl.arange(0, KB)
+        msk = k < D
+        x = tl.load(X + mr * s_x + k, mask=msk, other=0.0).to(tl.float32)
+        for jj in tl.static_range(TN):
+            j = j0 + jj
+            if j < D:
+                wv = tl.load(WV + j * s_wv + k, mask=msk, other=0.0).to(tl.float32)
+                wg = tl.load(WG + j * s_wg + k, mask=msk, other=0.0).to(tl.float32)
+                val = tl.sum(x * wv, axis=0) + tl.zeros([1], dtype=tl.float32)
+                gat = tl.sum(x * wg, axis=0) + tl.load(APE + r * s_ape + j + tl.arange(0, 1)).to(tl.float32)
+                tl.store(VAL + mr * D + j + tl.arange(0, 1), val)
+                tl.store(GAT + mr * D + j + tl.arange(0, 1), gat)
+
+    @triton.jit
+    def _gk_pool_norm(VAL, GAT, WN, OUT, D, eps, KB: tl.constexpr):
+        """SPD-376: fused 4-row softmax pool + K_._norm for group_keys_r (0-bit diff with enable_fp_fusion=False)."""
+        m = tl.program_id(0).to(tl.int64)
+        k = tl.arange(0, KB)
+        msk = k < D
+        b0 = (m * 4) * D
+        v0 = tl.load(VAL + b0 + k, mask=msk, other=0.0)
+        v1 = tl.load(VAL + b0 + D + k, mask=msk, other=0.0)
+        v2 = tl.load(VAL + b0 + 2 * D + k, mask=msk, other=0.0)
+        v3 = tl.load(VAL + b0 + 3 * D + k, mask=msk, other=0.0)
+        g0 = tl.load(GAT + b0 + k, mask=msk, other=0.0)
+        g1 = tl.load(GAT + b0 + D + k, mask=msk, other=0.0)
+        g2 = tl.load(GAT + b0 + 2 * D + k, mask=msk, other=0.0)
+        g3 = tl.load(GAT + b0 + 3 * D + k, mask=msk, other=0.0)
+        mx = tl.maximum(tl.maximum(g0, g1), tl.maximum(g2, g3))
+        e0 = _ld.exp(g0 - mx)
+        e1 = _ld.exp(g1 - mx)
+        e2 = _ld.exp(g2 - mx)
+        e3 = _ld.exp(g3 - mx)
+        z = ((e0 + e1) + e2) + e3
+        pooled = (((v0 * e0) + (v1 * e1)) + (v2 * e2)) + (v3 * e3)
+        p = _ld.div_rn(pooled, z)
+        p = tl.where(msk, p, 0.0)
+        n = (p * (1.0 / tl.sqrt(tl.sum(p * p, axis=0) / D + eps))).to(tl.bfloat16)
+        wn = tl.load(WN + k, mask=msk, other=0.0).to(tl.float32)
+        tl.store(OUT + m * D + k, (wn * n.to(tl.float32)).to(tl.bfloat16), mask=msk)
+
+
+def router_tiled(x: torch.Tensor, w: torch.Tensor, bias: torch.Tensor, k: int, scale: float, renorm: bool) -> tuple:
+    """SPD-376: tiled weight-reusing sigmoid router, 0-bit diff with K_.router."""
+    from engine.models.hy4_flash import kernels as K_
+    M, K = x.shape
+    E = w.shape[0]
+    KB = _pow2(K)
+    if KB > 4096 or M == 0:
+        return K_.router(x, w, bias, k, scale, renorm)
+    sc = torch.empty(M, E, dtype=torch.float32, device=x.device)
+    TM, TN = 12, 1
+    _router_gemv_sig_tile[(triton.cdiv(M, TM), triton.cdiv(E, TN))](
+        x, w, sc, M, K, E, x.stride(0), w.stride(0), KB=KB, TM=TM, TN=TN, num_warps=8)
+    ids = torch.empty(M, k, dtype=torch.int32, device=x.device)
+    wts = torch.empty(M, k, dtype=torch.float32, device=x.device)
+    K_._router_topk[(M,)](sc, bias, ids, wts, E, scale, EB=_pow2(E), KK=k, NORM=renorm, num_warps=4)
+    return ids, wts
+
+
+def group_keys_fused(tks: torch.Tensor, wv: torch.Tensor, wg: torch.Tensor, ape: torch.Tensor,
+                     wn: torch.Tensor, eps: float) -> torch.Tensor:
+    """SPD-376: 2-launch fused group_keys_r (0-bit diff with K_.gemv + softmax pool + K_.norm)."""
+    M, rr, D = tks.shape
+    KB = _pow2(D)
+    flat = tks.reshape(M * rr, D).contiguous()
+    val = torch.empty(M * rr, D, dtype=torch.float32, device=tks.device)
+    gat = torch.empty(M * rr, D, dtype=torch.float32, device=tks.device)
+    TN = 8
+    _gk_proj_ape[(M * rr, triton.cdiv(D, TN))](
+        flat, wv, wg, ape, val, gat, M * rr, D, rr,
+        flat.stride(0), wv.stride(0), wg.stride(0), ape.stride(0),
+        KB=KB, TN=TN, num_warps=8)
+    out = torch.empty(M, D, dtype=torch.bfloat16, device=tks.device)
+    _gk_pool_norm[(M,)](val, gat, wn, out, D, float(eps), KB=KB, num_warps=8, enable_fp_fusion=False)
+    return out

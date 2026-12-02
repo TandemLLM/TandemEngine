@@ -1,4 +1,13 @@
 
+// Non-PDL plain launcher for Hy4 kernels that do not emit griddepcontrol.wait (hy4_zmat, hy4_moe_prefill).
+template <typename... KArgs, typename... Args>
+static void hy4_launch_plain(void (*k)(KArgs...), dim3 grid, dim3 block, size_t smem, cudaStream_t st, Args... args) {
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = grid; cfg.blockDim = block; cfg.dynamicSmemBytes = smem; cfg.stream = st;
+    cudaError_t e = cudaLaunchKernelEx(&cfg, k, static_cast<KArgs>(args)...);
+    TORCH_CHECK(e == cudaSuccess, "hy4_native launch: ", cudaGetErrorString(e));
+}
+
 // ------------------------------------------------------------------- Hy4-flash: the value half, packed
 // The attention's value half is a slice of kv_b_proj's output columns a head: head h owns columns
 // [h per + off, h per + off + V) and reads its own input row (the head's weighted latent sum). One CTA a

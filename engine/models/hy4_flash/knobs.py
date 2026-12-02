@@ -47,7 +47,7 @@ KNOBS: dict[str, tuple] = {
     'HY4_MOE_AS': ('1', 'engine/models/hy4_flash/engine.py'),
     # SPD-345: a hyper-connection in one launch from this many rows (the three launches' statements in one program,
     # their bits); 0: always the three launches
-    'HY4_HC_FUSED_MIN': ('16', 'engine/models/hy4_flash/kernels.py'),
+    'HY4_HC_FUSED_MIN': ('1', 'engine/models/hy4_flash/kernels.py'),
     # SPD-345: the DFly2 head on the row kernels (1: norms, rotary, softmax and attention on the row kernels, the
     # projections on dense_rows, the experts grouped; a packed round of any width drafts each lane's lone tokens), or
     # the torch arithmetic before (0). The draft's bits are its own either way; the target's verify decides the text

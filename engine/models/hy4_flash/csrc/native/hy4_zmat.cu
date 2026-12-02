@@ -35,20 +35,20 @@ template <int MODE>
 __device__ __forceinline__ const __nv_bfloat16* zm_row_ptr(const ZMatSrc& s, int m, int j) {
     if constexpr (MODE == 1) {
         // 1-slot window: wsrc < Wn -> base[wsrc], else scr[wsrc - Wn]
-        const int64_t ws = __ldg(s.idx + (int64_t)m * s.n + j);
+        const int64_t ws = s.idx[(int64_t)m * s.n + j];
         if (ws >= s.cap) {
             return s.scr + (ws - s.cap) * s.scr_stride;
         }
         return s.base + ws * s.C;
     } else if constexpr (MODE == 0) {
         // 1-slot sparse: pq >= Lt -> scr[anc[m, clamp(pq - Lt, 0, block-1)]], else base[clamp(pq, 0, cap-1)]
-        const int64_t pq = __ldg(s.idx + (int64_t)m * s.n + j);
-        const int64_t l = __ldg(s.lt);
+        const int64_t pq = s.idx[(int64_t)m * s.n + j];
+        const int64_t l = *s.lt;
         if (pq >= l) {
             int64_t off = pq - l;
             if (off < 0) off = 0;
             if (off >= s.block) off = s.block - 1;
-            const int64_t row = __ldg(s.anc + (int64_t)m * s.anc_stride + off);
+            const int64_t row = s.anc[(int64_t)m * s.anc_stride + off];
             return s.scr + row * s.scr_stride;
         }
         int64_t row = pq;
@@ -58,29 +58,29 @@ __device__ __forceinline__ const __nv_bfloat16* zm_row_ptr(const ZMatSrc& s, int
     } else if constexpr (MODE == 3) {
         // multi-slot window: wfl ? scr[widx] : lane_base[layer_off + widx * C]
         const int64_t idx_pos = (int64_t)m * s.n + j;
-        const int64_t row = __ldg(s.idx + idx_pos);
-        if (__ldg(s.flag + idx_pos) != 0) {
+        const int64_t row = s.idx[idx_pos];
+        if (s.flag[idx_pos] != 0) {
             return s.scr + row * s.scr_stride;
         }
-        const int64_t ln = __ldg(s.lane + m);
-        const __nv_bfloat16* lbase = reinterpret_cast<const __nv_bfloat16*>(__ldg(s.ptrs + ln)) + s.layer_off;
+        const int64_t ln = s.lane[m];
+        const __nv_bfloat16* lbase = reinterpret_cast<const __nv_bfloat16*>(s.ptrs[ln]) + s.layer_off;
         return lbase + row * s.C;
     } else {
         // MODE == 2: multi-slot sparse
-        const int64_t pq = __ldg(s.idx + (int64_t)m * s.n + j);
-        const int64_t l = __ldg(s.lt + m);
+        const int64_t pq = s.idx[(int64_t)m * s.n + j];
+        const int64_t l = s.lt[m];
         if (pq >= l) {
             int64_t off = pq - l;
             if (off < 0) off = 0;
             if (off >= s.block) off = s.block - 1;
-            const int64_t row = __ldg(s.anc + (int64_t)m * s.anc_stride + off);
+            const int64_t row = s.anc[(int64_t)m * s.anc_stride + off];
             return s.scr + row * s.scr_stride;
         }
         int64_t row = pq;
         if (row < 0) row = 0;
         if (row >= s.cap) row = s.cap - 1;
-        const int64_t ln = __ldg(s.lane + m);
-        const __nv_bfloat16* lbase = reinterpret_cast<const __nv_bfloat16*>(__ldg(s.ptrs + ln)) + s.layer_off;
+        const int64_t ln = s.lane[m];
+        const __nv_bfloat16* lbase = reinterpret_cast<const __nv_bfloat16*>(s.ptrs[ln]) + s.layer_off;
         return lbase + row * s.C;
     }
 }
@@ -160,10 +160,10 @@ __global__ void __launch_bounds__(128) hy4_zmat_score_kernel(
             const int kin = kt * 16;
             const uint32_t* alo = reinterpret_cast<const uint32_t*>(qa_lo0 + k0 + kin);
             const uint32_t* ahi = reinterpret_cast<const uint32_t*>(qa_hi0 + k0 + kin);
-            const uint32_t a0 = __ldg(alo + t);
-            const uint32_t a1 = __ldg(ahi + t);
-            const uint32_t a2 = __ldg(alo + t + 4);
-            const uint32_t a3 = __ldg(ahi + t + 4);
+            const uint32_t a0 = alo[t];
+            const uint32_t a1 = ahi[t];
+            const uint32_t a2 = alo[t + 4];
+            const uint32_t a3 = ahi[t + 4];
             const int k_u32 = kin >> 1;
 #pragma unroll
             for (int jn = 0; jn < NT; ++jn) {
@@ -205,10 +205,10 @@ __global__ void __launch_bounds__(128) hy4_zmat_score_kernel(
             const int kin = kt * 16;
             const uint32_t* alo = reinterpret_cast<const uint32_t*>(qr_lo0 + kin);
             const uint32_t* ahi = reinterpret_cast<const uint32_t*>(qr_hi0 + kin);
-            const uint32_t a0 = __ldg(alo + t);
-            const uint32_t a1 = __ldg(ahi + t);
-            const uint32_t a2 = __ldg(alo + t + 4);
-            const uint32_t a3 = __ldg(ahi + t + 4);
+            const uint32_t a0 = alo[t];
+            const uint32_t a1 = ahi[t];
+            const uint32_t a2 = alo[t + 4];
+            const uint32_t a3 = ahi[t + 4];
             const int k_u32 = kin >> 1;
 #pragma unroll
             for (int jn = 0; jn < NT; ++jn) {
@@ -307,10 +307,10 @@ __global__ void __launch_bounds__(128) hy4_zmat_pv_kernel(
             const int jin = kt * 16;
             const uint32_t* alo = reinterpret_cast<const uint32_t*>(p_lo0 + k0 + jin);
             const uint32_t* ahi = reinterpret_cast<const uint32_t*>(p_hi0 + k0 + jin);
-            const uint32_t a0 = __ldg(alo + t);
-            const uint32_t a1 = __ldg(ahi + t);
-            const uint32_t a2 = __ldg(alo + t + 4);
-            const uint32_t a3 = __ldg(ahi + t + 4);
+            const uint32_t a0 = alo[t];
+            const uint32_t a1 = ahi[t];
+            const uint32_t a2 = alo[t + 4];
+            const uint32_t a3 = ahi[t + 4];
             const int r0 = jin + 2 * t;
             const int r1 = r0 + 1;
             const int r2 = r0 + 8;
@@ -386,18 +386,18 @@ static void zm_score_dispatch(int mode, int H, int M, int n,
     int64_t sqa_m = qa.stride(0), sqa_h = qa.stride(1), sqr_m = qr.stride(0), sqr_h = qr.stride(1);
     if (H == 64) {
         switch (mode) {
-            case 0: launch(hy4_zmat_score_kernel<0, 64, SEP_PART>, grid, blk, smem, st, qa_p, sqa_m, sqa_h, qr_p, sqr_m, sqr_h, src, so_p, scale); break;
-            case 1: launch(hy4_zmat_score_kernel<1, 64, SEP_PART>, grid, blk, smem, st, qa_p, sqa_m, sqa_h, qr_p, sqr_m, sqr_h, src, so_p, scale); break;
-            case 2: launch(hy4_zmat_score_kernel<2, 64, SEP_PART>, grid, blk, smem, st, qa_p, sqa_m, sqa_h, qr_p, sqr_m, sqr_h, src, so_p, scale); break;
-            case 3: launch(hy4_zmat_score_kernel<3, 64, SEP_PART>, grid, blk, smem, st, qa_p, sqa_m, sqa_h, qr_p, sqr_m, sqr_h, src, so_p, scale); break;
+            case 0: hy4_launch_plain(hy4_zmat_score_kernel<0, 64, SEP_PART>, grid, blk, smem, st, qa_p, sqa_m, sqa_h, qr_p, sqr_m, sqr_h, src, so_p, scale); break;
+            case 1: hy4_launch_plain(hy4_zmat_score_kernel<1, 64, SEP_PART>, grid, blk, smem, st, qa_p, sqa_m, sqa_h, qr_p, sqr_m, sqr_h, src, so_p, scale); break;
+            case 2: hy4_launch_plain(hy4_zmat_score_kernel<2, 64, SEP_PART>, grid, blk, smem, st, qa_p, sqa_m, sqa_h, qr_p, sqr_m, sqr_h, src, so_p, scale); break;
+            case 3: hy4_launch_plain(hy4_zmat_score_kernel<3, 64, SEP_PART>, grid, blk, smem, st, qa_p, sqa_m, sqa_h, qr_p, sqr_m, sqr_h, src, so_p, scale); break;
             default: TORCH_CHECK(false, "hy4_zmat_score mode");
         }
     } else if (H == 32) {
         switch (mode) {
-            case 0: launch(hy4_zmat_score_kernel<0, 32, SEP_PART>, grid, blk, smem, st, qa_p, sqa_m, sqa_h, qr_p, sqr_m, sqr_h, src, so_p, scale); break;
-            case 1: launch(hy4_zmat_score_kernel<1, 32, SEP_PART>, grid, blk, smem, st, qa_p, sqa_m, sqa_h, qr_p, sqr_m, sqr_h, src, so_p, scale); break;
-            case 2: launch(hy4_zmat_score_kernel<2, 32, SEP_PART>, grid, blk, smem, st, qa_p, sqa_m, sqa_h, qr_p, sqr_m, sqr_h, src, so_p, scale); break;
-            case 3: launch(hy4_zmat_score_kernel<3, 32, SEP_PART>, grid, blk, smem, st, qa_p, sqa_m, sqa_h, qr_p, sqr_m, sqr_h, src, so_p, scale); break;
+            case 0: hy4_launch_plain(hy4_zmat_score_kernel<0, 32, SEP_PART>, grid, blk, smem, st, qa_p, sqa_m, sqa_h, qr_p, sqr_m, sqr_h, src, so_p, scale); break;
+            case 1: hy4_launch_plain(hy4_zmat_score_kernel<1, 32, SEP_PART>, grid, blk, smem, st, qa_p, sqa_m, sqa_h, qr_p, sqr_m, sqr_h, src, so_p, scale); break;
+            case 2: hy4_launch_plain(hy4_zmat_score_kernel<2, 32, SEP_PART>, grid, blk, smem, st, qa_p, sqa_m, sqa_h, qr_p, sqr_m, sqr_h, src, so_p, scale); break;
+            case 3: hy4_launch_plain(hy4_zmat_score_kernel<3, 32, SEP_PART>, grid, blk, smem, st, qa_p, sqa_m, sqa_h, qr_p, sqr_m, sqr_h, src, so_p, scale); break;
             default: TORCH_CHECK(false, "hy4_zmat_score mode");
         }
     } else {
@@ -416,18 +416,18 @@ static void zm_pv_dispatch(int mode, int H, int M,
     auto* mo_p = (__nv_bfloat16*)mix_out.data_ptr();
     if (H == 64) {
         switch (mode) {
-            case 0: launch(hy4_zmat_pv_kernel<0, 64, SEP_PART>, grid, blk, smem, st, p_p, src, mo_p); break;
-            case 1: launch(hy4_zmat_pv_kernel<1, 64, SEP_PART>, grid, blk, smem, st, p_p, src, mo_p); break;
-            case 2: launch(hy4_zmat_pv_kernel<2, 64, SEP_PART>, grid, blk, smem, st, p_p, src, mo_p); break;
-            case 3: launch(hy4_zmat_pv_kernel<3, 64, SEP_PART>, grid, blk, smem, st, p_p, src, mo_p); break;
+            case 0: hy4_launch_plain(hy4_zmat_pv_kernel<0, 64, SEP_PART>, grid, blk, smem, st, p_p, src, mo_p); break;
+            case 1: hy4_launch_plain(hy4_zmat_pv_kernel<1, 64, SEP_PART>, grid, blk, smem, st, p_p, src, mo_p); break;
+            case 2: hy4_launch_plain(hy4_zmat_pv_kernel<2, 64, SEP_PART>, grid, blk, smem, st, p_p, src, mo_p); break;
+            case 3: hy4_launch_plain(hy4_zmat_pv_kernel<3, 64, SEP_PART>, grid, blk, smem, st, p_p, src, mo_p); break;
             default: TORCH_CHECK(false, "hy4_zmat_pv mode");
         }
     } else if (H == 32) {
         switch (mode) {
-            case 0: launch(hy4_zmat_pv_kernel<0, 32, SEP_PART>, grid, blk, smem, st, p_p, src, mo_p); break;
-            case 1: launch(hy4_zmat_pv_kernel<1, 32, SEP_PART>, grid, blk, smem, st, p_p, src, mo_p); break;
-            case 2: launch(hy4_zmat_pv_kernel<2, 32, SEP_PART>, grid, blk, smem, st, p_p, src, mo_p); break;
-            case 3: launch(hy4_zmat_pv_kernel<3, 32, SEP_PART>, grid, blk, smem, st, p_p, src, mo_p); break;
+            case 0: hy4_launch_plain(hy4_zmat_pv_kernel<0, 32, SEP_PART>, grid, blk, smem, st, p_p, src, mo_p); break;
+            case 1: hy4_launch_plain(hy4_zmat_pv_kernel<1, 32, SEP_PART>, grid, blk, smem, st, p_p, src, mo_p); break;
+            case 2: hy4_launch_plain(hy4_zmat_pv_kernel<2, 32, SEP_PART>, grid, blk, smem, st, p_p, src, mo_p); break;
+            case 3: hy4_launch_plain(hy4_zmat_pv_kernel<3, 32, SEP_PART>, grid, blk, smem, st, p_p, src, mo_p); break;
             default: TORCH_CHECK(false, "hy4_zmat_pv mode");
         }
     } else {
