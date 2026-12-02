@@ -68,4 +68,14 @@ KNOBS: dict[str, tuple] = {
     # SPD-349: a packed DFly2 round (several lanes' drafts in one pass) from its CUDA graph, one a set of heads (1), or
     # launched one by one (0); the same bits
     'HY4_PACK_GRAPH': ('1', 'engine/models/hy4_flash/dfly.py'),
+    # SPD-370: coupled Gumbel-max drafting on DFly2 for keyed sampled requests (FRESH_SEED=auto / seeded T>0):
+    # drafts match target keyed noise so acceptance rises while preserving exact keyed target draws bit-for-bit
+    'HY4_DFLY_COUPLED': ('0', 'engine/models/hy4_flash/dfly.py'),
+    'HY4_DFLY_COUPLED_TAU': ('0.85', 'engine/models/hy4_flash/dfly.py'),
+    'HY4_DFLY_COUPLED_FILTER': ('1', 'engine/models/hy4_flash/dfly.py'),
+    'HY4_DFLY_COUPLED_SIB_MARGIN': ('-1.0', 'engine/models/hy4_flash/dfly.py'),
+    # SPD-370: zero-materialization decode attention kernels (direct gather into m16n8k16 score & PV, 0-bit diff)
+    'HY4_ZMAT': ('1', 'engine/models/hy4_flash/engine.py'),
+    # SPD-374: layer-major text prefill window size in rows (8192 = 2x4096, 0-bit diff, WINDOW_GRANT-gated; 0 off)
+    'HY4_PF_WINDOW': ('0', 'engine/models/hy4_flash/serving.py'),
 }

@@ -50,8 +50,8 @@ from engine.models.hy4_flash.ref import Hy4FlashRef, rotate
 
 #: rows a block may hold: the anchor and 31 drafted rows (the row kernels' limit)
 BLOCK = 32
-#: rows `dense_rows` takes in one call (the m16n8k16 tile's rows); a block past it goes in slices of this many
-ROWS_TILE = 16
+#: rows `dense_rows` takes in one call (fn_dense_rows supports M=1..32 with MG=2, 0-bit diff)
+ROWS_TILE = 32
 #: SPD-349 / SPD-365: the joint row pass's padded row counts (finer 6/10/14 buckets cut 2-slot padding waste)
 JOINT_ROWS = (4, 6, 8, 10, 12, 14, 16, 24, 32, 40, 48, 64)
 JOINT_LANES = 8
@@ -332,6 +332,10 @@ class Hy4FlashEngine(Hy4FlashRef):
         self.opt_gemv_tile = True
         self.opt_prefill_moe = True
         self.opt_dfly = True
+        self.opt_zmat = True
+        self._zmat_sep_part = False
+        self._zmat_avail = bool(self.kernels and dtype == torch.bfloat16 and NV.available(self.device))
+        self._epin: dict = {}
         self.prompt_hidden = None
         self.layer_yield = None
         self.stats = {"rows": 0, "blocks": 0, "prefill_rows": 0, "engram_rows": 0}
@@ -638,7 +642,7 @@ class Hy4FlashEngine(Hy4FlashRef):
         a = self.cfg.attn(li)
         R = self.cfg.kv_lora_rank
         if self.fused and M > 1:
-            if self.opt_mm_big and M >= 12 and self.dtype == torch.bfloat16:
+            if self.opt_mm_big and M >= 2 and self.dtype == torch.bfloat16:
                 return K_OPT.heads_mm_bf16(q[..., :a.nope], self.wk[li], bi=16)
             return self.mm(q[..., :a.nope].transpose(0, 1), self.wk[li]).to(self.dtype).transpose(0, 1)
         return self.mm(q[..., :a.nope].reshape(M * a.heads, 1, a.nope), self.wk[li]).view(M, a.heads, R).to(self.dtype)
@@ -659,7 +663,7 @@ class Hy4FlashEngine(Hy4FlashRef):
         cfg, a = self.cfg, self.cfg.attn(li)
         M, n, R = K.shape[0], K.shape[1], cfg.kv_lora_rank
         qa = self._attend_qa(q, li, M)
-        if self.fused and self.opt_mm_big and M >= 12 and self.dtype == torch.bfloat16:
+        if self.fused and self.opt_mm_big and M >= 2 and self.dtype == torch.bfloat16:
             s = (K_OPT.mm_big(qa, K[..., :R].transpose(1, 2), bi_bf16=16)
                  + K_OPT.mm_big(q[..., a.nope:], K[..., R:].transpose(1, 2), bi_bf16=16)) * (a.qk ** -0.5)
         else:
@@ -670,10 +674,29 @@ class Hy4FlashEngine(Hy4FlashRef):
             s = torch.cat((s.masked_fill(~valid[:, None, :], float("-inf")), self.sinks[li].expand(M, -1, -1)), dim=-1)
             e = torch.exp(s - s.amax(dim=-1, keepdim=True))
             p = (e / self.rsum(e.view(M * a.heads, n + 1)).view(M, a.heads, 1))[..., :n].to(self.dtype)
-        if self.fused and self.opt_mm_big and M >= 12 and self.dtype == torch.bfloat16:
+        if self.fused and self.opt_mm_big and M >= 2 and self.dtype == torch.bfloat16:
             mix = K_OPT.mm_big(p, K[..., :R], bi_bf16=16, out_bf16=True)
         else:
             mix = self.mm(p, K[..., :R]).to(self.dtype)
+        return self._attend_wv(mix, li, M)
+
+    def _can_zmat(self, a, n: int) -> bool:
+        return (self.opt_zmat and self._zmat_avail and self.fused and self.dtype == torch.bfloat16
+                and a.heads in (32, 64) and self.cfg.kv_lora_rank == 512 and a.rope == 64 and n % 64 == 0)
+
+    def attend_zmat(self, q: torch.Tensor, valid: torch.Tensor, li: int, mode: int,
+                    base_or_ptrs: torch.Tensor, scr: torch.Tensor, idx: torch.Tensor,
+                    aux1: torch.Tensor, aux2: torch.Tensor, lane: torch.Tensor,
+                    layer_off: int, cap: int) -> torch.Tensor:
+        """Zero-materialization decode attention: indirect-gather m16n8k16 score -> K_.softmax_sink -> indirect PV."""
+        a = self.cfg.attn(li)
+        M = q.shape[0]
+        qa = self._attend_qa(q, li, M)
+        s = NV.zmat_score(qa, q[..., a.nope:], base_or_ptrs, scr, idx, aux1, aux2, lane,
+                          mode, layer_off, cap, BLOCK, a.qk ** -0.5, sep_part=self._zmat_sep_part)
+        p = K_.softmax_sink(s, valid, self.sinks[li])
+        mix = NV.zmat_pv(p, base_or_ptrs, scr, idx, aux1, aux2, lane,
+                         mode, layer_off, cap, BLOCK, sep_part=self._zmat_sep_part)
         return self._attend_wv(mix, li, M)
 
     def attend_lanes(self, q: torch.Tensor, Kl: torch.Tensor, valid: torch.Tensor, wk: torch.Tensor, wv: torch.Tensor | None,
@@ -1005,12 +1028,22 @@ class Hy4FlashEngine(Hy4FlashRef):
                 pi = st.pick_layers.index(li)
                 rbm["pick_q"][pi, sl].copy_(pq)
                 rbm["pick_ok"][pi, sl].copy_(valid)
-            Kr = (K_OPT.gather_1slot(st.lat[li], st.blat[li], pq, Lt, c["anc"], BLOCK) if self.opt_gather_1slot
-                  else self._gather(st.lat[li], st.blat[li], pq, Lt, c["anc"]))
-            ao = self.attend_r(q, Kr, valid, li).reshape(M, -1)
+            if self._can_zmat(a, NS):
+                ao = self.attend_zmat(q, valid, li, 0, st.lat[li], st.blat[li], pq, Lt, c["anc"], pq,
+                                      0, st.lat[li].shape[0]).reshape(M, -1)
+            else:
+                Kr = (K_OPT.gather_1slot(st.lat[li], st.blat[li], pq, Lt, c["anc"], BLOCK) if self.opt_gather_1slot
+                      else self._gather(st.lat[li], st.blat[li], pq, Lt, c["anc"]))
+                ao = self.attend_r(q, Kr, valid, li).reshape(M, -1)
         else:
-            Kr, valid = torch.cat((st.win[li], st.blat[li]))[c["wsrc"]], c["wval"]
-            ao = self.attend_r(q, Kr, valid, li).reshape(M, -1)
+            Wn = cfg.sliding_window
+            if self._can_zmat(a, Wn):
+                wsrc = c["wsrc"]
+                ao = self.attend_zmat(q, c["wval"], li, 1, st.win[li], st.blat[li], wsrc, wsrc, wsrc, wsrc,
+                                      0, Wn).reshape(M, -1)
+            else:
+                Kr, valid = torch.cat((st.win[li], st.blat[li]))[c["wsrc"]], c["wval"]
+                ao = self.attend_r(q, Kr, valid, li).reshape(M, -1)
         y = K_.mul_sigmoid(ao, gate) if self._ms else (ao * torch.sigmoid(gate))
         return K_.norm(self.lin1(y, self.w(p_ + "o_proj.weight")), self.w(p_ + "post_proj_norm.weight"), eps)
 
@@ -1622,12 +1655,21 @@ class Hy4FlashEngine(Hy4FlashRef):
                 pi = st0.pick_layers.index(li)
                 jp["pick_q"][pi, :M].copy_(pq)
                 jp["pick_ok"][pi, :M].copy_(valid)
-            Kr = self._gather_m(0, si * st0.cap * C, st0.cap, C, jp["blat"][li], pq, c)
-            ao = self.attend_r(q, Kr, valid, li).reshape(M, -1)
+            if self._can_zmat(a, NS):
+                ao = self.attend_zmat(q, valid, li, 2, jp["ptr"][0], jp["blat"][li], pq, c["Lt"], c["anc"], c["lane"],
+                                      si * st0.cap * C, st0.cap).reshape(M, -1)
+            else:
+                Kr = self._gather_m(0, si * st0.cap * C, st0.cap, C, jp["blat"][li], pq, c)
+                ao = self.attend_r(q, Kr, valid, li).reshape(M, -1)
         else:
             wi = self._widx_of[li]
-            Kr = K_.gather_lanes(c["widx"], c["wfl"], c["lane"], jp["ptr"][2], wi * cfg.sliding_window * C, C, jp["blat"][li], C)
-            ao = self.attend_r(q, Kr, c["wval"], li).reshape(M, -1)
+            Wn = cfg.sliding_window
+            if self._can_zmat(a, Wn):
+                ao = self.attend_zmat(q, c["wval"], li, 3, jp["ptr"][2], jp["blat"][li], c["widx"], c["wfl"], c["widx"], c["lane"],
+                                      wi * Wn * C, Wn).reshape(M, -1)
+            else:
+                Kr = K_.gather_lanes(c["widx"], c["wfl"], c["lane"], jp["ptr"][2], wi * Wn * C, C, jp["blat"][li], C)
+                ao = self.attend_r(q, Kr, c["wval"], li).reshape(M, -1)
         y = K_.mul_sigmoid(ao, gate) if self._ms else (ao * torch.sigmoid(gate))
         return K_.norm(self.lin1(y, self.w(p_ + "o_proj.weight")), self.w(p_ + "post_proj_norm.weight"), eps)
 
@@ -1866,12 +1908,11 @@ class Hy4FlashEngine(Hy4FlashRef):
         reference sums."""
         cfg = self.cfg
         c = self._v2_begin(tokens, st, reads=reads)
-        last_e = self._elayers[-1] if self._elayers else -1
+        if next_grams is not None and next_box is not None and self.hashes:
+            # Queue chunk c+1's Engram reads right behind chunk c's layers in the priority 1-worker FIFO
+            next_box["reads"] = self._engram_reads(next_grams)
         for li in range(cfg.num_hidden_layers):
             x, post = self._v2_attn(c, li)
-            if li == last_e and next_grams is not None and next_box is not None:
-                # Overlap chunk c+1's Engram O_DIRECT reads with layers 32..41 of chunk c
-                next_box["reads"] = self._engram_reads(next_grams)
             c["pend"] = (self._mlp_chunk_v2(x, li), post)
             if li + 1 < cfg.num_hidden_layers:
                 self._yield_layer()
@@ -1985,12 +2026,12 @@ class Hy4FlashEngine(Hy4FlashRef):
         return out
 
     def _engram_reads(self, grams: torch.Tensor) -> dict:
-        """SPD-319 / SPD-367: a chunk's n-grams [T, n] -> {Engram layer: (its ids' shape, the future of its rows)}:
-        every layer's ids hashed here, then submitted across all Engram tables concurrently so each table's O_DIRECT
-        AIO queue runs in parallel while the GPU computes layer 0..31."""
+        """SPD-319 / SPD-370: a chunk's n-grams [T, n] -> {Engram layer: (its ids' shape, the future of its rows)}:
+        submitted in strict layer order (L1 -> L11 -> L21 -> L31) to a single FIFO AIO worker so Layer 1 gets 100%
+        NVMe IOPS first without 4-thread contention and next-chunk reads start immediately after L31."""
         if self._reader is None:
             from concurrent.futures import ThreadPoolExecutor
-            self._reader = ThreadPoolExecutor(max(1, len(self._elayers)), thread_name_prefix="hy4-table-rows")
+            self._reader = ThreadPoolExecutor(1, thread_name_prefix="hy4-table-rows")
         out = {}
         for li in self._elayers:
             ids = self.hashes[li].ids(grams)
@@ -1998,20 +2039,42 @@ class Hy4FlashEngine(Hy4FlashRef):
         return out
 
     def _engram_read(self, li: int, ids: torch.Tensor) -> torch.Tensor:
-        """The reader thread's job: deduplicate across the whole chunk before slicing by TABLE_PIECE (so decode steps
-        never wait long for the table lock while repeated n-grams are looked up once)."""
+        """The reader thread's job: whole-chunk dedup + single 4 KiB block coalescing dispatched in decode-friendly
+        8192-block slices with reusable ping-pong pinned buffers (eliminates per-chunk cudaHostAlloc stalls)."""
         import numpy as np
         t, flat = self.tables[li], ids.reshape(-1).cpu()
         if self.prefill_fast and self.fused and hasattr(t, "gather_packed") and hasattr(t, "head_of"):
             arr = flat.numpy()
-            if arr.size > TABLE_PIECE:
+            if arr.size > TABLE_PIECE and hasattr(t, "gather_packed_chunked"):
+                uniq_np, inv_np = np.unique(arr, return_inverse=True)
+                got = t.gather_packed_chunked(torch.from_numpy(uniq_np), slice_blocks=8192)
+                pk_np = got.numpy()[inv_np]
+            elif arr.size > TABLE_PIECE:
                 uniq_np, inv_np = np.unique(arr, return_inverse=True)
                 uniq_t = torch.from_numpy(uniq_np)
                 got = torch.cat([t.gather_packed(uniq_t[i:i + TABLE_PIECE]) for i in range(0, uniq_t.shape[0], TABLE_PIECE)])
-                pk = torch.from_numpy(got.numpy()[inv_np])
+                pk_np = got.numpy()[inv_np]
             else:
-                pk = t.gather_packed(flat)
-            return ("packed", pk.pin_memory(), t.head_of(flat).to(torch.int32).pin_memory())
+                pk_np = t.gather_packed(flat).numpy()
+            n_rows, w_dim = pk_np.shape
+            hd_np = np.clip(np.searchsorted(t.offsets.numpy(), arr, side="right") - 1, 0, t.offsets.numel() - 1).astype(np.int32)
+            if self.device.type == "cuda":
+                slot = self._epin.setdefault(li, {"idx": 0, "bufs": [None, None]})
+                bi = slot["idx"] & 1
+                slot["idx"] += 1
+                cur = slot["bufs"][bi]
+                if cur is None or cur[0].shape[0] < n_rows or cur[0].shape[1] != w_dim:
+                    pk_p = torch.empty((n_rows, w_dim), dtype=torch.int16, pin_memory=True)
+                    hd_p = torch.empty((n_rows,), dtype=torch.int32, pin_memory=True)
+                    slot["bufs"][bi] = (pk_p, hd_p)
+                else:
+                    pk_p, hd_p = cur
+                pk_v = pk_p[:n_rows]
+                hd_v = hd_p[:n_rows]
+                pk_v.numpy()[:] = pk_np
+                hd_v.numpy()[:] = hd_np
+                return ("packed", pk_v, hd_v)
+            return ("packed", torch.from_numpy(pk_np), torch.from_numpy(hd_np))
         return torch.cat([t.gather(flat[i:i + TABLE_PIECE], dtype=self.dtype) for i in range(0, max(flat.shape[0], 1), TABLE_PIECE)])
 
     def _engram_take(self, li: int, job: tuple) -> torch.Tensor:

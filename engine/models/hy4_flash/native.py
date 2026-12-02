@@ -15,6 +15,7 @@ from engine.settings import SETTINGS as _S
 
 _CUDA = nb.source(__file__, "vdense.cu")
 _PREFILL_CUDA = nb.source(__file__, "hy4_moe_prefill.cu")
+_ZMAT_CUDA = nb.source(__file__, "hy4_zmat.cu")
 _CPP = nb.source(__file__, "vdense.cpp")
 _MOD = None
 
@@ -33,11 +34,11 @@ def _module():
     if _MOD is None:
         from tools import fn_kernels as FK
         from tools import gpu as _gpu
-        src = "#define EXL3_ST 3\n" + FK._HELPERS + FK._CUDA + _CUDA + _PREFILL_CUDA
+        src = "#define EXL3_ST 3\n" + FK._HELPERS + FK._CUDA + _CUDA + _PREFILL_CUDA + _ZMAT_CUDA
         cpp = FK._CPP + _CPP
         _MOD = nb.load(f"hy4_native_{nb.tag(cpp, src)}", cpp_sources=[cpp], cuda_sources=[src],
                        functions=["hy4_vdense", "hy4_moe_gud_clamp", "hy4_pair_silu_rot_clamp",
-                                  "hy4_prefill_gud",
+                                  "hy4_prefill_gud", "hy4_zmat_score", "hy4_zmat_pv",
                                   "fn_set_pdl", "fn_set_moe_warps", "fn_set_moe_gr", "fn_set_moe_st"],
                        extra_cuda_cflags=["-O3", "-lineinfo", *_gpu.arch_flags("fn_kernels")], verbose=False)
         gpu = _gpu.profile()
@@ -129,3 +130,27 @@ def moe_grouped_clamp(x: torch.Tensor, ids: torch.Tensor, bank, rows: int = 64, 
     mod.pre_group_gemm(xd, g["cnt"], g["pstart"], g["iend"], bank.tr, bank.kb, bank.su, bank.sv, 2, bank.H, yd, dst,
                        g["items"], rows // 16, kbmax)
     return yd
+
+
+def zmat_score(qa: torch.Tensor, qr: torch.Tensor, base_or_ptrs: torch.Tensor, scr: torch.Tensor,
+               idx: torch.Tensor, aux1: torch.Tensor, aux2: torch.Tensor, lane: torch.Tensor,
+               mode: int, layer_off: int, cap: int, block: int, scale: float, sep_part: bool = False) -> torch.Tensor:
+    """Zero-materialization indirect-gather m16n8k16 attention scores -> fp32 [M, H, n] (0-bit diff vs K_.mm)."""
+    qa_c = qa if qa.is_contiguous() else qa.contiguous()
+    idx_c = idx if idx.is_contiguous() else idx.contiguous()
+    s_out = torch.empty(qa_c.shape[0], qa_c.shape[1], idx_c.shape[1], dtype=torch.float32, device=qa_c.device)
+    _module().hy4_zmat_score(qa_c, qr, base_or_ptrs, scr, idx_c, aux1, aux2, lane, s_out,
+                             mode, layer_off, cap, block, float(scale), bool(sep_part))
+    return s_out
+
+
+def zmat_pv(p: torch.Tensor, base_or_ptrs: torch.Tensor, scr: torch.Tensor,
+            idx: torch.Tensor, aux1: torch.Tensor, aux2: torch.Tensor, lane: torch.Tensor,
+            mode: int, layer_off: int, cap: int, block: int, sep_part: bool = False) -> torch.Tensor:
+    """Zero-materialization indirect-gather m16n8k16 P @ V_lat -> bf16 [M, H, 512] (0-bit diff vs K_.mm)."""
+    p_c = p if p.is_contiguous() else p.contiguous()
+    idx_c = idx if idx.is_contiguous() else idx.contiguous()
+    mix_out = torch.empty(p_c.shape[0], p_c.shape[1], 512, dtype=torch.bfloat16, device=p_c.device)
+    _module().hy4_zmat_pv(p_c, base_or_ptrs, scr, idx_c, aux1, aux2, lane, mix_out,
+                          mode, layer_off, cap, block, bool(sep_part))
+    return mix_out

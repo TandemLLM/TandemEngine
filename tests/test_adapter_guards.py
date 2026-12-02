@@ -242,7 +242,7 @@ GOLDEN_FP4 = {
     # SPD-363 / SPD-365 / SPD-367: side-slot vision + refcounted _Fp32Ops, bit-equal SM121a kernels (hy4_vdense_rows,
     # hy4_moe_gud_clamp, single-pass MT=4 overlaid-SMEM hy4_prefill_gud, heads_mm_bf16, mm_big, _mla_win_q3_exact,
     # gather_1slot), DFly2 dfly_blk_mix + lse_top2, 4 KiB coalesced parallel Engram AIO + overlap, and host_blocks
-    "hy_v4_flash": "663af949d73857ba2ba72bd7ec39be27d4a9b1a024cd3ec359fa0603b28a2949",
+    "hy_v4_flash": "fcdab9300c7f9502d20dbb92559382a1ba94e92e19a1cd839322ff305ac5a5c5",
     # LingSante (ENG-599): a new family, its first golden (its description, the ops and passes that run it, the shared
     # loader, LFM2.5's reader and Hy4-flash's kernels; engine/models/lingsante/describe.py MODULES); ENG-605 round 4 P1:
     # a prompt chunk's experts in one grouped call (describe.py, ops/mlp_moe.py's handed chunk for a clamp pair,

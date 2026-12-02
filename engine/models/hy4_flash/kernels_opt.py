@@ -25,6 +25,12 @@ try:
     HAVE_TRITON = True
 except Exception:  # noqa: BLE001
     HAVE_TRITON = False
+try:
+    from triton.language.extra.cuda import libdevice as _ld
+    from triton.language.random import philox_impl as _philox_impl
+except Exception:  # noqa: BLE001
+    _ld = None
+    _philox_impl = None
 
 from engine.models.hy4_flash import kernels as K_
 
@@ -303,7 +309,8 @@ if HAVE_TRITON:
         tl.store(OUT_I2 + slot, (c * BLOCK_V + i2).to(tl.int64))
 
     @triton.jit
-    def _lse_top2_pass2(IN_M, IN_Z, IN_V1, IN_I1, IN_V2, IN_I2, TOK, PROB, nc, NC_P2: tl.constexpr):
+    def _lse_top2_pass2(IN_M, IN_Z, IN_V1, IN_I1, IN_V2, IN_I2, TOK, PROB, OUT_Z, nc,
+                        NC_P2: tl.constexpr, SAVE_Z: tl.constexpr):
         b = tl.program_id(0).to(tl.int64)
         c = tl.arange(0, NC_P2)
         cm = c < nc
@@ -330,6 +337,77 @@ if HAVE_TRITON:
         tl.store(TOK + b * 2 + 1, top2_i)
         tl.store(PROB + b * 2, p1)
         tl.store(PROB + b * 2 + 1, p2)
+        if SAVE_Z:
+            tl.store(OUT_Z + b, gz)
+
+    @triton.jit
+    def _hy4_coupled_pick(VALS, IDS, KEYS, s_key, PAR, s_par, Z, s_z, TOK, s_tok, PROB, s_prob, S,
+                          KP: tl.constexpr):
+        """Gumbel-max coupled draft pick matching engine/sample.py::pick_at Philox noise at each candidate id."""
+        r = tl.program_id(0)
+        o = tl.arange(0, KP)
+        tau = tl.load(PAR + r * s_par)
+        top_k = tl.load(PAR + r * s_par + 1).to(tl.int32)
+        top_p = tl.load(PAR + r * s_par + 2)
+        sib_m = tl.load(PAR + r * s_par + 3)
+        on = tl.load(PAR + r * s_par + 4)
+        v = tl.load(VALS + r * KP + o)
+        ids = tl.load(IDS + r * KP + o)
+        ninf = float("-inf")
+        x = _ld.div_rn(v, tau)
+        mx = tl.max(x, axis=0)
+        keep = x > ninf
+        nk = tl.sum(keep.to(tl.int32), axis=0)
+        kth = tl.sum(tl.where(o == top_k - 1, x, 0.0), axis=0)
+        cut = tl.where((top_k > 0) & (top_k - 1 < nk), kth, ninf)
+        keep = keep & (x >= cut)
+        xm = tl.where(keep, x, ninf)
+        e = tl.where(keep, _ld.exp(xm - mx), 0.0)
+        lse = mx + _ld.log(tl.sum(e, axis=0))
+        cum = tl.cumsum(tl.where(keep, _ld.exp(xm - lse), 0.0), axis=0)
+        drop = (cum > top_p) & (top_p < 1.0)
+        prev = tl.cumsum(drop.to(tl.int32), axis=0) - drop.to(tl.int32)
+        keep = keep & ((prev == 0) | (o == 0))
+        xm = tl.where(keep, x, ninf)
+        e2 = tl.where(keep, _ld.exp(xm - mx), 0.0)
+        logq = xm - mx - _ld.log(tl.sum(e2, axis=0))
+        key = tl.load(KEYS + r * s_key).to(tl.uint64)
+        k0 = (key & 0xFFFFFFFF).to(tl.uint32)
+        k1 = ((key >> 32) & 0xFFFFFFFF).to(tl.uint32)
+        j = ids.to(tl.int64)
+        it = j // (4 * S)
+        rem = j - it * (4 * S)
+        ii = rem // S
+        idx = rem - ii * S
+        z0 = (o * 0).to(tl.uint32)
+        o0, o1, o2, o3 = _philox_impl(it.to(tl.uint32), z0, idx.to(tl.uint32), z0, k0, k1, 10)
+        w = tl.where(ii == 0, o0, tl.where(ii == 1, o1, tl.where(ii == 2, o2, o3)))
+        u = w.to(tl.float32) * 2.3283064365386963e-10 + 1.1641532182693481e-10
+        u = tl.where(u == 1.0, 0.0, u)
+        g = -_ld.log(-_ld.log(tl.maximum(u, 1e-20)))
+        sc = tl.where(keep, logq + g, ninf)
+        best = tl.max(sc, axis=0)
+        i1 = tl.min(tl.where(sc == best, o, KP), axis=0)
+        sc2 = tl.where(o == i1, ninf, sc)
+        sec = tl.max(sc2, axis=0)
+        has2 = sec > ninf
+        i2 = tl.min(tl.where(sc2 == sec, o, KP), axis=0)
+        i2 = tl.where(has2, i2, tl.where(i1 == 0, 1, 0))
+        t1 = tl.sum(tl.where(o == i1, ids, 0), axis=0)
+        t2 = tl.sum(tl.where(o == i2, ids, 0), axis=0)
+        margin = tl.where(has2, best - sec, float("inf"))
+        zz = tl.load(Z + r * s_z)
+        v0 = tl.max(v, axis=0)
+        q1 = _ld.exp(tl.sum(tl.where(o == i1, v, 0.0), axis=0) - v0) / zz
+        q2 = _ld.exp(tl.sum(tl.where(o == i2, v, 0.0), axis=0) - v0) / zz
+        s1 = q1
+        s2 = tl.minimum(q2 / tl.maximum(1.0 - q1, 1e-6), 1.0)
+        s2 = tl.where(has2 & (sib_m >= 0.0) & (margin <= sib_m), s2, 0.0)
+        live = on != 0.0
+        tl.store(TOK + r * s_tok, t1.to(tl.int64), mask=live)
+        tl.store(TOK + r * s_tok + 1, t2.to(tl.int64), mask=live)
+        tl.store(PROB + r * s_prob, s1, mask=live)
+        tl.store(PROB + r * s_prob + 1, s2, mask=live)
 
     @triton.jit
     def _dfly_blk_mix(QA, QR, CTX, BLK, REL, SINK, GLIN, GBIAS, MIX_OUT,
@@ -411,7 +489,7 @@ def heads_mm_bf16(a: torch.Tensor, w: torch.Tensor, bi: int | None = None) -> to
         return out
     BJ = 16 if J <= 16 else (32 if J <= 32 else 64)
     both16 = a.dtype == torch.bfloat16 and w.dtype == torch.bfloat16
-    bi_cap = bi if bi is not None else 64
+    bi_cap = bi if bi is not None else 128
     BI = bi_cap if T >= bi_cap else (64 if T >= 64 else (32 if T >= 32 else 16))
     stages = 3 if both16 else 2
     _mm_big_kernel[(triton.cdiv(J, BJ), H, triton.cdiv(T, BI))](
@@ -513,8 +591,9 @@ def gather_1slot(by_slot: torch.Tensor, scratch: torch.Tensor, q: torch.Tensor, 
     return out
 
 
-def lse_top2(logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Single-pass softmax top-2 over `[B, V]` fp32 logits -> `(indices [B, 2] int64, probs [B, 2] fp32)`."""
+def lse_top2(logits: torch.Tensor, return_z: bool = False):
+    """Single-pass softmax top-2 over `[B, V]` fp32 logits -> `(indices [B, 2] int64, probs [B, 2] fp32)`
+    (plus `gz [B]` fp32 softmax denominator when `return_z=True`)."""
     logits = logits.contiguous()
     B, V = logits.shape
     BLOCK_V = 2048
@@ -529,8 +608,71 @@ def lse_top2(logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     _lse_top2_pass1[(B, nc)](logits, pm, pz, pv1, pi1, pv2, pi2, V, logits.stride(0), BLOCK_V=BLOCK_V, num_warps=8)
     tok = torch.empty(B, 2, dtype=torch.int64, device=dev)
     prob = torch.empty(B, 2, dtype=torch.float32, device=dev)
-    _lse_top2_pass2[(B,)](pm, pz, pv1, pi1, pv2, pi2, tok, prob, nc, NC_P2=_pow2(nc), num_warps=4)
+    z_out = torch.empty(B, dtype=torch.float32, device=dev) if return_z else prob
+    _lse_top2_pass2[(B,)](pm, pz, pv1, pi1, pv2, pi2, tok, prob, z_out, nc,
+                          NC_P2=_pow2(nc), SAVE_Z=return_z, num_warps=4)
+    if return_z:
+        return tok, prob, z_out
     return tok, prob
+
+
+def coupled_pick(lg: torch.Tensor, hids: torch.Tensor | None, keys: torch.Tensor, par: torch.Tensor,
+                 z: torch.Tensor, tok: torch.Tensor, prob: torch.Tensor, V: int, kp: int = 64) -> None:
+    """Overwrite `tok`/`prob` `[R, 2]` with Gumbel-max coupled draws for keyed rows (`par[:, 4] != 0.0`)."""
+    from engine import keyed_noise as KN
+    R = lg.shape[0]
+    v, i = torch.topk(lg, kp, dim=-1, sorted=True)
+    t = hids.index_select(0, i.reshape(-1)).view(i.shape) if hids is not None else i
+    S, _ = KN.policy(V, lg.device)
+    zf = z.reshape(R, -1)
+    _hy4_coupled_pick[(R,)](v, t, keys, keys.stride(0), par, par.stride(0), zf, zf.stride(0),
+                            tok, tok.stride(0), prob, prob.stride(0), S, KP=kp, num_warps=2)
+
+
+@torch.no_grad()
+def coupled_pick_ref(lg: torch.Tensor, hids: torch.Tensor | None, keys: list[int], par: torch.Tensor,
+                     V: int, tok: torch.Tensor, prob: torch.Tensor, kp: int = 64) -> None:
+    """CPU/PyTorch reference for `coupled_pick` matching `engine/sample.py::pick_at` noise draws."""
+    import math
+    R = lg.shape[0]
+    for r in range(R):
+        tau, top_k, top_p, sib_m, on = [float(x) for x in par[r, :5]]
+        if on == 0.0:
+            continue
+        row = lg[r].float()
+        k_use = min(kp, row.numel())
+        v, i = torch.topk(row, k_use, sorted=True)
+        ids = hids[i] if hids is not None else i
+        x = v / tau
+        keep = torch.isfinite(x)
+        kk = int(top_k)
+        if 0 < kk <= int(keep.sum()):
+            keep &= x >= x[kk - 1]
+        if top_p < 1.0:
+            lse = torch.logsumexp(x.masked_fill(~keep, float("-inf")), 0)
+            cum = torch.cumsum(torch.exp(x - lse).masked_fill(~keep, 0.0), 0)
+            drop = cum > top_p
+            shifted = torch.zeros_like(drop)
+            shifted[1:] = drop[:-1]
+            keep &= ~shifted
+        logq = torch.log_softmax(x.masked_fill(~keep, float("-inf")), 0)
+        g = torch.Generator(device=lg.device)
+        g.manual_seed(int(keys[r]))
+        u = torch.rand(V, generator=g, device=lg.device)[ids.to(lg.device)].cpu()
+        gum = -torch.log(-torch.log(u.clamp_min(1e-20)))
+        sc = (logq.cpu() + gum).masked_fill(~keep.cpu(), float("-inf"))
+        s2, o2 = torch.topk(sc, min(2, k_use))
+        has2 = k_use >= 2 and bool(torch.isfinite(s2[1]))
+        i1 = int(o2[0])
+        i2 = int(o2[1]) if has2 else (1 if i1 == 0 and k_use > 1 else 0)
+        m = float(s2[0] - s2[1]) if has2 else math.inf
+        p = torch.softmax(row, 0)
+        q1 = float(p[i[i1]])
+        q2 = float(p[i[i2]])
+        sp1 = q1
+        sp2 = min(q2 / max(1.0 - q1, 1e-6), 1.0) if (has2 and sib_m >= 0.0 and m <= sib_m) else 0.0
+        tok[r, 0], tok[r, 1] = int(ids[i1]), int(ids[i2])
+        prob[r, 0], prob[r, 1] = sp1, sp2
 
 
 def dfly_blk_mix(qa: torch.Tensor, qr: torch.Tensor, ctx_read: torch.Tensor, blk: torch.Tensor,

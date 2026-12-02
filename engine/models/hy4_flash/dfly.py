@@ -69,7 +69,12 @@ class DFlyHead:
                     "th": torch.zeros(1, c.hidden_size, dtype=fn.dtype, device=dev),
                     "tok": torch.zeros(self.depth, 2, dtype=torch.int64, device=dev),
                     "prob": torch.zeros(self.depth, 2, dtype=torch.float32, device=dev),
+                    "ckey_h": torch.zeros(self.depth, dtype=torch.int64, pin_memory=pin),
+                    "ckey": torch.zeros(self.depth, dtype=torch.int64, device=dev),
+                    "cpar_h": torch.zeros(8, dtype=torch.float32, pin_memory=pin),
+                    "cpar": torch.zeros(8, dtype=torch.float32, device=dev),
                     "ev": torch.cuda.Event() if pin else None}
+        self.keyed = None
         if d.attentive_correction:
             src_pos = d.attentive_source_layer if d.attentive_source_layer >= 0 else d.layers + d.attentive_source_layer
             self.hc_idx_layer = d.index_layers[src_pos]
@@ -89,6 +94,7 @@ class DFlyHead:
         self._tril = torch.ones(self.depth + 1, self.depth + 1, dtype=torch.bool, device=dev).tril()
         self.graphs = graphs and dev.type == "cuda"
         self.graph = None
+        self.graph_keyed = None
         self.captures = 0
         self._ready = False
         self.stats = {"rounds": 0, "stale": 0}
@@ -97,6 +103,24 @@ class DFlyHead:
     def reset(self) -> None:
         self.st.length = 0
         self._ready = False
+        self.keyed = None
+
+    def keyed_for(self, sampler, start: int):
+        """SPD-370: stage Gumbel-max noise keys and filter params for a keyed sampled request (None: greedy)."""
+        from engine.settings import SETTINGS as _S
+        if _S.get("HY4_DFLY_COUPLED") != "1" or sampler is None or not getattr(sampler, "coupled", False):
+            return None
+        from engine.sample import _key
+        tau = float(_S.get("HY4_DFLY_COUPLED_TAU") or 1.0)
+        flt = _S.get("HY4_DFLY_COUPLED_FILTER") == "1"
+        sib_m = float(_S.get("HY4_DFLY_COUPLED_SIB_MARGIN") or -1.0)
+        seed = sampler.seed
+        keys = [_key(seed, start + d) for d in range(self.depth)]
+        par = [tau * float(sampler.temperature),
+               float(sampler.top_k) if flt else 0.0,
+               float(sampler.top_p) if flt else 1.0,
+               sib_m, 1.0, 0.0, 0.0, 0.0]
+        return keys, par
 
     def prime(self, rows, nexts) -> None:
         self.st.length += len(nexts)
@@ -122,6 +146,16 @@ class DFlyHead:
             ev.synchronize()
         b["ctl_h"][0], b["ctl_h"][1], b["ctl_h"][2] = int(anchor), st.length, st.delta
         b["ctl"].copy_(b["ctl_h"], non_blocking=ev is not None)
+        if self.keyed is not None:
+            keys, par = self.keyed
+            for d in range(self.depth):
+                b["ckey_h"][d] = int(keys[d])
+            for k in range(8):
+                b["cpar_h"][k] = float(par[k])
+        else:
+            b["cpar_h"][4] = 0.0
+        b["ckey"].copy_(b["ckey_h"], non_blocking=ev is not None)
+        b["cpar"].copy_(b["cpar_h"], non_blocking=ev is not None)
         if ev is not None:
             ev.record()
         b["th"].copy_(target_hidden.reshape(1, -1))
@@ -141,10 +175,16 @@ class DFlyHead:
             self.stats["rounds"] += 1
             return
         if self.graphs:
-            if self.graph is None:
-                self.graph = self._capture(st)
-                self.captures += 1
-            self.graph.replay()
+            if self.keyed is not None:
+                if self.graph_keyed is None:
+                    self.graph_keyed = self._capture(st)
+                    self.captures += 1
+                self.graph_keyed.replay()
+            else:
+                if self.graph is None:
+                    self.graph = self._capture(st)
+                    self.captures += 1
+                self.graph.replay()
         else:
             self.run(st)
         self._ready = True
@@ -326,7 +366,7 @@ class DFlyHead:
             return False
         pg = fn.__dict__.setdefault("_pack_graphs", {"graphs": {}, "stream": None, "pool": None,
                                                       "stats": {"captures": 0, "replays": 0, "flushes": 0}})
-        key = tuple(id(h) for h in heads)
+        key = (tuple(id(h) for h in heads), any(h.keyed is not None for h in heads))
         g = pg["graphs"].get(key)
         if g is None:
             if not getattr(fn, "pack_capture_ok", getattr(fn, "joint_capture_ok", True)):
@@ -472,6 +512,10 @@ class DFlyHead:
         hN = h0._norm(h, "final_norm.weight").view(B, Q, -1)
         prev = anchors
         toks, probs = [], []
+        any_keyed = any(hd.keyed is not None for hd, _ in lanes)
+        ckeys = torch.stack([hd.buf["ckey"] for hd, _ in lanes]) if any_keyed else None
+        cpar = torch.stack([hd.buf["cpar"] for hd, _ in lanes]) if any_keyed else None
+        vocab_v = int(c.vocab_size)
         if d.attentive_correction:
             a, sc = h0.hc_shape, "hidden_correction.attention."
             cq, sq = cos.view(B, Q, -1), sin.view(B, Q, -1)
@@ -518,30 +562,50 @@ class DFlyHead:
                 mlp_out = h0._lin(gm * h0._lin(inp, "hidden_correction.up_proj.weight"), "hidden_correction.down_proj.weight")
                 cc = hN[:, slot] + attn_out + mlp_out
                 if opt_dfly:
-                    tk_j, pr_j = K_OPT.lse_top2(h0._head_f(cc))
+                    lg_j = h0._head_f(cc)
+                    if any_keyed:
+                        tk_j, pr_j, z_j = K_OPT.lse_top2(lg_j, return_z=True)
+                        K_OPT.coupled_pick(lg_j, None, ckeys[:, j], cpar, z_j, tk_j, pr_j, vocab_v)
+                    else:
+                        tk_j, pr_j = K_OPT.lse_top2(lg_j)
                     toks.append(tk_j)
                     probs.append(pr_j)
                     prev = tk_j[:, 0]
                 else:
-                    top = torch.topk(torch.softmax(h0._head_f(cc), dim=-1), 2, dim=-1)
-                    toks.append(top.indices)
-                    probs.append(top.values)
-                    prev = top.indices[:, 0]
+                    lg_j = h0._head_f(cc)
+                    top = torch.topk(torch.softmax(lg_j, dim=-1), 2, dim=-1)
+                    tk_j, pr_j = top.indices.clone(), top.values.clone()
+                    if any_keyed:
+                        K_OPT.coupled_pick_ref(lg_j, None, [int(hd.keyed[0][j]) if hd.keyed is not None else 0 for hd, _ in lanes],
+                                               cpar, vocab_v, tk_j, pr_j)
+                    toks.append(tk_j)
+                    probs.append(pr_j)
+                    prev = tk_j[:, 0]
         else:
             for j in range(depth):
                 x = h0._corr_f(hN[:, j + 1], fn.embed(prev))
                 g = F.silu(h0._lin(x, "hidden_correction.gate_proj.weight"))
                 cc = hN[:, j + 1] + h0._lin(g * h0._lin(x, "hidden_correction.up_proj.weight"), "hidden_correction.down_proj.weight")
                 if opt_dfly:
-                    tk_j, pr_j = K_OPT.lse_top2(h0._head_f(cc))
+                    lg_j = h0._head_f(cc)
+                    if any_keyed:
+                        tk_j, pr_j, z_j = K_OPT.lse_top2(lg_j, return_z=True)
+                        K_OPT.coupled_pick(lg_j, None, ckeys[:, j], cpar, z_j, tk_j, pr_j, vocab_v)
+                    else:
+                        tk_j, pr_j = K_OPT.lse_top2(lg_j)
                     toks.append(tk_j)
                     probs.append(pr_j)
                     prev = tk_j[:, 0]
                 else:
-                    top = torch.topk(torch.softmax(h0._head_f(cc), dim=-1), 2, dim=-1)
-                    toks.append(top.indices)
-                    probs.append(top.values)
-                    prev = top.indices[:, 0]
+                    lg_j = h0._head_f(cc)
+                    top = torch.topk(torch.softmax(lg_j, dim=-1), 2, dim=-1)
+                    tk_j, pr_j = top.indices.clone(), top.values.clone()
+                    if any_keyed:
+                        K_OPT.coupled_pick_ref(lg_j, None, [int(hd.keyed[0][j]) if hd.keyed is not None else 0 for hd, _ in lanes],
+                                               cpar, vocab_v, tk_j, pr_j)
+                    toks.append(tk_j)
+                    probs.append(pr_j)
+                    prev = tk_j[:, 0]
         tk, pr = torch.stack(toks, dim=1), torch.stack(probs, dim=1)                       # [B, depth, 2]
         for b, (hd, _) in enumerate(lanes):
             hd.buf["tok"].copy_(tk[b])
@@ -686,6 +750,7 @@ class DFlyHead:
         fn, b = self.fn, self.buf
         h, cos, sin = self._hidden_and_rope(st)
         prev = b["ctl"][:1]
+        vocab_v = int(self.cfg.vocab_size)
         if self.d.attentive_correction:
             Lt = b["ctl"][1]
             pi = st.pick_layers.index(self.hc_idx_layer)
@@ -698,17 +763,27 @@ class DFlyHead:
                 slot = j + 1
                 c = self.correct_attentive(slot, h[slot:slot + 1], fn.embed(prev),
                                            cos[slot:slot + 1], sin[slot:slot + 1], ctx_hc, ok_hc)
-                top = torch.topk(torch.softmax(fn.head(c, w=self.draft_head)[0].float(), dim=-1), 2)
-                b["tok"][j].copy_(top.indices)
-                b["prob"][j].copy_(top.values)
-                prev = top.indices[:1]
+                lg_j = fn.head(c, w=self.draft_head).float()
+                top = torch.topk(torch.softmax(lg_j[0], dim=-1), 2)
+                tk_j, pr_j = top.indices.unsqueeze(0).clone(), top.values.unsqueeze(0).clone()
+                if self.keyed is not None:
+                    from engine.models.hy4_flash import kernels_opt as K_OPT
+                    K_OPT.coupled_pick_ref(lg_j, None, [int(self.keyed[0][j])], b["cpar"].unsqueeze(0), vocab_v, tk_j, pr_j)
+                b["tok"][j].copy_(tk_j[0])
+                b["prob"][j].copy_(pr_j[0])
+                prev = tk_j[0, :1]
             return
         for j in range(self.depth):
             c = self.correct(h[j + 1:j + 2], fn.embed(prev))
-            top = torch.topk(torch.softmax(fn.head(c, w=self.draft_head)[0].float(), dim=-1), 2)
-            b["tok"][j].copy_(top.indices)
-            b["prob"][j].copy_(top.values)
-            prev = top.indices[:1]
+            lg_j = fn.head(c, w=self.draft_head).float()
+            top = torch.topk(torch.softmax(lg_j[0], dim=-1), 2)
+            tk_j, pr_j = top.indices.unsqueeze(0).clone(), top.values.unsqueeze(0).clone()
+            if self.keyed is not None:
+                from engine.models.hy4_flash import kernels_opt as K_OPT
+                K_OPT.coupled_pick_ref(lg_j, None, [int(self.keyed[0][j])], b["cpar"].unsqueeze(0), vocab_v, tk_j, pr_j)
+            b["tok"][j].copy_(tk_j[0])
+            b["prob"][j].copy_(pr_j[0])
+            prev = tk_j[0, :1]
 
     @torch.no_grad()
     def hidden(self, anchor: int, target_hidden: torch.Tensor, st) -> torch.Tensor:

@@ -170,6 +170,7 @@ class BatchRows(DirectRows):
         inflight = 0
         bad = False
         rb = self.row_bytes
+        col_ar = np.arange(rb, dtype=np.int64)[None, :]
 
         while next_u < nu or inflight > 0:
             batch = 0
@@ -206,6 +207,9 @@ class BatchRows(DirectRows):
                 if ctypes.get_errno() == errno.EINTR:
                     continue
                 raise OSError(ctypes.get_errno(), f"{self.path}: io_getevents")
+            c_slots = []
+            c_ridxs = []
+            c_offs = []
             for j in range(k):
                 e = self._evs[j]
                 s = int(e.data)
@@ -214,17 +218,78 @@ class BatchRows(DirectRows):
                     bad = True
                 elif not bad:
                     s0, s1 = int(starts[u]), int(ends[u])
-                    for idx_pos in range(s0, s1):
-                        ridx = int(order[idx_pos])
-                        ro = int(rel[ridx])
-                        out_u8[ridx] = buf_u8[s, ro:ro + rb]
+                    if s1 - s0 == 1:
+                        ridx = int(order[s0])
+                        c_slots.append(s)
+                        c_ridxs.append(ridx)
+                        c_offs.append(int(rel[ridx]))
+                    else:
+                        for idx_pos in range(s0, s1):
+                            ridx = int(order[idx_pos])
+                            c_slots.append(s)
+                            c_ridxs.append(ridx)
+                            c_offs.append(int(rel[ridx]))
                 free_slots.append(s)
+            if c_ridxs and not bad:
+                s_arr = np.asarray(c_slots, dtype=np.int64)
+                r_arr = np.asarray(c_ridxs, dtype=np.int64)
+                o_arr = np.asarray(c_offs, dtype=np.int64)
+                out_u8[r_arr] = buf_u8[s_arr[:, None], o_arr[:, None] + col_ar]
             inflight -= k
 
         if bad:
             return super()._read(ids)
         self.stats["blocks_read"] += nu
         return out_u8.view(np.int16)
+
+    def rows_of_chunked(self, ids: np.ndarray, slice_blocks: int = 2048) -> np.ndarray:
+        """Whole-chunk cache lookup + single 4 KiB block coalescing dispatched in decode-friendly slices."""
+        ids = np.asarray(ids, dtype=np.int64).reshape(-1)
+        if not ids.size:
+            return np.empty((0, self.words), dtype=np.int16)
+        with self._mu:
+            uniq, inv = np.unique(ids, return_inverse=True)
+            sets = self._set_of(uniq)
+            hit = self.keys[sets] == uniq[:, None]
+            has = hit.any(1)
+            way = hit.argmax(1)
+            out = np.empty((uniq.size, self.words), dtype=np.int16)
+            h = np.nonzero(has)[0]
+            out[h] = self.vals[sets[h], way[h]]
+            self.ref[sets[h], way[h]] = True
+            m = np.nonzero(~has)[0]
+            self.stats["hits"] += int(h.size)
+            self.stats["misses"] += int(m.size)
+        if not m.size:
+            return out[inv]
+        miss_ids = uniq[m]
+        start = self.offset + miss_ids * self.row_bytes
+        b0 = start // BLOCK * BLOCK
+        ub, binv = np.unique(b0, return_inverse=True)
+        nu = int(ub.size)
+        if nu <= slice_blocks:
+            with self._mu:
+                got = self._read(miss_ids)
+                self._insert(sets[m], miss_ids, got)
+            out[m] = got
+            return out[inv]
+        # Order misses by unique 4 KiB block so each slice reads disjoint 4 KiB blocks without cross-slice duplicates
+        ord_m = np.argsort(binv, kind="mergesort")
+        counts = np.bincount(binv, minlength=nu)
+        ends = np.cumsum(counts)
+        starts = ends - counts
+        got_all = np.empty((miss_ids.size, self.words), dtype=np.int16)
+        for u0 in range(0, nu, slice_blocks):
+            u1 = min(nu, u0 + slice_blocks)
+            p0, p1 = int(starts[u0]), int(ends[u1 - 1])
+            sub_idx = ord_m[p0:p1]
+            sub_ids = miss_ids[sub_idx]
+            with self._mu:
+                sub_got = self._read(sub_ids)
+                self._insert(sets[m[sub_idx]], sub_ids, sub_got)
+            got_all[sub_idx] = sub_got
+        out[m] = got_all
+        return out[inv]
 
     def _read(self, ids: np.ndarray) -> np.ndarray:
         if self._ctx is not None and ids.size > _AIO_DEPTH:
@@ -405,6 +470,14 @@ class EngramTable:
             raise IndexError("Engram row id out of range")
         if self.direct is not None:
             return torch.from_numpy(self.direct.rows_of(flat))
+        return torch.from_numpy(np.asarray(self.map[flat]))
+
+    def gather_packed_chunked(self, ids: torch.Tensor, slice_blocks: int = 2048) -> torch.Tensor:
+        flat = ids.reshape(-1).cpu().numpy().astype(np.int64)
+        if flat.size and (flat.min() < 0 or flat.max() >= self.rows):
+            raise IndexError("Engram row id out of range")
+        if self.direct is not None:
+            return torch.from_numpy(self.direct.rows_of_chunked(flat, slice_blocks=slice_blocks))
         return torch.from_numpy(np.asarray(self.map[flat]))
 
     def codebook(self, device) -> torch.Tensor:

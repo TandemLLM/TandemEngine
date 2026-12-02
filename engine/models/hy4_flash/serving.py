@@ -655,6 +655,7 @@ def build(path: str, max_len: int, tok=None, mark=lambda stage: None, log=print,
     eng.attn_multi = _S.get("HY4_ATTN_MULTI") == "1"
     eng.joint_graph = _S.get("HY4_JOINT_GRAPH") == "1"
     eng.pack_graph = _S.get("HY4_PACK_GRAPH") == "1"
+    eng.opt_zmat = _S.get("HY4_ZMAT") == "1"
     from engine.models.hy4_flash import kernels as _K
     _K.HC_FUSED_MIN = int(_S.get("HY4_HC_FUSED_MIN") or 0)
     # R83: every packed projection of the prompt pass checked in its prompt order once a shape, here: a shape whose
