@@ -68,14 +68,14 @@ _AIO_DEPTH = 256
 
 class BatchRows(DirectRows):
     """`DirectRows` whose misses of one call go to the kernel in one submit (Linux AIO on the O_DIRECT file): a
-    decode step's 10 to 16 missed rows a table wait for the device once, not for a thread each (measured on the
-    released tables: 16 rows in 0.27 ms against 1.6 ms). The same blocks, the same rows; without kernel AIO the
-    parent's reads. A read past the queue's depth (a prompt chunk's misses) goes in slices of it, one submit each
-    (SPD-319); `begin`/`end` (a decode step's tables at once) still hand such a read to the parent."""
+    decode step's 10 to 16 missed rows a table wait for the device once, not for a thread each. Uses cached file
+    size, exact 4 KiB reads for non-straddling rows (98.5% of 62-byte rows), 4 KiB block coalescing across misses,
+    and sliding-window AIO submission for prompt chunks."""
 
     def __init__(self, *args, **kw):
         super().__init__(*args, **kw)
         self._ctx, self._libc, self._abuf, self._cbs = None, None, None, None
+        self._file_size = os.fstat(self.fd).st_size if getattr(self, "fd", -1) >= 0 else 0
         nums = _AIO_SYS.get(platform.machine())
         if nums is None or not self.direct or not sys.platform.startswith("linux"):
             return
@@ -90,6 +90,12 @@ class BatchRows(DirectRows):
         except (OSError, AttributeError):
             self._ctx = None
 
+    def _ensure_abuf(self, slots: int) -> None:
+        span = 2 * BLOCK
+        if self._abuf is None or len(self._abuf) < slots * span:
+            self._abuf = mmap.mmap(-1, max(slots, 64) * span)
+            self._addr = ctypes.addressof(ctypes.c_char.from_buffer(self._abuf))
+
     def _submit(self, ids: np.ndarray):
         """The rows' block runs handed to the device (not waited for); None where this reader has no queue for them."""
         n = int(ids.size)
@@ -97,16 +103,17 @@ class BatchRows(DirectRows):
             return None
         start = self.offset + ids * self.row_bytes
         b0 = start // BLOCK * BLOCK
+        rel = start - b0
+        need2 = (rel + self.row_bytes) > BLOCK
         span = 2 * BLOCK
-        if self._abuf is None or len(self._abuf) < n * span:
-            self._abuf = mmap.mmap(-1, max(n, 64) * span)
-            self._addr = ctypes.addressof(ctypes.c_char.from_buffer(self._abuf))
-        size = os.fstat(self.fd).st_size
+        self._ensure_abuf(n)
+        size = self._file_size
         for i in range(n):
             c = self._cbs[i]
             c.data, c.opcode, c.fildes = i, 0, self.fd
             c.buf, c.offset = self._addr + i * span, int(b0[i])
-            c.nbytes = min(span, -(-(size - int(b0[i])) // BLOCK) * BLOCK)
+            req = span if need2[i] else BLOCK
+            c.nbytes = min(req, -(-(size - int(b0[i])) // BLOCK) * BLOCK)
         sent = self._libc.syscall(self._nums[2], self._ctx, n, self._ptrs)
         return ids, start, b0, sent
 
@@ -133,10 +140,95 @@ class BatchRows(DirectRows):
         rel = (start - b0)[:, None] + np.arange(self.row_bytes)[None, :]
         return np.take_along_axis(raw, rel, axis=1).copy().view(np.int16)
 
+    def _read_sliding(self, ids: np.ndarray) -> np.ndarray:
+        """Coalesce unique 4 KiB blocks and stream them with a sliding AIO window (depth _AIO_DEPTH)."""
+        start = self.offset + ids * self.row_bytes
+        b0 = start // BLOCK * BLOCK
+        rel = start - b0
+        ub, inv = np.unique(b0, return_inverse=True)
+        nu = int(ub.size)
+        need2 = np.zeros(nu, dtype=np.bool_)
+        np.logical_or.at(need2, inv, (rel + self.row_bytes) > BLOCK)
+        # Group row indices by unique block index via argsort so each completed block populates all its rows in O(k)
+        order = np.argsort(inv, kind="mergesort")
+        counts = np.bincount(inv, minlength=nu)
+        ends = np.cumsum(counts)
+        starts = ends - counts
+
+        span = 2 * BLOCK
+        depth = min(_AIO_DEPTH, nu)
+        self._ensure_abuf(depth)
+        buf_u8 = np.frombuffer(self._abuf, dtype=np.uint8, count=depth * span).reshape(depth, span)
+        out_u8 = np.empty((int(ids.size), self.row_bytes), dtype=np.uint8)
+
+        size = self._file_size
+        free_slots = list(range(depth))
+        slot_u = [-1] * depth
+        slot_want = [0] * depth
+        sub_ptrs = (ctypes.POINTER(_Iocb) * depth)()
+        next_u = 0
+        inflight = 0
+        bad = False
+        rb = self.row_bytes
+
+        while next_u < nu or inflight > 0:
+            batch = 0
+            while free_slots and next_u < nu and not bad:
+                s = free_slots.pop()
+                u = next_u
+                next_u += 1
+                off = int(ub[u])
+                req = span if need2[u] else BLOCK
+                nb = min(req, -(-(size - off) // BLOCK) * BLOCK)
+                c = self._cbs[s]
+                c.data, c.opcode, c.fildes = s, 0, self.fd
+                c.buf, c.offset, c.nbytes = self._addr + s * span, off, nb
+                slot_u[s] = u
+                # Minimum bytes required to cover the farthest row in block u
+                s0, s1 = int(starts[u]), int(ends[u])
+                slot_want[s] = int(rel[order[s0:s1]].max()) + rb
+                sub_ptrs[batch] = ctypes.pointer(c)
+                batch += 1
+            if batch:
+                sent = self._libc.syscall(self._nums[2], self._ctx, batch, sub_ptrs)
+                if sent != batch:
+                    bad = True
+                    if sent > 0:
+                        inflight += sent
+                    # Any unsubmitted slots will not complete
+                else:
+                    inflight += sent
+            if inflight <= 0:
+                break
+            min_nr = 1 if (next_u >= nu or bad) else min(32, inflight)
+            k = self._libc.syscall(self._nums[3], self._ctx, min_nr, inflight, self._evs, None)
+            if k <= 0:
+                if ctypes.get_errno() == errno.EINTR:
+                    continue
+                raise OSError(ctypes.get_errno(), f"{self.path}: io_getevents")
+            for j in range(k):
+                e = self._evs[j]
+                s = int(e.data)
+                u = slot_u[s]
+                if e.res < slot_want[s]:
+                    bad = True
+                elif not bad:
+                    s0, s1 = int(starts[u]), int(ends[u])
+                    for idx_pos in range(s0, s1):
+                        ridx = int(order[idx_pos])
+                        ro = int(rel[ridx])
+                        out_u8[ridx] = buf_u8[s, ro:ro + rb]
+                free_slots.append(s)
+            inflight -= k
+
+        if bad:
+            return super()._read(ids)
+        self.stats["blocks_read"] += nu
+        return out_u8.view(np.int16)
+
     def _read(self, ids: np.ndarray) -> np.ndarray:
         if self._ctx is not None and ids.size > _AIO_DEPTH:
-            # SPD-319: a prompt chunk's misses in slices of the queue's depth, one submit each (the same blocks and rows)
-            return np.concatenate([self._read(ids[i:i + _AIO_DEPTH]) for i in range(0, ids.size, _AIO_DEPTH)])
+            return self._read_sliding(ids)
         job = self._submit(ids)
         return super()._read(ids) if job is None else self._collect(job)
 
@@ -160,7 +252,7 @@ class BatchRows(DirectRows):
     def end(self, state) -> np.ndarray:
         uniq, inv, sets, out, m, job = state
         if m.size:
-            got = self._collect(job) if job is not None else DirectRows._read(self, uniq[m])
+            got = self._collect(job) if job is not None else self._read(uniq[m])
             out[m] = got
             self._insert(sets[m], uniq[m], got)
         return out[inv]

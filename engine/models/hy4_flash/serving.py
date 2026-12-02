@@ -33,7 +33,7 @@ from engine.settings import SETTINGS as _S
 
 MODULES = ("engine/models/hy4_flash/__init__.py", "engine/models/hy4_flash/config.py", "engine/models/hy4_flash/engine.py",
            "engine/models/hy4_flash/engram.py", "engine/models/hy4_flash/ref.py", "engine/models/hy4_flash/knobs.py",
-           "engine/models/hy4_flash/kernels.py", "engine/models/hy4_flash/native.py",
+           "engine/models/hy4_flash/kernels.py", "engine/models/hy4_flash/kernels_opt.py", "engine/models/hy4_flash/native.py",
            "engine/models/hy4_flash/dfly.py", "engine/models/hy4_flash/table.py", "engine/models/hy4_flash/pack.py",
            "engine/models/hy4_flash/load.py", "engine/models/hy4_flash/joint_prefill.py",
            "engine/models/hy4_flash/vision.py", "engine/vision.py",
@@ -45,10 +45,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.a
 
 #: the tables the arithmetic reads (a dense split is a summation order)
 TABLES = ("ops/hy4-dense-splits.json",)
-#: SRV-905: the rows a second a prompt is read at through the server (measured, docs/hy4-flash.md "Limits"): the
-#: prior the router's guard, the disk tier and the spill price a read at until a request has measured one, in place
-#: of the 27B's 740 (a 2,345-row question was priced at 3.2 s and took 18.8)
-PREFILL_TOK_S = 140.0
+#: SRV-905: the rows a second a prompt is read at through the server (measured on hy4-3.56 v2): the
+#: prior the router's guard, the disk tier and the spill price a read at until a request has measured one
+PREFILL_TOK_S = 1100.0
 #: ENG-609: where the prefill workspace stops growing (CostModel.workspace_cap, as Flash-Next's and NemotronH's): a prompt
 #: pass runs chunks of PREFILL_CHUNK rows and its sparse layers read a fixed number of picked rows, so the workspace grows
 #: little with the context, where the 27B's line charges 7.34 GiB at 262,144 tokens. Measured on hy4-3.56 under expandable
@@ -147,6 +146,7 @@ class Hy4FlashServing:
     # the answer's rows are read again on the prompt pass, so the end anchor and the session snapshot are a cold
     # read's state (engine/cache.py `ResidentPrefix.reread_end`)
     caps = dataclasses.replace(caps, reread_end=True)
+    host_blocks = True
 
     def __init__(self, eng: Hy4FlashEngine, max_len: int):
         self.fn, self.cfg, self.max_len = eng, eng.cfg, int(max_len)
@@ -389,6 +389,8 @@ class Hy4FlashServing:
         toks = [int(t) for t in block.view(-1).tolist()]
         n0 = len(self.graphs) if self.graphs is not None else 0
         lg, n = self.fn.rows(toks, [int(p) for p in parents], self.st, graphs=self.graphs, clone=False)
+        from engine.methods import busy
+        busy.busy()
         self.captured = self.graphs is not None and len(self.graphs) != n0
         self.picks = self.st.rb[len(toks)]["next"]
         self._hidden = n.unsqueeze(0)

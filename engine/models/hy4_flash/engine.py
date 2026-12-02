@@ -42,6 +42,7 @@ import torch.nn.functional as F
 from engine.models.flashnext.ref import topk_stable
 from engine.models.hy4_flash.config import SPARSE, Hy4FlashConfig
 from engine.models.hy4_flash import kernels as K_
+from engine.models.hy4_flash import kernels_opt as K_OPT
 from engine.models.hy4_flash import native as NV
 from engine.models.hy4_flash.engram import fp8_round_trip
 from engine.models.hy4_flash.table import gather_packed_many
@@ -51,8 +52,8 @@ from engine.models.hy4_flash.ref import Hy4FlashRef, rotate
 BLOCK = 32
 #: rows `dense_rows` takes in one call (the m16n8k16 tile's rows); a block past it goes in slices of this many
 ROWS_TILE = 16
-#: SPD-349: the joint row pass's padded row counts (one graph each and form) and its lanes at most
-JOINT_ROWS = (4, 8, 12, 16, 24, 32, 40, 48, 64)
+#: SPD-349 / SPD-365: the joint row pass's padded row counts (finer 6/10/14 buckets cut 2-slot padding waste)
+JOINT_ROWS = (4, 6, 8, 10, 12, 14, 16, 24, 32, 40, 48, 64)
 JOINT_LANES = 8
 #: SPD-349: sparse indexer group-key buckets (multiples of BJ=64); a pass scores only groups 0..gcap-1
 GCAP_BUCKETS = (1024, 2048, 4096, 8192, 16384, 32768, 65536)
@@ -152,6 +153,8 @@ class Hy4EngState:
         self.ik = {li: self.ik_all[i] for i, li in enumerate(sp)}
         self.win = {li: self.win_all[i] for i, li in enumerate(wn)}
         self.hist = torch.full((max(cfg.engram_max_ngram_size - 1, 1),), cfg.engram_pad_id, dtype=torch.int64, device=device)
+        # Host mirror of `hist` so decode staging never syncs on GPU (`st.hist.tolist()`); invalidated by `touched()`.
+        self.hist_host: list[int] | None = [int(cfg.engram_pad_id)] * self.hist.shape[0]
         # a block's rows, written by the row pass and read by `commit`
         self.blat_all = z(cfg.num_hidden_layers, BLOCK, R)
         self.bik_all, self.bgk_all = z(len(sp), BLOCK, D), z(len(sp), BLOCK, D)
@@ -189,6 +192,7 @@ class Hy4EngState:
         self.gk_dirty, self.picks_at = True, -1
         self.btok, self.bparents = [], []
         self.jsrc = None
+        self.hist_host = None
 
     def reset_inplace(self) -> None:
         """A fresh sequence in the same tensors (the by-slot rows stay: nothing reads past the length;
@@ -196,6 +200,7 @@ class Hy4EngState:
         self.length = 0
         self.win_all.zero_()
         self.hist.fill_(self.cfg.engram_pad_id)
+        self.hist_host = [int(self.cfg.engram_pad_id)] * self.hist.shape[0]
         self.btok, self.bparents, self.picks_at = [], [], -1
 
     def nbytes(self) -> int:
@@ -320,6 +325,13 @@ class Hy4FlashEngine(Hy4FlashRef):
         self.prefill_fast = True
         #: SPD-347 (HY4_JOINT_PREFILL): a prefill burst's prompts in one pass (joint_prefill.py)
         self.joint_prefill = True
+        #: SPD-365 / SPD-367: bit-equal Hy4 kernel paths (toggleable for A/B proofs)
+        self.opt_mm_big = True
+        self.opt_mla_qt = 3
+        self.opt_gather_1slot = True
+        self.opt_gemv_tile = True
+        self.opt_prefill_moe = True
+        self.opt_dfly = True
         self.prompt_hidden = None
         self.layer_yield = None
         self.stats = {"rows": 0, "blocks": 0, "prefill_rows": 0, "engram_rows": 0}
@@ -597,8 +609,13 @@ class Hy4FlashEngine(Hy4FlashRef):
         if self.fused:
             M, rr, D = tks.shape
             flat = tks.reshape(M * rr, D)
-            values = K_.gemv(flat, self.w(p + "key_value_projection.weight")).view(M, rr, D)
-            gates = K_.gemv(flat, self.w(p + "key_gate_projection.weight")).view(M, rr, D) + self.w(p + "intra_group_ape").float()
+            if self.opt_gemv_tile and M * rr >= 16:
+                from tools import k_gemv_tile as GT
+                values = GT.gemv(flat, self.w(p + "key_value_projection.weight"), tm=8, tn=8).view(M, rr, D)
+                gates = GT.gemv(flat, self.w(p + "key_gate_projection.weight"), tm=8, tn=8).view(M, rr, D) + self.w(p + "intra_group_ape").float()
+            else:
+                values = K_.gemv(flat, self.w(p + "key_value_projection.weight")).view(M, rr, D)
+                gates = K_.gemv(flat, self.w(p + "key_gate_projection.weight")).view(M, rr, D) + self.w(p + "intra_group_ape").float()
             e = torch.exp(gates - gates.amax(dim=1, keepdim=True))
             z, pooled = e[:, 0], values[:, 0] * e[:, 0]
             for k in range(1, rr):
@@ -617,33 +634,50 @@ class Hy4FlashEngine(Hy4FlashRef):
         pooled = pooled * torch.rsqrt(self.sumsq(pooled) / pooled.shape[1] + cfg.rms_norm_eps)
         return (self.w(p + "key_norm.weight").to(self.dtype) * pooled).to(tks.dtype)
 
-    def attend_r(self, q: torch.Tensor, K: torch.Tensor, valid: torch.Tensor, li: int) -> torch.Tensor:
-        """q [M, heads, qk] (turned), each row over the latents it reads K [M, n, R + rope] with valid [M, n]
-        -> [M, heads, v]. The query takes the key half, the weighted latents go through the value half; the
-        sink is one more logit."""
-        cfg, a = self.cfg, self.cfg.attn(li)
-        M, n, R = K.shape[0], K.shape[1], cfg.kv_lora_rank
+    def _attend_qa(self, q: torch.Tensor, li: int, M: int) -> torch.Tensor:
+        a = self.cfg.attn(li)
+        R = self.cfg.kv_lora_rank
         if self.fused and M > 1:
-            # SPD-349: pack M rows onto mm's tile axis so wk[li] is read once across the block (0-bit diff)
-            qa = self.mm(q[..., :a.nope].transpose(0, 1), self.wk[li]).to(self.dtype).transpose(0, 1)
-        else:
-            qa = self.mm(q[..., :a.nope].reshape(M * a.heads, 1, a.nope), self.wk[li]).view(M, a.heads, R).to(self.dtype)
-        s = (self.mm(qa, K[..., :R].transpose(1, 2)) + self.mm(q[..., a.nope:], K[..., R:].transpose(1, 2))) * (a.qk ** -0.5)
-        if self.fused:
-            p = K_.softmax_sink(s, valid, self.sinks[li])
-        else:
-            s = torch.cat((s.masked_fill(~valid[:, None, :], float("-inf")), self.sinks[li].expand(M, -1, -1)), dim=-1)
-            e = torch.exp(s - s.amax(dim=-1, keepdim=True))
-            p = (e / self.rsum(e.view(M * a.heads, n + 1)).view(M, a.heads, 1))[..., :n].to(self.dtype)
-        mix = self.mm(p, K[..., :R]).to(self.dtype)
+            if self.opt_mm_big and M >= 12 and self.dtype == torch.bfloat16:
+                return K_OPT.heads_mm_bf16(q[..., :a.nope], self.wk[li], bi=16)
+            return self.mm(q[..., :a.nope].transpose(0, 1), self.wk[li]).to(self.dtype).transpose(0, 1)
+        return self.mm(q[..., :a.nope].reshape(M * a.heads, 1, a.nope), self.wk[li]).view(M, a.heads, R).to(self.dtype)
+
+    def _attend_wv(self, mix: torch.Tensor, li: int, M: int) -> torch.Tensor:
+        a = self.cfg.attn(li)
+        R = self.cfg.kv_lora_rank
         if self.fused and self.value_packed and li in self.vpk:
             return NV.vdense(mix.reshape(M * a.heads, R).contiguous(), self.vpk[li], a.heads, a.nope + a.v, a.nope, a.v).view(M, a.heads, a.v)
         if self.fused and M > 1:
             return self.mm(mix.transpose(0, 1), self.wv[li]).transpose(0, 1).to(self.dtype)
         return self.mm(mix.reshape(M * a.heads, 1, R), self.wv[li]).view(M, a.heads, a.v).to(self.dtype)
 
+    def attend_r(self, q: torch.Tensor, K: torch.Tensor, valid: torch.Tensor, li: int) -> torch.Tensor:
+        """q [M, heads, qk] (turned), each row over the latents it reads K [M, n, R + rope] with valid [M, n]
+        -> [M, heads, v]. The query takes the key half, the weighted latents go through the value half; the
+        sink is one more logit."""
+        cfg, a = self.cfg, self.cfg.attn(li)
+        M, n, R = K.shape[0], K.shape[1], cfg.kv_lora_rank
+        qa = self._attend_qa(q, li, M)
+        if self.fused and self.opt_mm_big and M >= 12 and self.dtype == torch.bfloat16:
+            s = (K_OPT.mm_big(qa, K[..., :R].transpose(1, 2), bi_bf16=16)
+                 + K_OPT.mm_big(q[..., a.nope:], K[..., R:].transpose(1, 2), bi_bf16=16)) * (a.qk ** -0.5)
+        else:
+            s = (self.mm(qa, K[..., :R].transpose(1, 2)) + self.mm(q[..., a.nope:], K[..., R:].transpose(1, 2))) * (a.qk ** -0.5)
+        if self.fused:
+            p = K_.softmax_sink(s, valid, self.sinks[li])
+        else:
+            s = torch.cat((s.masked_fill(~valid[:, None, :], float("-inf")), self.sinks[li].expand(M, -1, -1)), dim=-1)
+            e = torch.exp(s - s.amax(dim=-1, keepdim=True))
+            p = (e / self.rsum(e.view(M * a.heads, n + 1)).view(M, a.heads, 1))[..., :n].to(self.dtype)
+        if self.fused and self.opt_mm_big and M >= 12 and self.dtype == torch.bfloat16:
+            mix = K_OPT.mm_big(p, K[..., :R], bi_bf16=16, out_bf16=True)
+        else:
+            mix = self.mm(p, K[..., :R]).to(self.dtype)
+        return self._attend_wv(mix, li, M)
+
     def attend_lanes(self, q: torch.Tensor, Kl: torch.Tensor, valid: torch.Tensor, wk: torch.Tensor, wv: torch.Tensor | None,
-                     sinks: torch.Tensor, a, B: int, Q: int, latent: bool = False) -> torch.Tensor:
+                     sinks: torch.Tensor, a, B: int, Q: int, latent: bool = False, qa: torch.Tensor | None = None) -> torch.Tensor:
         """SPD-345: B lanes of Q rows, each lane's rows over its own keys Kl [B, n, R + rope] (valid [B Q, n]), on `mm`
         and the fused softmax: q [B Q, heads, qk] (turned) -> [B Q, heads, v] bf16 (`latent`: the weighted latents
         [B Q, heads, R] fp32, before the value half). A lane's rows sit on `mm`'s tile axis (Q x heads of them), the
@@ -651,7 +685,9 @@ class Hy4FlashEngine(Hy4FlashRef):
         one lane alone and among eight give the same bits (the DFly2 head's lone and packed rounds)."""
         R, n = self.cfg.kv_lora_rank, Kl.shape[1]
         H = a.heads
-        qa = self.mm(q[..., :a.nope].transpose(0, 1), wk).to(self.dtype).transpose(0, 1).reshape(B, Q * H, R)
+        if qa is None:
+            qa = self.mm(q[..., :a.nope].transpose(0, 1), wk).to(self.dtype).transpose(0, 1)
+        qa = qa.reshape(B, Q * H, R)
         s = self.mm(qa, Kl[..., :R].transpose(1, 2)) + self.mm(q[..., a.nope:].reshape(B, Q * H, a.rope), Kl[..., R:].transpose(1, 2))
         p = K_.softmax_sink((s * (a.qk ** -0.5)).view(B * Q, H, n), valid, sinks)
         mix = self.mm(p.view(B, Q * H, n), Kl[..., :R]).view(B * Q, H, R)
@@ -716,17 +752,19 @@ class Hy4FlashEngine(Hy4FlashRef):
         rb = st.rb.get(M)
         if rb is None:
             cfg, dev = self.cfg, self.device
+            pin = dev.type == "cuda"
             C = self.CTL + BLOCK + 3 * st.BG
-            rb = {"ctl_h": torch.zeros(M, C, dtype=torch.int64), "ctl": torch.zeros(M, C, dtype=torch.int64, device=dev),
+            rb = {"ctl_h": torch.zeros(M, C, dtype=torch.int64, pin_memory=pin), "ctl": torch.zeros(M, C, dtype=torch.int64, device=dev),
                   "logits": torch.zeros(M, cfg.vocab_size, dtype=torch.float32, device=dev),
                   "hidden": torch.zeros(M, cfg.hidden_size, dtype=self.dtype, device=dev),
                   "next": torch.zeros(M, dtype=torch.int64, device=dev),
                   "pick_q": torch.zeros(len(st.pick_layers), M, cfg.index_topk, dtype=torch.int64, device=dev),
-                  "pick_ok": torch.zeros(len(st.pick_layers), M, cfg.index_topk, dtype=torch.bool, device=dev)}
+                  "pick_ok": torch.zeros(len(st.pick_layers), M, cfg.index_topk, dtype=torch.bool, device=dev),
+                  "ev": torch.cuda.Event() if pin else None}
             nE, heads = len(self._elayers), cfg.engram_heads
             if self._packed:
                 words = self.tables[self._elayers[0]].words
-                rb["epk_h"] = torch.zeros(nE, M * heads, words, dtype=torch.int16)
+                rb["epk_h"] = torch.zeros(nE, M * heads, words, dtype=torch.int16, pin_memory=pin)
                 rb["epk"] = torch.zeros(nE, M * heads, words, dtype=torch.int16, device=dev)
                 rb["ehead"] = self.ar(heads).repeat(M)
             elif nE:
@@ -746,10 +784,14 @@ class Hy4FlashEngine(Hy4FlashRef):
         st.jsrc = None
         st._gcap = self._gcap(select, max(r[4] for r in rows), st.Gc)
         rb = self._rb(st, M)
+        ev = rb.get("ev")
+        nb = ev is not None
+        if ev is not None:
+            ev.synchronize()
         c = rb["ctl_h"]
         for r in range(M):
             c[r] = torch.tensor(rows[r], dtype=torch.int64)
-        rb["ctl"].copy_(c)
+        rb["ctl"].copy_(c, non_blocking=nb)
         st.btok, st.bparents = [int(t) for t in tokens], [int(p) for p in parents]
         if self._elayers:
             grams = self._row_grams(st, st.btok, paths)
@@ -758,12 +800,14 @@ class Hy4FlashEngine(Hy4FlashRef):
                 got = gather_packed_many([self.tables[li] for li in self._elayers], [self.hashes[li].ids(grams) for li in self._elayers])
                 for k, rows_ in enumerate(got):
                     rb["epk_h"][k] = rows_
-                rb["epk"].copy_(rb["epk_h"])
+                rb["epk"].copy_(rb["epk_h"], non_blocking=nb)
             else:
                 for k, li in enumerate(self._elayers):
                     ids = self.hashes[li].ids(grams)
                     rb["erows"][k].copy_(self.tables[li].gather(ids.reshape(-1), dtype=self.dtype).view(M, cfg.engram_heads, -1))
             self.stats["engram_rows"] += M * cfg.engram_heads * len(self._elayers)
+        if ev is not None:
+            ev.record()
         return M, bool(select)
 
     def _stage_rows(self, tokens: list[int], parents: list[int], st: Hy4EngState) -> tuple:
@@ -803,12 +847,22 @@ class Hy4FlashEngine(Hy4FlashRef):
             out.append(row)
         return out, bool(select), paths
 
+    def _engram_cb(self, li: int) -> tuple[torch.Tensor, torch.Tensor]:
+        cb = self.__dict__.setdefault("_ecb", {})
+        if li not in cb:
+            t = self.tables[li]
+            cb[li] = (t.codebook("cpu").to(self.device), t.bias.to(self.device).contiguous())
+        return cb[li]
+
     def _engram_staged(self, rb: dict, k: int, li: int, M: int) -> torch.Tensor:
         """The block's table rows of Engram layer li [M, heads, head_dim], from what `stage` read."""
         cfg = self.cfg
         if self._packed:
-            from engine.models.hy4_flash.table import decode_rows
             t = self.tables[li]
+            if self.fused and self.dtype == torch.bfloat16:
+                code, bias = self._engram_cb(li)
+                return K_.engram_decode(rb["epk"][k], rb["ehead"], bias, t.K, code, t.dim).view(M, cfg.engram_heads, -1)
+            from engine.models.hy4_flash.table import decode_rows
             rows = decode_rows(rb["epk"][k], rb["ehead"], self._ebias[li], t.K, t.codebook(self.device), t.dim)
             return rows.to(self.dtype).view(M, cfg.engram_heads, -1)
         rows = rb["erows"][k]
@@ -822,10 +876,12 @@ class Hy4FlashEngine(Hy4FlashRef):
         Lt, p, g0 = ctl[0, 2], ctl[:, 1], ctl[:, 5]
         anc = ctl[:, o:o + BLOCK]
         wq = p[:, None] - Wn + 1 + self.ar(Wn)
+        wfl = wq >= Lt
+        wanc = anc.gather(1, (wq - Lt).clamp(0, BLOCK - 1))
+        wrem = torch.remainder(wq, Wn)
         return {
             "p": p, "anc": anc, "Lt": Lt, "qg": ctl[:, 3], "gmax": ctl[:, 4],
-            "wsrc": torch.where(wq < Lt, torch.remainder(wq, Wn), Wn + anc.gather(1, (wq - Lt).clamp(0, BLOCK - 1))),
-            "wval": wq >= 0, "gq": g0[:, None] + self.ar(rr),
+            "wsrc": torch.where(wfl, Wn + wanc, wrem), "wval": wq >= 0, "gq": g0[:, None] + self.ar(rr),
             "cidx": ctl[:, o + BLOCK:o + BLOCK + BG], "bgid": ctl[:, o + BLOCK + BG:o + BLOCK + 2 * BG],
             "bok": ctl[:, o + BLOCK + 2 * BG:] != 0,
             "rope": {kind: self.rope(ctl[:, 7:10].t(), kind) for kind in set(cfg.layer_types)},
@@ -907,7 +963,7 @@ class Hy4FlashEngine(Hy4FlashRef):
             if li in self.hashes:
                 if pend is not None:
                     h, pend = K_.inject(h, pend[0], pend[1]), None
-                h = (h + self.engram_r(h, self._engram_staged(rb, self._elayers.index(li), li, M), li, live)).contiguous()
+                h = (h + self.engram_r(h, self._engram_staged(rb, self._elayers.index(li), li, M), li, live, lin=self._rows_mm)).contiguous()
             x, post, h = K_.hc(h, pend, *self._hcw(pre + "hc_attn_layer.hc_pre."), self.w(pre + "input_layernorm.weight"), eps, he, mag)
             y = self.attention_fused(x, li, st, sl, select, c)
             x, post, h = K_.hc(h, (y, post), *self._hcw(pre + "hc_mlp_layer.hc_pre."), self.w(pre + "post_attention_layernorm.weight"), eps, he, mag)
@@ -933,7 +989,9 @@ class Hy4FlashEngine(Hy4FlashRef):
             ip = p_ + "compressed_indexer."
             D, rd = cfg.index_head_dim, a.rope
             st.bik[li][sl] = K_.norm(K_.gemv(x, self.w(ip + "token_key_projection.weight"), bf16=True), self.w(ip + "token_key_norm.weight"), eps)
-            gk = self.group_keys_r(self._gather(st.ik[li], st.bik[li], c["gq"], Lt, c["anc"]), li).contiguous()
+            g_ik = (K_OPT.gather_1slot(st.ik[li], st.bik[li], c["gq"], Lt, c["anc"], BLOCK) if self.opt_gather_1slot
+                    else self._gather(st.ik[li], st.bik[li], c["gq"], Lt, c["anc"]))
+            gk = self.group_keys_r(g_ik, li).contiguous()
             c0, s0 = c["grope"]
             K_.rot(gk.view(M, 1, D), c0, s0, D - rd)
             st.bgk[li][sl] = gk
@@ -947,11 +1005,13 @@ class Hy4FlashEngine(Hy4FlashRef):
                 pi = st.pick_layers.index(li)
                 rbm["pick_q"][pi, sl].copy_(pq)
                 rbm["pick_ok"][pi, sl].copy_(valid)
-            Kr = self._gather(st.lat[li], st.blat[li], pq, Lt, c["anc"])
+            Kr = (K_OPT.gather_1slot(st.lat[li], st.blat[li], pq, Lt, c["anc"], BLOCK) if self.opt_gather_1slot
+                  else self._gather(st.lat[li], st.blat[li], pq, Lt, c["anc"]))
+            ao = self.attend_r(q, Kr, valid, li).reshape(M, -1)
         else:
             Kr, valid = torch.cat((st.win[li], st.blat[li]))[c["wsrc"]], c["wval"]
-        y = K_.mul_sigmoid(self.attend_r(q, Kr, valid, li).reshape(M, -1), gate) if self._ms else \
-            (self.attend_r(q, Kr, valid, li).reshape(M, -1) * torch.sigmoid(gate))
+            ao = self.attend_r(q, Kr, valid, li).reshape(M, -1)
+        y = K_.mul_sigmoid(ao, gate) if self._ms else (ao * torch.sigmoid(gate))
         return K_.norm(self.lin1(y, self.w(p_ + "o_proj.weight")), self.w(p_ + "post_proj_norm.weight"), eps)
 
     def mlp_fused(self, x: torch.Tensor, li: int) -> torch.Tensor:
@@ -1018,7 +1078,6 @@ class Hy4FlashEngine(Hy4FlashRef):
             mod = FK._module()
             flat = idx.reshape(-1).to(torch.int32).contiguous()
             order = FK.expert_order(idx.to(torch.int32)) if M > 1 else torch.empty(0, dtype=torch.int32, device=z.device)
-            ygu = torch.empty(M * k, 2, bank.I, dtype=torch.bfloat16, device=z.device)
             yd = torch.empty(M * k, bank.H, dtype=torch.float32, device=z.device)
             if grouped and M > 1:
                 gt = torch.empty(M * k, 2 + FK.MOE_GR, dtype=torch.int32, device=z.device)
@@ -1028,20 +1087,25 @@ class Hy4FlashEngine(Hy4FlashRef):
                     self._gpar_set = True
                 mod.fn_moe_groups(flat, order, gt, ng)
                 if self.moe_as:
-                    # SPD-345 (HY4_MOE_AS): every pair's gate|up rows rotated once (moe_gu_stage) and streamed beside
-                    # the tiles, the clamp on the gate|up buffer, the down rows rotated once (moe_down_stage), then
-                    # the streamed down kernel: the grouped kernels' products in their order (the device check)
+                    # SPD-345 / SPD-365: every pair's gate|up rows rotated once (moe_gu_stage), then fused
+                    # gate|up + bf16 SwiGLU clamp + SiLU + down-stage rotation into `xd` (zero `ygu` DRAM traffic,
+                    # zero separate clamp_/moe_down_stage launches; 0-bit diff), then streamed down kernel
                     zc = z.contiguous()
                     xs = torch.empty(M * k, 2, bank.H, dtype=torch.float16, device=z.device)
                     mod.fn_moe_gu_stage(zc, flat, k, bank.tr, bank.kb, bank.su, bank.sv, xs)
-                    mod.fn_moe_gu_group_s(gt, ng, bank.tr, bank.kb, bank.su, bank.sv, xs, ygu, bank.ks[-1])
-                    if lim > 0:
-                        ygu[:, 0].clamp_(max=lim)
-                        ygu[:, 1].clamp_(min=-lim, max=lim)
                     xd = torch.empty(M * k, bank.I, dtype=torch.float16, device=z.device)
-                    mod.fn_moe_down_stage(ygu, flat, bank.tr, bank.kb, bank.su, bank.sv, xd)
+                    if NV.available(z.device):
+                        NV.moe_gud_clamp(gt, ng, bank, xs, xd, lim)
+                    else:
+                        ygu = torch.empty(M * k, 2, bank.I, dtype=torch.bfloat16, device=z.device)
+                        mod.fn_moe_gu_group_s(gt, ng, bank.tr, bank.kb, bank.su, bank.sv, xs, ygu, bank.ks[-1])
+                        if lim > 0:
+                            ygu[:, 0].clamp_(max=lim)
+                            ygu[:, 1].clamp_(min=-lim, max=lim)
+                        mod.fn_moe_down_stage(ygu, flat, bank.tr, bank.kb, bank.su, bank.sv, xd)
                     mod.fn_moe_down_group_s(gt, ng, bank.tr, bank.kb, bank.su, bank.sv, xd, yd, bank.ks[-1])
                     return yd
+                ygu = torch.empty(M * k, 2, bank.I, dtype=torch.bfloat16, device=z.device)
                 xs = torch.empty(0, dtype=torch.float16, device=z.device)
                 mod.fn_moe_gu_group(z.contiguous(), gt, ng, k, bank.tr, bank.kb, bank.su, bank.sv, ygu, bank.ks[-1], xs)
                 if lim > 0:
@@ -1049,6 +1113,7 @@ class Hy4FlashEngine(Hy4FlashRef):
                     ygu[:, 1].clamp_(min=-lim, max=lim)
                 mod.fn_moe_down_group(ygu, gt, ng, bank.tr, bank.kb, bank.su, bank.sv, yd, bank.ks[-1])
                 return yd
+            ygu = torch.empty(M * k, 2, bank.I, dtype=torch.bfloat16, device=z.device)
             mod.fn_moe_gu(z.contiguous(), flat, order, bank.tr, bank.kb, bank.su, bank.sv, ygu, bank.ks[-1])
             if lim > 0:
                 ygu[:, 0].clamp_(max=lim)
@@ -1109,7 +1174,9 @@ class Hy4FlashEngine(Hy4FlashRef):
     def _row_grams(self, st: Hy4EngState, tokens: list[int], paths: list[list[int]]) -> torch.Tensor:
         """[M, n] each row's token and the n - 1 before it: its ancestors, then the state's last tokens."""
         n = self.cfg.engram_max_ngram_size
-        hist = st.hist.tolist()
+        hist = st.hist_host
+        if hist is None:
+            hist = st.hist_host = [int(v) for v in st.hist.tolist()]
         out = []
         for path in paths:
             chain = hist + [tokens[a] for a in path]
@@ -1228,6 +1295,8 @@ class Hy4FlashEngine(Hy4FlashRef):
             st.win_all[:, slots[-Wn:] % Wn] = blat_all[self._widx][:, rows[-Wn:]]
             toks = torch.tensor([st.btok[r] for r in path], dtype=torch.int64, device=self.device)
         st.hist.copy_(torch.cat((st.hist, toks))[-st.hist.shape[0]:])
+        if st.hist_host is not None:
+            st.hist_host = (st.hist_host + [int(st.btok[r]) for r in path])[-st.hist.shape[0]:]
         st.length = L + n
         if st.pick_layers:
             st.pick_q.copy_(pick_q[:, r0 + path[-1]])
@@ -1472,13 +1541,13 @@ class Hy4FlashEngine(Hy4FlashRef):
         cfg, jp, o, BG = self.cfg, self._jp, self.CTL, st0.BG
         Wn, rr, CJ = cfg.sliding_window, cfg.index_kpool, jp["CJ"]
         ctl = jp["ctl"][:Rp]
-        Lt, p, g0 = ctl[:, 2], ctl[:, 1], ctl[:, 5]
+        Lt, p, g0 = ctl[:, 2].contiguous(), ctl[:, 1], ctl[:, 5]
         lane, r0 = ctl[:, CJ - 2], ctl[:, CJ - 1]
         anc = ctl[:, o:o + BLOCK] + r0[:, None]
         wq = p[:, None] - Wn + 1 + self.ar(Wn)
         wfl = wq >= Lt[:, None]
         return {
-            "p": p, "anc": anc, "Lt": Lt[:, None], "qg": ctl[:, 3], "gmax": ctl[:, 4], "lane": lane.contiguous(),
+            "p": p, "anc": anc.contiguous(), "Lt": Lt[:, None], "qg": ctl[:, 3], "gmax": ctl[:, 4], "lane": lane.contiguous(),
             "wfl": wfl.contiguous(), "widx": torch.where(wfl, anc.gather(1, (wq - Lt[:, None]).clamp(0, BLOCK - 1)),
                                                         torch.remainder(wq, Wn)).contiguous(),
             "wval": wq >= 0, "gq": g0[:, None] + self.ar(rr),
@@ -1554,12 +1623,12 @@ class Hy4FlashEngine(Hy4FlashRef):
                 jp["pick_q"][pi, :M].copy_(pq)
                 jp["pick_ok"][pi, :M].copy_(valid)
             Kr = self._gather_m(0, si * st0.cap * C, st0.cap, C, jp["blat"][li], pq, c)
+            ao = self.attend_r(q, Kr, valid, li).reshape(M, -1)
         else:
             wi = self._widx_of[li]
             Kr = K_.gather_lanes(c["widx"], c["wfl"], c["lane"], jp["ptr"][2], wi * cfg.sliding_window * C, C, jp["blat"][li], C)
-            valid = c["wval"]
-        y = K_.mul_sigmoid(self.attend_r(q, Kr, valid, li).reshape(M, -1), gate) if self._ms else \
-            (self.attend_r(q, Kr, valid, li).reshape(M, -1) * torch.sigmoid(gate))
+            ao = self.attend_r(q, Kr, c["wval"], li).reshape(M, -1)
+        y = K_.mul_sigmoid(ao, gate) if self._ms else (ao * torch.sigmoid(gate))
         return K_.norm(self.lin1(y, self.w(p_ + "o_proj.weight")), self.w(p_ + "post_proj_norm.weight"), eps)
 
     @torch.no_grad()
@@ -1581,11 +1650,15 @@ class Hy4FlashEngine(Hy4FlashRef):
             if li in self.hashes:
                 if pend is not None:
                     h, pend = K_.inject(h, pend[0], pend[1]), None
-                from engine.models.hy4_flash.table import decode_rows
                 t, k = self.tables[li], self._elayers.index(li)
-                er = decode_rows(jp["e_d"][k, :Rp * heads], jp["ehead"][:Rp * heads], self._ebias[li], t.K,
-                                 t.codebook(self.device), t.dim).to(self.dtype).view(Rp, heads, -1)
-                h = (h + self.engram_r(h, er, li, live)).contiguous()
+                if self.fused and self.dtype == torch.bfloat16:
+                    code, bias = self._engram_cb(li)
+                    er = K_.engram_decode(jp["e_d"][k, :Rp * heads], jp["ehead"][:Rp * heads], bias, t.K, code, t.dim).view(Rp, heads, -1)
+                else:
+                    from engine.models.hy4_flash.table import decode_rows
+                    er = decode_rows(jp["e_d"][k, :Rp * heads], jp["ehead"][:Rp * heads], self._ebias[li], t.K,
+                                     t.codebook(self.device), t.dim).to(self.dtype).view(Rp, heads, -1)
+                h = (h + self.engram_r(h, er, li, live, lin=self._rows_mm)).contiguous()
             x, post, h = K_.hc(h, pend, *self._hcw(pre + "hc_attn_layer.hc_pre."), self.w(pre + "input_layernorm.weight"), eps, he, mag)
             y = self._attention_m(x, li, st0, select, gc, c)
             x, post, h = K_.hc(h, (y, post), *self._hcw(pre + "hc_mlp_layer.hc_pre."), self.w(pre + "post_attention_layernorm.weight"), eps, he, mag)
@@ -1684,8 +1757,29 @@ class Hy4FlashEngine(Hy4FlashRef):
         of every row ("all"), or none; `prompt_hidden` keeps the last chunk's head inputs."""
         tokens = tokens.reshape(-1).to(torch.int64).cpu()
         out = []
-        for i in range(0, tokens.shape[0], PREFILL_CHUNK):
-            n = self.forward_chunk(tokens[i:i + PREFILL_CHUNK], st)
+        total = int(tokens.shape[0])
+        prefetched: dict | None = None
+        n_ctx = st.hist.shape[0]
+        n_gram = self.cfg.engram_max_ngram_size
+        for i in range(0, total, PREFILL_CHUNK):
+            chunk = tokens[i:i + PREFILL_CHUNK]
+            next_grams = None
+            if self.prefill_v2 and self.hashes and i + PREFILL_CHUNK < total:
+                nxt = tokens[i + PREFILL_CHUNK:i + 2 * PREFILL_CHUNK]
+                if chunk.shape[0] >= n_ctx:
+                    tail = chunk[-n_ctx:]
+                else:
+                    hist0 = torch.tensor(st.hist_host, dtype=torch.int64) if st.hist_host is not None else st.hist.cpu()
+                    tail = torch.cat((hist0, chunk))[-n_ctx:]
+                full_nxt = torch.cat((tail, nxt))
+                T_nxt = int(nxt.shape[0])
+                next_grams = torch.stack([full_nxt[n_ctx - j: n_ctx - j + T_nxt] for j in range(n_gram)], dim=-1)
+            if self.prefill_v2:
+                next_box: dict = {}
+                n = self._forward_chunk_v2(chunk, st, reads=prefetched, next_grams=next_grams, next_box=next_box)
+                prefetched = next_box.get("reads")
+            else:
+                n = self.forward_chunk(chunk, st)
             if head == "all":
                 out.append(self.head(n))
         if head == "all":
@@ -1706,7 +1800,7 @@ class Hy4FlashEngine(Hy4FlashRef):
             if skip is not None:
                 live = live & (tokens != skip)
         n_ctx = st.hist.shape[0]
-        hist = st.hist.cpu()
+        hist = torch.tensor(st.hist_host, dtype=torch.int64) if st.hist_host is not None else st.hist.cpu()
         full = torch.cat((hist, tokens))
         if st.gk_dirty:
             _mirror(st, cfg.index_kpool)
@@ -1718,7 +1812,9 @@ class Hy4FlashEngine(Hy4FlashRef):
         return T, L0, slots, live, full, reads
 
     def _chunk_end(self, st: Hy4EngState, T: int, L0: int, full: torch.Tensor, hidden: torch.Tensor) -> torch.Tensor:
-        st.hist.copy_(full[-st.hist.shape[0]:])
+        tail = full[-st.hist.shape[0]:]
+        st.hist.copy_(tail)
+        st.hist_host = [int(v) for v in tail.tolist()]
         st.length = L0 + T
         st.picks_at = st.length if self.pick_layers else -1
         st.btok, st.bparents = [], []
@@ -1759,7 +1855,8 @@ class Hy4FlashEngine(Hy4FlashRef):
                 self._yield_layer()
         return self._chunk_end(st, T, L0, full, self.final(h))
 
-    def _forward_chunk_v2(self, tokens: torch.Tensor, st: Hy4EngState) -> torch.Tensor:
+    def _forward_chunk_v2(self, tokens: torch.Tensor, st: Hy4EngState, reads: dict | None = None,
+                          next_grams: torch.Tensor | None = None, next_box: dict | None = None) -> torch.Tensor:
         """SPD-325 (F2): a chunk on the row pass's own layer body (`_run_fused`'s): the Engram rows, a hyper-connection
         with the pending inject before it and the norm after it, attention (`_attention_chunk_v2`), the hyper-connection,
         the MLP; the head form of the hyper-connection on every row at the end (the drafter reads every prompt row's
@@ -1768,9 +1865,13 @@ class Hy4FlashEngine(Hy4FlashRef):
         count) and the experts on `_experts_chunk`, as the pass before. Off the device the same body on the row pass's
         reference sums."""
         cfg = self.cfg
-        c = self._v2_begin(tokens, st)
+        c = self._v2_begin(tokens, st, reads=reads)
+        last_e = self._elayers[-1] if self._elayers else -1
         for li in range(cfg.num_hidden_layers):
             x, post = self._v2_attn(c, li)
+            if li == last_e and next_grams is not None and next_box is not None:
+                # Overlap chunk c+1's Engram O_DIRECT reads with layers 32..41 of chunk c
+                next_box["reads"] = self._engram_reads(next_grams)
             c["pend"] = (self._mlp_chunk_v2(x, li), post)
             if li + 1 < cfg.num_hidden_layers:
                 self._yield_layer()
@@ -1814,6 +1915,8 @@ class Hy4FlashEngine(Hy4FlashRef):
         """x [M, K] @ w^T for a plain weight [N, K] -> fp32 [M, N]: `linr`'s element sums, on a device with the rows on
         `mm`'s tile axis (no 16-fold padding of one-row items)."""
         if self.fused:
+            if self.opt_mm_big and x.shape[0] >= 32:
+                return K_OPT.mm_big(x.unsqueeze(0), w.t().unsqueeze(0)).view(x.shape[0], w.shape[0])
             return K_.mm(x.unsqueeze(0), w.t().unsqueeze(0)).view(x.shape[0], w.shape[0])
         return self.linr(x, w)
 
@@ -1866,8 +1969,13 @@ class Hy4FlashEngine(Hy4FlashRef):
             idx, wts = self.route_r(x, li, lin=self._rows_mm)
             parts.append((idx, wts, self.lin_prompt(x, self.w(p + "routed_expert_down_proj.weight"))))
         ids = torch.cat([q[0].to(torch.int32) for q in parts]).contiguous()
-        yd = PK.moe_grouped(torch.cat([q[2] for q in parts]).contiguous(), ids, self.banks[li], rows=GROUP_ROWS,
-                            clamp=self.cfg.swiglu_limit)
+        cat_z = torch.cat([q[2] for q in parts]).contiguous()
+        if self.opt_prefill_moe and NV.available(cat_z.device):
+            yd = NV.moe_grouped_hy4(cat_z, ids, self.banks[li], clamp=self.cfg.swiglu_limit)
+        elif NV.available(cat_z.device):
+            yd = NV.moe_grouped_clamp(cat_z, ids, self.banks[li], rows=GROUP_ROWS, clamp=self.cfg.swiglu_limit)
+        else:
+            yd = PK.moe_grouped(cat_z, ids, self.banks[li], rows=GROUP_ROWS, clamp=self.cfg.swiglu_limit)
         out, r0 = [], 0
         for x, (idx, wts, _) in zip(xs, parts):
             r1 = r0 + idx.numel()
@@ -1877,12 +1985,12 @@ class Hy4FlashEngine(Hy4FlashRef):
         return out
 
     def _engram_reads(self, grams: torch.Tensor) -> dict:
-        """SPD-319: a chunk's n-grams [T, n] -> {Engram layer: (its ids' shape, the future of its rows)}: every layer's ids
-        hashed here, then one job a layer, in layer order, on the engine's one reader thread (`_engram_read`). The
-        futures belong to the caller's frame: a chunk only ever takes its own rows."""
+        """SPD-319 / SPD-367: a chunk's n-grams [T, n] -> {Engram layer: (its ids' shape, the future of its rows)}:
+        every layer's ids hashed here, then submitted across all Engram tables concurrently so each table's O_DIRECT
+        AIO queue runs in parallel while the GPU computes layer 0..31."""
         if self._reader is None:
             from concurrent.futures import ThreadPoolExecutor
-            self._reader = ThreadPoolExecutor(1, thread_name_prefix="hy4-table-rows")
+            self._reader = ThreadPoolExecutor(max(1, len(self._elayers)), thread_name_prefix="hy4-table-rows")
         out = {}
         for li in self._elayers:
             ids = self.hashes[li].ids(grams)
@@ -1890,14 +1998,19 @@ class Hy4FlashEngine(Hy4FlashRef):
         return out
 
     def _engram_read(self, li: int, ids: torch.Tensor) -> torch.Tensor:
-        """The reader thread's job: the table rows of `ids` decoded on the CPU in the compute dtype [n, head_dim], the
-        read and the decode of `engram_rows`, in pieces of TABLE_PIECE ids (a piece holds the table's lock, so a decode
-        step's read waits for one piece at most)."""
+        """The reader thread's job: deduplicate across the whole chunk before slicing by TABLE_PIECE (so decode steps
+        never wait long for the table lock while repeated n-grams are looked up once)."""
+        import numpy as np
         t, flat = self.tables[li], ids.reshape(-1).cpu()
         if self.prefill_fast and self.fused and hasattr(t, "gather_packed") and hasattr(t, "head_of"):
-            # SPD-347: the packed words only (3.6x fewer bytes than the decoded rows, no trellis math on this thread),
-            # pinned for the device's copy; `_engram_take` decodes them on the device with `decode_rows`' bits
-            pk = torch.cat([t.gather_packed(flat[i:i + TABLE_PIECE]) for i in range(0, max(flat.shape[0], 1), TABLE_PIECE)])
+            arr = flat.numpy()
+            if arr.size > TABLE_PIECE:
+                uniq_np, inv_np = np.unique(arr, return_inverse=True)
+                uniq_t = torch.from_numpy(uniq_np)
+                got = torch.cat([t.gather_packed(uniq_t[i:i + TABLE_PIECE]) for i in range(0, uniq_t.shape[0], TABLE_PIECE)])
+                pk = torch.from_numpy(got.numpy()[inv_np])
+            else:
+                pk = t.gather_packed(flat)
             return ("packed", pk.pin_memory(), t.head_of(flat).to(torch.int32).pin_memory())
         return torch.cat([t.gather(flat[i:i + TABLE_PIECE], dtype=self.dtype) for i in range(0, max(flat.shape[0], 1), TABLE_PIECE)])
 
@@ -1984,20 +2097,31 @@ class Hy4FlashEngine(Hy4FlashRef):
             return K_.norm(x.contiguous(), w, self.cfg.rms_norm_eps)
         return self.rms_r(x, w)
 
-    def _heads_mm(self, a: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-        """a [T, heads, K] @ w [heads, K, N] -> fp32 [T, heads, N]: on a device `mm` with the rows on the product's tile
-        axis (an element is the sum the row pass's `attend_r` takes, without its 16-fold padding); else `mm` a row."""
+    def _heads_mm(self, a: torch.Tensor, w: torch.Tensor, bf16: bool = False) -> torch.Tensor:
+        """a [T, heads, K] @ w [heads, K, N] -> [T, heads, N]: on a device `mm` with the rows on the product's tile
+        axis (an element is the sum the row pass's `attend_r` takes, without its 16-fold padding); else `mm` a row.
+        `bf16=True` writes contiguous `[T, heads, N]` bf16 directly (0-bit diff, zero fp32 intermediate/transpose)."""
         T, H, Kk = a.shape
         if self.fused:
-            return K_.mm(a.transpose(0, 1), w).transpose(0, 1)
-        return self.mm(a.reshape(T * H, 1, Kk), w).view(T, H, -1)
+            if bf16 and self.opt_mm_big and self.dtype == torch.bfloat16:
+                return K_OPT.heads_mm_bf16(a, w)
+            if self.opt_mm_big and T >= 32:
+                out = K_OPT.mm_big(a.transpose(0, 1), w).transpose(0, 1)
+            else:
+                out = K_.mm(a.transpose(0, 1), w).transpose(0, 1)
+            return out.to(self.dtype) if bf16 else out
+        out = self.mm(a.reshape(T * H, 1, Kk), w).view(T, H, -1)
+        return out.to(self.dtype) if bf16 else out
 
     def _mla(self, qa: torch.Tensor, qr: torch.Tensor, lat: torch.Tensor, ctl: torch.Tensor, sel: torch.Tensor,
-             li: int) -> torch.Tensor:
+             li: int, L0: int = -1, Wn: int = 0) -> torch.Tensor:
         """Every row of a chunk over its own keys (kernels.py `mla_rows`; its torch reference off the device)."""
         a = self.cfg.attn(li)
         sink = self.sinks[li].reshape(-1)
         if self.fused:
+            if self.opt_mla_qt >= 0:
+                return K_OPT.mla_rows_opt(qa.contiguous(), qr.contiguous(), lat, ctl, sel, sink, a.qk ** -0.5,
+                                          L0=L0, Wn=Wn, qt=self.opt_mla_qt)
             return K_.mla_rows(qa.contiguous(), qr.contiguous(), lat, ctl, sel, sink, a.qk ** -0.5)
         return K_.mla_rows_reference(qa, qr, lat, ctl, sel, sink, a.qk ** -0.5)
 
@@ -2042,7 +2166,8 @@ class Hy4FlashEngine(Hy4FlashRef):
             if G < gt:
                 continue
             if fast:
-                sc = self.mm(qi[i:i + tile].reshape(1, t * nh, D), st.gk[li][:G].t().unsqueeze(0), 64).view(t, nh, G)
+                mm_fn = K_OPT.mm_big if (self.opt_mm_big and self.fused and t * nh >= 32) else self.mm
+                sc = mm_fn(qi[i:i + tile].reshape(1, t * nh, D), st.gk[li][:G].t().unsqueeze(0), 64).view(t, nh, G)
             else:
                 sc = self.mm(qi[i:i + tile], st.gk[li][:G].t().unsqueeze(0), 64)                    # [t, heads, G]
             if self.fused and nh & (nh - 1) == 0:
@@ -2107,7 +2232,7 @@ class Hy4FlashEngine(Hy4FlashRef):
             cos, sin = self.rope(self._pos3_at(st, slots.cpu()), kind)
             qr = rotate(q[..., a.nope:], cos[:, None], sin[:, None])
             lat = torch.cat((self._norm_v2(ckv[:, :R], self.w(p_ + "kv_a_layernorm.weight")), rotate(ckv[:, R:], cos, sin)), dim=-1)
-        qa = self._heads_mm(q[..., :a.nope], self.wk[li]).to(self.dtype)
+        qa = self._heads_mm(q[..., :a.nope], self.wk[li], True)
         if kind == SPARSE:
             st.lat[li][slots] = lat
             # the host's first position only on the fast pass (the pass before keeps its own signature's calls)
@@ -2129,9 +2254,9 @@ class Hy4FlashEngine(Hy4FlashRef):
             i = torch.arange(T, device=dev)
             n = (slots + 1).clamp(max=Wn)
             ctl = torch.stack((i + (Wn - 1 - slots).clamp(min=0), n, torch.zeros_like(n)), dim=1).to(torch.int32).contiguous()
-            mix = self._mla(qa, qr, buf, ctl, torch.zeros(T, 1, dtype=torch.int32, device=dev), li)
+            mix = self._mla(qa, qr, buf, ctl, torch.zeros(T, 1, dtype=torch.int32, device=dev), li, L0, Wn)
             st.win[li][slots[-Wn:] % Wn] = lat[-Wn:]
-        out = self._heads_mm(mix, self.wv[li]).to(self.dtype)
+        out = self._heads_mm(mix, self.wv[li], True)
         if fast and self._ms:
             y = K_.mul_sigmoid(out.reshape(T, a.heads * a.v), gate)
         else:
@@ -2249,7 +2374,13 @@ class Hy4FlashEngine(Hy4FlashRef):
         if self.prefill_experts == "group" and z.shape[0] >= self.experts_min and self._group_inline(z.device):
             from tools import fn_prefill_kernels as PK
             ids = idx.to(torch.int32).contiguous()
-            yd = PK.moe_grouped(z.contiguous(), ids, self.banks[li], rows=GROUP_ROWS, clamp=self.cfg.swiglu_limit)
+            zc = z.contiguous()
+            if self.opt_prefill_moe and NV.available(zc.device):
+                yd = NV.moe_grouped_hy4(zc, ids, self.banks[li], clamp=self.cfg.swiglu_limit)
+            elif NV.available(zc.device):
+                yd = NV.moe_grouped_clamp(zc, ids, self.banks[li], rows=GROUP_ROWS, clamp=self.cfg.swiglu_limit)
+            else:
+                yd = PK.moe_grouped(zc, ids, self.banks[li], rows=GROUP_ROWS, clamp=self.cfg.swiglu_limit)
             return self.combine(yd, idx, wts)
         B, gr = EXPERT_SUB, self.prefill_grouped
         return torch.cat([self.combine(self.expert_pairs(z[i:i + B], idx[i:i + B], li, grouped=gr), idx[i:i + B], wts[i:i + B])

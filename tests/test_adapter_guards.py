@@ -239,8 +239,10 @@ GOLDEN_FP4 = {
     # DFly2 head, host-read-free prompt pass + device Engram decode, joint_prefill.py, joint row pass + graphs,
     # gcap bucketing, wk-transposed attend_r, SPD-223 leased capture streams & whole-pool flush, and pre_commit guard
     # Hy4-flash native vision: engine/models/hy4_flash/vision.py, 3D mRoPE + device delta staging in engine.py & dfly.py
-    # SPD-363: side-slot vision + refcounted _Fp32Ops
-    "hy_v4_flash": "f5fb143c85987de97ad0d0fc60a51c265a28db84d4a7aa8574009149a3ac2022",
+    # SPD-363 / SPD-365 / SPD-367: side-slot vision + refcounted _Fp32Ops, bit-equal SM121a kernels (hy4_vdense_rows,
+    # hy4_moe_gud_clamp, single-pass MT=4 overlaid-SMEM hy4_prefill_gud, heads_mm_bf16, mm_big, _mla_win_q3_exact,
+    # gather_1slot), DFly2 dfly_blk_mix + lse_top2, 4 KiB coalesced parallel Engram AIO + overlap, and host_blocks
+    "hy_v4_flash": "663af949d73857ba2ba72bd7ec39be27d4a9b1a024cd3ec359fa0603b28a2949",
     # LingSante (ENG-599): a new family, its first golden (its description, the ops and passes that run it, the shared
     # loader, LFM2.5's reader and Hy4-flash's kernels; engine/models/lingsante/describe.py MODULES); ENG-605 round 4 P1:
     # a prompt chunk's experts in one grouped call (describe.py, ops/mlp_moe.py's handed chunk for a clamp pair,

@@ -14,6 +14,7 @@ from engine import native_build as nb
 from engine.settings import SETTINGS as _S
 
 _CUDA = nb.source(__file__, "vdense.cu")
+_PREFILL_CUDA = nb.source(__file__, "hy4_moe_prefill.cu")
 _CPP = nb.source(__file__, "vdense.cpp")
 _MOD = None
 
@@ -32,12 +33,19 @@ def _module():
     if _MOD is None:
         from tools import fn_kernels as FK
         from tools import gpu as _gpu
-        src = "#define EXL3_ST 3\n" + FK._HELPERS + FK._CUDA + _CUDA
+        src = "#define EXL3_ST 3\n" + FK._HELPERS + FK._CUDA + _CUDA + _PREFILL_CUDA
         cpp = FK._CPP + _CPP
         _MOD = nb.load(f"hy4_native_{nb.tag(cpp, src)}", cpp_sources=[cpp], cuda_sources=[src],
-                       functions=["hy4_vdense", "fn_set_pdl"],
+                       functions=["hy4_vdense", "hy4_moe_gud_clamp", "hy4_pair_silu_rot_clamp",
+                                  "hy4_prefill_gud",
+                                  "fn_set_pdl", "fn_set_moe_warps", "fn_set_moe_gr", "fn_set_moe_st"],
                        extra_cuda_cflags=["-O3", "-lineinfo", *_gpu.arch_flags("fn_kernels")], verbose=False)
-        _MOD.fn_set_pdl(int(_S.get("FN_PDL") == "1" and _gpu.profile().pdl()))
+        gpu = _gpu.profile()
+        _MOD.fn_set_pdl(int(_S.get("FN_PDL") == "1" and gpu.pdl()))
+        stages, warps = gpu.moe_launch()
+        _MOD.fn_set_moe_st(stages)
+        _MOD.fn_set_moe_warps(warps)
+        _MOD.fn_set_moe_gr(int(_S.get("FN_MOE_GR") or getattr(FK, "MOE_GR", 8)))
     return _MOD
 
 
@@ -49,8 +57,75 @@ def fits(w, heads: int, per: int, off: int, V: int) -> bool:
 
 def vdense(x: torch.Tensor, w, heads: int, per: int, off: int, V: int, out: torch.Tensor | None = None) -> torch.Tensor:
     """x [M heads, R] bf16 (row m's head h at m heads + h) -> [M heads, V] bf16: each head's input through the
-    head's V columns of the packed projection `w` (an EXL3 block). One program a (row, head, 128-column block)."""
+    head's V columns of the packed projection `w` (an EXL3 block). Multi-row tiled for M > 1 (bit-equal to M=1)."""
     if out is None:
         out = torch.empty(x.shape[0], V, dtype=torch.bfloat16, device=x.device)
     _module().hy4_vdense(x, w.t, w.suh.reshape(-1), w.svh, out, heads, per, off)
     return out
+
+
+def moe_gud_clamp(gt: torch.Tensor, ng: torch.Tensor, bank, xs: torch.Tensor, xd: torch.Tensor, lim: float) -> None:
+    """Fused gate + up + bf16 SwiGLU clamp + SiLU + down-stage rotation into `xd` (0-bit diff vs separate clamp)."""
+    _module().hy4_moe_gud_clamp(gt, ng, bank.tr, bank.kb, bank.su, bank.sv, xs, xd, bank.ks[-1], float(lim))
+
+
+def moe_grouped_hy4(x: torch.Tensor, ids: torch.Tensor, bank, clamp: float | None = None) -> torch.Tensor:
+    """SM121a fused prefill MoE: `pre_pair_rot` + single-pass fused `hy4_prefill_gud` (MT=4, 64 rows/item,
+    49 KiB overlaid SMEM, zero YGU) + single-pass `pre_group_gemm(down)` (MT=4). 0-bit diff vs `PK.moe_grouped`."""
+    from tools import fn_prefill_kernels as PK
+    M, S = ids.shape
+    P = M * S
+    mod = _module()
+    pk_mod = PK._module()
+    g = PK.group_plan(ids.reshape(-1), bank.n, 64)
+    R, prow, cnt, pstart, iend, items = g["R"], g["prow"], g["cnt"], g["pstart"], g["iend"], g["items"]
+    row = torch.div(g["order"], S, rounding_mode="floor").to(torch.int32)
+    kbmax = bank.ks[-1]
+    xh = torch.empty(2, R, bank.H, dtype=torch.float16, device=x.device)
+    pk_mod.pre_pair_rot(x, row, g["eid"], prow, bank.tr, bank.kb, bank.su, bank.sv, 0, xh)
+    xd = torch.empty(1, R, bank.I, dtype=torch.float16, device=x.device)
+    lim = float(clamp) if (clamp is not None and clamp > 0) else 0.0
+    mod.hy4_prefill_gud(xh, cnt, pstart, iend, bank.tr, bank.kb, bank.su, bank.sv, xd, items, kbmax, lim)
+    del xh
+    dst = torch.empty(R, dtype=torch.int32, device=x.device)
+    dst.index_copy_(0, prow.long(), g["order"].to(torch.int32))
+    yd = torch.empty(P, bank.H, dtype=torch.float32, device=x.device)
+    pk_mod.pre_group_gemm(xd, cnt, pstart, iend, bank.tr, bank.kb, bank.su, bank.sv, 2, bank.H, yd, dst, items, 4, kbmax)
+    return yd
+
+
+def moe_grouped_clamp(x: torch.Tensor, ids: torch.Tensor, bank, rows: int = 64, clamp: float | None = None) -> torch.Tensor:
+    """`fn_prefill_kernels.moe_grouped` with bf16 SwiGLU clamp fused into `pair_silu_rot` (fallback path)."""
+    from tools import fn_prefill_kernels as PK
+    from tools import gpu as _gpu
+    if clamp is None or clamp <= 0 or not _gpu.profile(x.device).inline("fn_prefill_kernels"):
+        return PK.moe_grouped(x, ids, bank, rows=rows, clamp=clamp)
+    M, S = ids.shape
+    P = M * S
+    mod = PK._module()
+    g = PK.group_plan(ids.reshape(-1), bank.n, rows)
+    R, prow = g["R"], g["prow"]
+    row = torch.div(g["order"], S, rounding_mode="floor").to(torch.int32)
+    kbmax = bank.ks[-1]
+    xh = torch.empty(2, R, bank.H, dtype=torch.float16, device=x.device)
+    if PK.ROT_ROWS:
+        prow_o = torch.empty_like(prow)
+        prow_o.index_copy_(0, g["order"], prow)
+        row_o = torch.arange(M, dtype=torch.int32, device=x.device).repeat_interleave(S)
+        mod.pre_pair_rot(x, row_o, ids.reshape(-1).to(torch.int32).contiguous(), prow_o, bank.tr, bank.kb, bank.su,
+                         bank.sv, 0, xh)
+    else:
+        mod.pre_pair_rot(x, row, g["eid"], prow, bank.tr, bank.kb, bank.su, bank.sv, 0, xh)
+    ygu = torch.empty(R, 2 * bank.I, dtype=torch.bfloat16, device=x.device)
+    mod.pre_group_gemm(xh, g["cnt"], g["pstart"], g["iend"], bank.tr, bank.kb, bank.su, bank.sv, 0, bank.I, ygu, None,
+                       g["items"], rows // 16, kbmax)
+    del xh
+    xd = torch.empty(1, R, bank.I, dtype=torch.float16, device=x.device)
+    _module().hy4_pair_silu_rot_clamp(ygu, g["eid"], prow, bank.tr, bank.kb, bank.su, bank.sv, xd, float(clamp))
+    del ygu
+    dst = torch.empty(R, dtype=torch.int32, device=x.device)
+    dst.index_copy_(0, prow.long(), g["order"].to(torch.int32))
+    yd = torch.empty(P, bank.H, dtype=torch.float32, device=x.device)
+    mod.pre_group_gemm(xd, g["cnt"], g["pstart"], g["iend"], bank.tr, bank.kb, bank.su, bank.sv, 2, bank.H, yd, dst,
+                       g["items"], rows // 16, kbmax)
+    return yd

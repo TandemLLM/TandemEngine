@@ -64,10 +64,12 @@ class DFlyHead:
             self.sinks[i], self.shape[i] = sink, AttnShape(heads, a.nope, a.rope, a.v)
         self.st = type("DFlyRows", (), {"length": 0})()        # rows the drafter fed (the head keeps none)
         dev = fn.device
-        self.buf = {"ctl_h": torch.zeros(3, dtype=torch.int64), "ctl": torch.zeros(3, dtype=torch.int64, device=dev),
+        pin = dev.type == "cuda"
+        self.buf = {"ctl_h": torch.zeros(3, dtype=torch.int64, pin_memory=pin), "ctl": torch.zeros(3, dtype=torch.int64, device=dev),
                     "th": torch.zeros(1, c.hidden_size, dtype=fn.dtype, device=dev),
                     "tok": torch.zeros(self.depth, 2, dtype=torch.int64, device=dev),
-                    "prob": torch.zeros(self.depth, 2, dtype=torch.float32, device=dev)}
+                    "prob": torch.zeros(self.depth, 2, dtype=torch.float32, device=dev),
+                    "ev": torch.cuda.Event() if pin else None}
         if d.attentive_correction:
             src_pos = d.attentive_source_layer if d.attentive_source_layer >= 0 else d.layers + d.attentive_source_layer
             self.hc_idx_layer = d.index_layers[src_pos]
@@ -115,8 +117,13 @@ class DFlyHead:
 
     def stage(self, anchor: int, target_hidden: torch.Tensor, st) -> None:
         b = self.buf
+        ev = b.get("ev")
+        if ev is not None:
+            ev.synchronize()
         b["ctl_h"][0], b["ctl_h"][1], b["ctl_h"][2] = int(anchor), st.length, st.delta
-        b["ctl"].copy_(b["ctl_h"])
+        b["ctl"].copy_(b["ctl_h"], non_blocking=ev is not None)
+        if ev is not None:
+            ev.record()
         b["th"].copy_(target_hidden.reshape(1, -1))
 
     def launch(self, rows: torch.Tensor, nexts: list[int]) -> None:
@@ -430,8 +437,10 @@ class DFlyHead:
         as in its lone round (`run`, a graph's capture); the torch reductions left (softmax, top-2 over the vocabulary,
         the block's log-sum-exp as element-wise steps) run a row at a time in a launch whose shape is the row's."""
         from engine.models.hy4_flash import kernels as K_
+        from engine.models.hy4_flash import kernels_opt as K_OPT
         h0 = lanes[0][0]
         fn, d, c = h0.fn, h0.d, h0.cfg
+        opt_dfly = bool(getattr(fn, "opt_dfly", True)) and K_OPT.HAVE_TRITON
         depth, Q, B = h0.depth, h0.depth + 1, len(lanes)
         R, dt = c.kv_lora_rank, fn.dtype
         ctl = torch.stack([hd.buf["ctl"] for hd, _ in lanes])                  # [B, 3]: anchor, length, delta
@@ -482,40 +491,57 @@ class DFlyHead:
                 qres = h0._norm(h0._lin(inp, sc + "q_in.weight"), sc + "q_a_layernorm.weight")
                 qb = h0._lin(qres, sc + "q_b_proj.weight").contiguous().view(B, a.heads, a.qk)
                 K_.rot(qb, cs, ss, a.nope)
-                ctx_read = fn.attend_lanes(qb, ctx_hc, ok_hc, h0.hc_wk, None, h0.hc_sink, a, B, 1, latent=True)
                 qa = fn.mm(qb[..., :a.nope].transpose(0, 1), h0.hc_wk).to(dt).transpose(0, 1).contiguous()     # [B, heads, R]
-                kb = blk[:, :slot + 1]
-                back = h0._hc_back_full[depth - slot:]
-                lg = ((fn.mm(qa, kb[..., :R].transpose(1, 2)) + fn.mm(qb[..., a.nope:], kb[..., R:].transpose(1, 2))) * (a.qk ** -0.5)
-                      + rel_all[:, back].unsqueeze(0))                                                            # [B, heads, slot + 1]
-                # log(sum exp) over the block's keys and the sink, element-wise a key (no reduction kernel)
-                mx = lg[..., 0]
-                for k in range(1, slot + 1):
-                    mx = torch.maximum(mx, lg[..., k])
-                se = torch.exp(lg[..., 0] - mx)
-                for k in range(1, slot + 1):
-                    se = se + torch.exp(lg[..., k] - mx)
-                tot = torch.logaddexp(mx + torch.log(se), sink_b[None, :])
-                blk_read = fn.mm(torch.exp(lg - tot.unsqueeze(-1)), kb[..., :R].float())                         # [B, heads, R]
-                gate_b = torch.tanh(h0._lin(inp, sc + "block_gate.weight").float() + gbias[:, slot][None, :])
-                mix = (ctx_read + blk_read * gate_b.unsqueeze(-1)).to(dt)
+                ctx_read = fn.attend_lanes(qb, ctx_hc, ok_hc, h0.hc_wk, None, h0.hc_sink, a, B, 1, latent=True, qa=qa)
+                gate_lin = h0._lin(inp, sc + "block_gate.weight")
+                if opt_dfly:
+                    mix = K_OPT.dfly_blk_mix(qa, qb[..., a.nope:], ctx_read, blk, rel_all, sink_b,
+                                             gate_lin, gbias, slot, depth, a.qk ** -0.5)
+                else:
+                    kb = blk[:, :slot + 1]
+                    back = h0._hc_back_full[depth - slot:]
+                    lg = ((fn.mm(qa, kb[..., :R].transpose(1, 2)) + fn.mm(qb[..., a.nope:], kb[..., R:].transpose(1, 2))) * (a.qk ** -0.5)
+                          + rel_all[:, back].unsqueeze(0))                                                            # [B, heads, slot + 1]
+                    # log(sum exp) over the block's keys and the sink, element-wise a key (no reduction kernel)
+                    mx = lg[..., 0]
+                    for k in range(1, slot + 1):
+                        mx = torch.maximum(mx, lg[..., k])
+                    se = torch.exp(lg[..., 0] - mx)
+                    for k in range(1, slot + 1):
+                        se = se + torch.exp(lg[..., k] - mx)
+                    tot = torch.logaddexp(mx + torch.log(se), sink_b[None, :])
+                    blk_read = fn.mm(torch.exp(lg - tot.unsqueeze(-1)), kb[..., :R].float())                         # [B, heads, R]
+                    gate_b = torch.tanh(gate_lin.float() + gbias[:, slot][None, :])
+                    mix = (ctx_read + blk_read * gate_b.unsqueeze(-1)).to(dt)
                 attn_out = h0._lin(fn.mm(mix.transpose(0, 1), h0.hc_wv).transpose(0, 1).to(dt).reshape(B, -1), sc + "o_proj.weight")
                 gm = F.silu(h0._lin(inp, "hidden_correction.gate_proj.weight"))
                 mlp_out = h0._lin(gm * h0._lin(inp, "hidden_correction.up_proj.weight"), "hidden_correction.down_proj.weight")
                 cc = hN[:, slot] + attn_out + mlp_out
-                top = torch.topk(torch.softmax(h0._head_f(cc), dim=-1), 2, dim=-1)
-                toks.append(top.indices)
-                probs.append(top.values)
-                prev = top.indices[:, 0]
+                if opt_dfly:
+                    tk_j, pr_j = K_OPT.lse_top2(h0._head_f(cc))
+                    toks.append(tk_j)
+                    probs.append(pr_j)
+                    prev = tk_j[:, 0]
+                else:
+                    top = torch.topk(torch.softmax(h0._head_f(cc), dim=-1), 2, dim=-1)
+                    toks.append(top.indices)
+                    probs.append(top.values)
+                    prev = top.indices[:, 0]
         else:
             for j in range(depth):
                 x = h0._corr_f(hN[:, j + 1], fn.embed(prev))
                 g = F.silu(h0._lin(x, "hidden_correction.gate_proj.weight"))
                 cc = hN[:, j + 1] + h0._lin(g * h0._lin(x, "hidden_correction.up_proj.weight"), "hidden_correction.down_proj.weight")
-                top = torch.topk(torch.softmax(h0._head_f(cc), dim=-1), 2, dim=-1)
-                toks.append(top.indices)
-                probs.append(top.values)
-                prev = top.indices[:, 0]
+                if opt_dfly:
+                    tk_j, pr_j = K_OPT.lse_top2(h0._head_f(cc))
+                    toks.append(tk_j)
+                    probs.append(pr_j)
+                    prev = tk_j[:, 0]
+                else:
+                    top = torch.topk(torch.softmax(h0._head_f(cc), dim=-1), 2, dim=-1)
+                    toks.append(top.indices)
+                    probs.append(top.values)
+                    prev = top.indices[:, 0]
         tk, pr = torch.stack(toks, dim=1), torch.stack(probs, dim=1)                       # [B, depth, 2]
         for b, (hd, _) in enumerate(lanes):
             hd.buf["tok"].copy_(tk[b])

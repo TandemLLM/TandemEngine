@@ -78,7 +78,7 @@ def _joint(fn, jobs: list) -> list:
     if fn.hashes:
         if fn._reader is None:
             from concurrent.futures import ThreadPoolExecutor
-            fn._reader = ThreadPoolExecutor(1, thread_name_prefix="hy4-table-rows")
+            fn._reader = ThreadPoolExecutor(max(1, len(fn._elayers)), thread_name_prefix="hy4-table-rows")
         for li in fn._elayers:
             for k, b in enumerate(begun):
                 ids = fn.hashes[li].ids(b[5])
