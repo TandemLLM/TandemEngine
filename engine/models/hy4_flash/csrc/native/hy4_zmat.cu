@@ -465,3 +465,352 @@ void hy4_zmat_pv(torch::Tensor p, torch::Tensor base_or_ptrs, torch::Tensor scr,
     ZMatSrc src = make_zm_src((int)mode, base_or_ptrs, scr, idx, aux1, aux2, lane, layer_off, cap, block);
     zm_pv_dispatch<false>((int)mode, H, M, p, src, mix_out, st);
 }
+
+// ------------------------------------------------------------------- Fused Sparse Indexer Logits (Prefill & Decode)
+// Eliminates [M, 16, G] fp32 sc materialization (up to 412 GB/chunk at 256k prefill and 16 GB/step at C8 256k decode),
+// CUDACachingAllocator fragmentation on growing G, torch.cat, and masked_fill while preserving exact K_.mm (m16n8k16)
+// and K_.wsum_relu (even/odd 8-head FMA + add) bit-for-bit parity (0-bit diff).
+
+template <bool V4>
+__device__ __forceinline__ float idx_wsum_relu16(const float* __restrict__ sc_col, int stride,
+                                                 const float* __restrict__ w) {
+    if constexpr (V4) {
+        // Exact 2-half FMA order matching K_.wsum_relu when G % 16 == 0 (ld.global.v4.b32, 2 warps on axis=0):
+        // even heads: (2, 0, 4, 6, 8, 10, 12, 14), odd heads: (3, 1, 5, 7, 9, 11, 13, 15), then even + odd.
+        float se = __fmul_rn(fmaxf(sc_col[2 * stride], 0.f), w[2]);
+        se = __fmaf_rn(fmaxf(sc_col[0 * stride], 0.f), w[0], se);
+        se = __fmaf_rn(fmaxf(sc_col[4 * stride], 0.f), w[4], se);
+        se = __fmaf_rn(fmaxf(sc_col[6 * stride], 0.f), w[6], se);
+        se = __fmaf_rn(fmaxf(sc_col[8 * stride], 0.f), w[8], se);
+        se = __fmaf_rn(fmaxf(sc_col[10 * stride], 0.f), w[10], se);
+        se = __fmaf_rn(fmaxf(sc_col[12 * stride], 0.f), w[12], se);
+        se = __fmaf_rn(fmaxf(sc_col[14 * stride], 0.f), w[14], se);
+
+        float so = __fmul_rn(fmaxf(sc_col[3 * stride], 0.f), w[3]);
+        so = __fmaf_rn(fmaxf(sc_col[1 * stride], 0.f), w[1], so);
+        so = __fmaf_rn(fmaxf(sc_col[5 * stride], 0.f), w[5], so);
+        so = __fmaf_rn(fmaxf(sc_col[7 * stride], 0.f), w[7], so);
+        so = __fmaf_rn(fmaxf(sc_col[9 * stride], 0.f), w[9], so);
+        so = __fmaf_rn(fmaxf(sc_col[11 * stride], 0.f), w[11], so);
+        so = __fmaf_rn(fmaxf(sc_col[13 * stride], 0.f), w[13], so);
+        so = __fmaf_rn(fmaxf(sc_col[15 * stride], 0.f), w[15], so);
+        return __fadd_rn(se, so);
+    } else {
+        // Exact single-chain FMA order matching K_.wsum_relu when G % 16 != 0 (scalar ld.global.b32):
+        // (1, 0, 2, 3, ..., 15).
+        float acc = __fmul_rn(fmaxf(sc_col[1 * stride], 0.f), w[1]);
+        acc = __fmaf_rn(fmaxf(sc_col[0 * stride], 0.f), w[0], acc);
+#pragma unroll
+        for (int h = 2; h < 16; ++h) {
+            acc = __fmaf_rn(fmaxf(sc_col[h * stride], 0.f), w[h], acc);
+        }
+        return acc;
+    }
+}
+
+// Prefill kernel: QI [T, 16, 128] bf16, GK [G, 128] bf16, WSC [T, 16] fp32, QG [T] int64 -> Z_OUT [T, G+1] fp32.
+// Grid: (cdiv(T, 8), cdiv(G, 64)) so all row-blocks share GK tile in L2; Block: 256 threads (8 warps).
+template <bool V4>
+__global__ void __launch_bounds__(256) hy4_idx_logits_prefill_kernel(
+        const __nv_bfloat16* __restrict__ QI,
+        const __nv_bfloat16* __restrict__ GK,
+        const float* __restrict__ WSC,
+        const int64_t* __restrict__ QG,
+        float* __restrict__ Z_OUT,
+        int T, int G) {
+    constexpr int GK_STRIDE_U32 = 68;   // 136 bf16 (16B aligned, bank-conflict free)
+    constexpr int SC_STRIDE = 65;       // 65 floats (bank-conflict free)
+    extern __shared__ uint32_t smem[];
+    uint32_t* gk_smem = smem;           // 64 * 68 u32 = 17,408 B
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int g = lane >> 2, t = lane & 3;
+    const int m = blockIdx.x * 8 + warp;
+    const int j0 = blockIdx.y * 64;
+
+    // Cooperative load of GK[j0..j0+63, 0..127] (1024 uint4 loads across 256 threads = 4/thread)
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int idx = tid + i * 256;
+        const int jj = idx >> 4;        // 0..63
+        const int qq = idx & 15;        // 0..15 (each uint4 = 8 bf16 -> 128 bf16)
+        uint4* dst = reinterpret_cast<uint4*>(gk_smem + jj * GK_STRIDE_U32) + qq;
+        if (j0 + jj < G) {
+            const uint4* src = reinterpret_cast<const uint4*>(GK + (int64_t)(j0 + jj) * 128) + qq;
+            *dst = *src;
+        } else {
+            *dst = make_uint4(0, 0, 0, 0);
+        }
+    }
+    __syncthreads();
+
+    float acc[8][4];
+    if (m < T) {
+#pragma unroll
+        for (int jn = 0; jn < 8; ++jn)
+            acc[jn][0] = acc[jn][1] = acc[jn][2] = acc[jn][3] = 0.f;
+
+        const __nv_bfloat16* qi_lo0 = QI + (int64_t)m * 2048 + (int64_t)g * 128;
+        const __nv_bfloat16* qi_hi0 = QI + (int64_t)m * 2048 + (int64_t)(g + 8) * 128;
+
+#pragma unroll
+        for (int kt = 0; kt < 8; ++kt) {
+            const int kin = kt * 16;
+            const uint32_t* alo = reinterpret_cast<const uint32_t*>(qi_lo0 + kin);
+            const uint32_t* ahi = reinterpret_cast<const uint32_t*>(qi_hi0 + kin);
+            const uint32_t a0 = alo[t];
+            const uint32_t a1 = ahi[t];
+            const uint32_t a2 = alo[t + 4];
+            const uint32_t a3 = ahi[t + 4];
+            const int k_u32 = kin >> 1;
+#pragma unroll
+            for (int jn = 0; jn < 8; ++jn) {
+                const uint32_t* bk_p = gk_smem + (jn * 8 + g) * GK_STRIDE_U32 + k_u32;
+                zm_mma_bf16(acc[jn], a0, a1, a2, a3, bk_p[t], bk_p[t + 4]);
+            }
+        }
+    }
+    __syncthreads();  // gk_smem is now dead; overlay sc_smem [8][16][65] fp32 (33,280 B)
+
+    if (m < T) {
+        float* sc_w = reinterpret_cast<float*>(smem) + warp * (16 * SC_STRIDE);
+#pragma unroll
+        for (int jn = 0; jn < 8; ++jn) {
+            sc_w[g * SC_STRIDE + jn * 8 + 2 * t] = acc[jn][0];
+            sc_w[g * SC_STRIDE + jn * 8 + 2 * t + 1] = acc[jn][1];
+            sc_w[(g + 8) * SC_STRIDE + jn * 8 + 2 * t] = acc[jn][2];
+            sc_w[(g + 8) * SC_STRIDE + jn * 8 + 2 * t + 1] = acc[jn][3];
+        }
+        __syncwarp();
+
+        float w[16];
+        const float* wp = WSC + (int64_t)m * 16;
+#pragma unroll
+        for (int h = 0; h < 16; ++h) w[h] = wp[h];
+
+        const int64_t qg_m = QG[m];
+        const int64_t out_stride = (int64_t)G + 1;
+        float* z_row = Z_OUT + (int64_t)m * out_stride;
+
+#pragma unroll
+        for (int c_step = 0; c_step < 2; ++c_step) {
+            const int j_col = lane + c_step * 32;
+            const int g_idx = j0 + j_col;
+            if (g_idx < G) {
+                float v = idx_wsum_relu16<V4>(sc_w + j_col, SC_STRIDE, w);
+                if ((int64_t)g_idx > qg_m) v = -INFINITY;
+                else if ((int64_t)g_idx == qg_m) v = INFINITY;
+                z_row[g_idx] = v;
+            }
+        }
+        if (lane == 0 && j0 + 64 >= G) {
+            z_row[G] = ((int64_t)G > qg_m) ? -INFINITY : (((int64_t)G == qg_m) ? INFINITY : 0.f);
+        }
+    }
+}
+
+// Decode kernel (single-lane & multi-lane): QI [M, 16, 128] bf16, GK (or GPTRS[lane_id] + layer_off) [gcap, 128] bf16,
+// WSC [M, 16] fp32 -> LOGIT_OUT [M, out_stride] fp32 (writes cols 0..gcap-1).
+// Cooperative 8-warp lane-grouped GK load: loads each lane's 64x128 GK tile ONCE and shares it across up to 8 rows
+// of that lane (5-6x less DRAM traffic than per-row GK loads at C1/C4/C8), 100% CUDA-graph-safe.
+template <bool MULTI, bool V4>
+__global__ void __launch_bounds__(256) hy4_idx_logits_decode_kernel(
+        const __nv_bfloat16* __restrict__ QI,
+        const __nv_bfloat16* __restrict__ GK,
+        const int64_t* __restrict__ GPTRS,
+        const int64_t* __restrict__ LANE,
+        int64_t layer_off,
+        const float* __restrict__ WSC,
+        float* __restrict__ LOGIT_OUT,
+        int M, int gcap, int out_stride) {
+    constexpr int GK_STRIDE_U32 = 68;
+    constexpr int SC_STRIDE = 65;
+    extern __shared__ uint32_t smem[];
+    __shared__ int m_list[256];
+    __shared__ int n_rows_s;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int g = lane >> 2, t = lane & 3;
+    const int j0 = blockIdx.y * 64;
+
+    const __nv_bfloat16* gk_base;
+    int n_rows;
+    if constexpr (MULTI) {
+        const int lane_id = blockIdx.x;
+        if (tid == 0) {
+            int n = 0;
+            for (int m = 0; m < M; ++m) {
+                if ((int)LANE[m] == lane_id) m_list[n++] = m;
+            }
+            n_rows_s = n;
+        }
+        __syncthreads();
+        n_rows = n_rows_s;
+        if (n_rows == 0) return;
+        gk_base = reinterpret_cast<const __nv_bfloat16*>(GPTRS[lane_id]) + layer_off;
+    } else {
+        const int m_base = blockIdx.x * 8;
+        n_rows = min(8, M - m_base);
+        if (n_rows <= 0) return;
+        gk_base = GK;
+    }
+
+    uint32_t* gk_smem = smem;  // 64 * 68 u32 = 17,408 B
+
+    for (int r0 = 0; r0 < n_rows; r0 += 8) {
+        // Cooperative load of GK[j0..j0+63, 0..127] ONCE across all 256 threads (4 uint4/thread)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int idx = tid + i * 256;
+            const int jj = idx >> 4;
+            const int qq = idx & 15;
+            uint4* dst = reinterpret_cast<uint4*>(gk_smem + jj * GK_STRIDE_U32) + qq;
+            if (j0 + jj < gcap) {
+                const uint4* src = reinterpret_cast<const uint4*>(gk_base + (int64_t)(j0 + jj) * 128) + qq;
+                *dst = *src;
+            } else {
+                *dst = make_uint4(0, 0, 0, 0);
+            }
+        }
+        __syncthreads();
+
+        const bool active = (r0 + warp < n_rows);
+        const int m = active ? (MULTI ? m_list[r0 + warp] : (blockIdx.x * 8 + warp)) : 0;
+
+        float acc[8][4];
+        if (active) {
+#pragma unroll
+            for (int jn = 0; jn < 8; ++jn)
+                acc[jn][0] = acc[jn][1] = acc[jn][2] = acc[jn][3] = 0.f;
+
+            const __nv_bfloat16* qi_lo0 = QI + (int64_t)m * 2048 + (int64_t)g * 128;
+            const __nv_bfloat16* qi_hi0 = QI + (int64_t)m * 2048 + (int64_t)(g + 8) * 128;
+
+#pragma unroll
+            for (int kt = 0; kt < 8; ++kt) {
+                const int kin = kt * 16;
+                const uint32_t* alo = reinterpret_cast<const uint32_t*>(qi_lo0 + kin);
+                const uint32_t* ahi = reinterpret_cast<const uint32_t*>(qi_hi0 + kin);
+                const uint32_t a0 = alo[t];
+                const uint32_t a1 = ahi[t];
+                const uint32_t a2 = alo[t + 4];
+                const uint32_t a3 = ahi[t + 4];
+                const int k_u32 = kin >> 1;
+#pragma unroll
+                for (int jn = 0; jn < 8; ++jn) {
+                    const uint32_t* bk_p = gk_smem + (jn * 8 + g) * GK_STRIDE_U32 + k_u32;
+                    zm_mma_bf16(acc[jn], a0, a1, a2, a3, bk_p[t], bk_p[t + 4]);
+                }
+            }
+        }
+        __syncthreads();  // gk_smem dead; overlay sc_smem [8][16][65] fp32 (33,280 B)
+
+        if (active) {
+            float* sc_w = reinterpret_cast<float*>(smem) + warp * (16 * SC_STRIDE);
+#pragma unroll
+            for (int jn = 0; jn < 8; ++jn) {
+                sc_w[g * SC_STRIDE + jn * 8 + 2 * t] = acc[jn][0];
+                sc_w[g * SC_STRIDE + jn * 8 + 2 * t + 1] = acc[jn][1];
+                sc_w[(g + 8) * SC_STRIDE + jn * 8 + 2 * t] = acc[jn][2];
+                sc_w[(g + 8) * SC_STRIDE + jn * 8 + 2 * t + 1] = acc[jn][3];
+            }
+            __syncwarp();
+
+            float w[16];
+            const float* wp = WSC + (int64_t)m * 16;
+#pragma unroll
+            for (int h = 0; h < 16; ++h) w[h] = wp[h];
+
+            float* out_row = LOGIT_OUT + (int64_t)m * out_stride;
+#pragma unroll
+            for (int c_step = 0; c_step < 2; ++c_step) {
+                const int j_col = lane + c_step * 32;
+                const int g_idx = j0 + j_col;
+                if (g_idx < gcap) {
+                    out_row[g_idx] = idx_wsum_relu16<V4>(sc_w + j_col, SC_STRIDE, w);
+                }
+            }
+        }
+        if (r0 + 8 < n_rows) __syncthreads();
+    }
+}
+
+void hy4_idx_logits_prefill(torch::Tensor qi, torch::Tensor gk, torch::Tensor wsc,
+                            torch::Tensor qg, torch::Tensor z_out) {
+    const at::cuda::OptionalCUDAGuard guard(qi.device());
+    cudaStream_t st = at::cuda::getCurrentCUDAStream().stream();
+    const int T = (int)qi.size(0);
+    const int G = (int)gk.size(0);
+    TORCH_CHECK(qi.dtype() == torch::kBFloat16 && gk.dtype() == torch::kBFloat16, "dtypes");
+    TORCH_CHECK(wsc.dtype() == torch::kFloat32 && qg.dtype() == torch::kInt64 && z_out.dtype() == torch::kFloat32, "dtypes");
+    TORCH_CHECK(qi.is_contiguous() && gk.is_contiguous() && wsc.is_contiguous() && qg.is_contiguous() && z_out.is_contiguous(), "contiguous");
+    TORCH_CHECK(qi.size(1) == 16 && qi.size(2) == 128 && gk.size(1) == 128 && z_out.size(0) == T && z_out.size(1) == G + 1, "shapes");
+    if (T == 0 || G == 0) return;
+    const dim3 grid((T + 7) / 8, (G + 63) / 64);
+    const dim3 blk(256);
+    const size_t smem = 8 * 16 * 65 * sizeof(float);  // 33,280 B (> 17,408 B gk_smem)
+    if ((G & 15) == 0) {
+        hy4_launch_plain(hy4_idx_logits_prefill_kernel<true>, grid, blk, smem, st,
+                         (const __nv_bfloat16*)qi.data_ptr(), (const __nv_bfloat16*)gk.data_ptr(),
+                         (const float*)wsc.data_ptr(), (const int64_t*)qg.data_ptr(),
+                         (float*)z_out.data_ptr(), T, G);
+    } else {
+        hy4_launch_plain(hy4_idx_logits_prefill_kernel<false>, grid, blk, smem, st,
+                         (const __nv_bfloat16*)qi.data_ptr(), (const __nv_bfloat16*)gk.data_ptr(),
+                         (const float*)wsc.data_ptr(), (const int64_t*)qg.data_ptr(),
+                         (float*)z_out.data_ptr(), T, G);
+    }
+}
+
+void hy4_idx_logits_decode(torch::Tensor qi, torch::Tensor gk_or_ptrs, torch::Tensor lane,
+                           int64_t layer_off, torch::Tensor wsc, torch::Tensor logit_out,
+                           int64_t gcap, bool multi) {
+    const at::cuda::OptionalCUDAGuard guard(qi.device());
+    cudaStream_t st = at::cuda::getCurrentCUDAStream().stream();
+    const int M = (int)qi.size(0);
+    const int out_stride = (int)logit_out.size(1);
+    TORCH_CHECK(qi.dtype() == torch::kBFloat16 && wsc.dtype() == torch::kFloat32 && logit_out.dtype() == torch::kFloat32, "dtypes");
+    TORCH_CHECK(qi.is_contiguous() && wsc.is_contiguous() && logit_out.is_contiguous(), "contiguous");
+    TORCH_CHECK(qi.size(1) == 16 && qi.size(2) == 128 && gcap <= out_stride, "shapes");
+    if (M == 0 || gcap == 0) return;
+    const dim3 blk(256);
+    const size_t smem = 8 * 16 * 65 * sizeof(float);  // 33,280 B (> 17,408 B gk_smem)
+    const bool v4 = ((out_stride & 15) == 0);
+    if (multi) {
+        TORCH_CHECK(M <= 256, "multi M <= 256");
+        const int num_lanes = (int)gk_or_ptrs.size(0);
+        if (num_lanes == 0) return;
+        const dim3 grid(num_lanes, ((int)gcap + 63) / 64);
+        if (v4) {
+            hy4_launch_plain(hy4_idx_logits_decode_kernel<true, true>, grid, blk, smem, st,
+                             (const __nv_bfloat16*)qi.data_ptr(), (const __nv_bfloat16*)nullptr,
+                             (const int64_t*)gk_or_ptrs.data_ptr(), (const int64_t*)lane.data_ptr(),
+                             layer_off, (const float*)wsc.data_ptr(), (float*)logit_out.data_ptr(),
+                             M, (int)gcap, out_stride);
+        } else {
+            hy4_launch_plain(hy4_idx_logits_decode_kernel<true, false>, grid, blk, smem, st,
+                             (const __nv_bfloat16*)qi.data_ptr(), (const __nv_bfloat16*)nullptr,
+                             (const int64_t*)gk_or_ptrs.data_ptr(), (const int64_t*)lane.data_ptr(),
+                             layer_off, (const float*)wsc.data_ptr(), (float*)logit_out.data_ptr(),
+                             M, (int)gcap, out_stride);
+        }
+    } else {
+        TORCH_CHECK(gk_or_ptrs.dtype() == torch::kBFloat16 && gk_or_ptrs.is_contiguous() && gk_or_ptrs.size(1) == 128, "gk");
+        const dim3 grid((M + 7) / 8, ((int)gcap + 63) / 64);
+        if (v4) {
+            hy4_launch_plain(hy4_idx_logits_decode_kernel<false, true>, grid, blk, smem, st,
+                             (const __nv_bfloat16*)qi.data_ptr(), (const __nv_bfloat16*)gk_or_ptrs.data_ptr(),
+                             (const int64_t*)nullptr, (const int64_t*)nullptr,
+                             0, (const float*)wsc.data_ptr(), (float*)logit_out.data_ptr(),
+                             M, (int)gcap, out_stride);
+        } else {
+            hy4_launch_plain(hy4_idx_logits_decode_kernel<false, false>, grid, blk, smem, st,
+                             (const __nv_bfloat16*)qi.data_ptr(), (const __nv_bfloat16*)gk_or_ptrs.data_ptr(),
+                             (const int64_t*)nullptr, (const int64_t*)nullptr,
+                             0, (const float*)wsc.data_ptr(), (float*)logit_out.data_ptr(),
+                             M, (int)gcap, out_stride);
+        }
+    }
+}

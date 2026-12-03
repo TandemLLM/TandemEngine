@@ -830,15 +830,25 @@ class Hy4FlashEngine(Hy4FlashRef):
         if self.fused:
             qi = iq.reshape(M, nh, D).contiguous()
             K_.rot_exact(qi, cos.contiguous(), sin.contiguous(), D - rd)
-            sc_c = self.mm(qi.reshape(1, M * nh, D), st.gk[li][:gcap].t().unsqueeze(0), 64).view(M, nh, gcap)
+            if (self.opt_zmat and self._zmat_avail and self.dtype == torch.bfloat16 and nh == 16 and D == 128
+                    and (((gcap + BG) & 15) == 0) == ((BG & 15) == 0)):
+                wsc = (hw.float() * (nh ** -0.5 * D ** -0.5)).contiguous()
+                logit = torch.empty(M, gcap + BG, dtype=torch.float32, device=self.device)
+                NV.idx_logits_decode(qi, st.gk[li], wsc, logit, gcap)
+                sc_b = self.mm(qi, st.bgk[li][c["cidx"]].transpose(1, 2), 64)
+                logit[:, gcap:].copy_(K_.wsum_relu(sc_b, wsc))
+            else:
+                sc_c = self.mm(qi.reshape(1, M * nh, D), st.gk[li][:gcap].t().unsqueeze(0), 64).view(M, nh, gcap)
+                sc = torch.cat((sc_c, self.mm(qi, st.bgk[li][c["cidx"]].transpose(1, 2), 64)), dim=-1)
+                if nh & (nh - 1) == 0:
+                    logit = K_.wsum_relu(sc, (hw.float() * (nh ** -0.5 * D ** -0.5)).contiguous())
+                else:
+                    logit = self.mm((hw.float() * (nh ** -0.5 * D ** -0.5)).unsqueeze(1), F.relu(sc)).view(M, gcap + BG)
         else:
             qi = iq.view(M, nh, D)
             qi = torch.cat((qi[..., :D - rd], rotate(qi[..., D - rd:], cos[:, None], sin[:, None])), dim=-1)
             sc_c = self.mm(qi, st.gk[li][:gcap].t().unsqueeze(0), 64)
-        sc = torch.cat((sc_c, self.mm(qi, st.bgk[li][c["cidx"]].transpose(1, 2), 64)), dim=-1)    # [M, nh, gcap + BG]
-        if self.fused and nh & (nh - 1) == 0:
-            logit = K_.wsum_relu(sc, (hw.float() * (nh ** -0.5 * D ** -0.5)).contiguous())
-        else:
+            sc = torch.cat((sc_c, self.mm(qi, st.bgk[li][c["cidx"]].transpose(1, 2), 64)), dim=-1)
             logit = self.mm((hw.float() * (nh ** -0.5 * D ** -0.5)).unsqueeze(1), F.relu(sc)).view(M, gcap + BG)
         gid = self.ar(gcap + BG)
         ok = (gid[None, :] < c["gmax"][:, None]) | ((gid[None, :] >= gcap) & c["bok"].gather(1, (gid - gcap).clamp(0, BG - 1).expand(M, -1)))
@@ -1690,12 +1700,20 @@ class Hy4FlashEngine(Hy4FlashRef):
         M = iq.shape[0]
         qi = iq.reshape(M, nh, D).contiguous()
         K_.rot_exact(qi, cos.contiguous(), sin.contiguous(), D - rd)
-        sc = torch.cat((K_.mm_lanes(qi, self._jp["ptr"][3], c["lane"], si * (Gc + BG) * D, D, gcap, 1, D, 64),
-                        self.mm(qi, self._jp["bgk"][si][c["cidx"]].transpose(1, 2), 64)), dim=-1)
-        if nh & (nh - 1) == 0:
-            logit = K_.wsum_relu(sc, (hw.float() * (nh ** -0.5 * D ** -0.5)).contiguous())
+        if (self.opt_zmat and self._zmat_avail and self.dtype == torch.bfloat16 and nh == 16 and D == 128
+                and (((gcap + BG) & 15) == 0) == ((BG & 15) == 0)):
+            wsc = (hw.float() * (nh ** -0.5 * D ** -0.5)).contiguous()
+            logit = torch.empty(M, gcap + BG, dtype=torch.float32, device=self.device)
+            NV.idx_logits_decode_multi(qi, self._jp["ptr"][3], c["lane"], si * (Gc + BG) * D, wsc, logit, gcap)
+            sc_b = self.mm(qi, self._jp["bgk"][si][c["cidx"]].transpose(1, 2), 64)
+            logit[:, gcap:].copy_(K_.wsum_relu(sc_b, wsc))
         else:
-            logit = self.mm((hw.float() * (nh ** -0.5 * D ** -0.5)).unsqueeze(1), F.relu(sc)).view(M, gcap + BG)
+            sc = torch.cat((K_.mm_lanes(qi, self._jp["ptr"][3], c["lane"], si * (Gc + BG) * D, D, gcap, 1, D, 64),
+                            self.mm(qi, self._jp["bgk"][si][c["cidx"]].transpose(1, 2), 64)), dim=-1)
+            if nh & (nh - 1) == 0:
+                logit = K_.wsum_relu(sc, (hw.float() * (nh ** -0.5 * D ** -0.5)).contiguous())
+            else:
+                logit = self.mm((hw.float() * (nh ** -0.5 * D ** -0.5)).unsqueeze(1), F.relu(sc)).view(M, gcap + BG)
         gid = self.ar(gcap + BG)
         ok = (gid[None, :] < c["gmax"][:, None]) | ((gid[None, :] >= gcap) & c["bok"].gather(1, (gid - gcap).clamp(0, BG - 1).expand(M, -1)))
         top = topk_stable(logit.masked_fill(~ok, float("-inf")), cfg.group_topk - 1)[1]
@@ -2362,6 +2380,27 @@ class Hy4FlashEngine(Hy4FlashRef):
             qi = iq.view(T, nh, D)
             qi = torch.cat((qi[..., :D - rd], rotate(qi[..., D - rd:], cos[:, None], sin[:, None])), dim=-1)
         wsc = (hw.float() * (nh ** -0.5 * D ** -0.5)).contiguous()
+        if fast and self.fused and self.opt_zmat and self._zmat_avail and self.dtype == torch.bfloat16 and nh == 16 and D == 128 and rr == 4:
+            from tools import fn_seq_kernels as SK
+            if gt == SK.TOPK:
+                # Fused score GEMM + wsum_relu + mask into fixed pf_workspace buffer (<=64 MiB at 256k, 0-bit diff,
+                # zero sc DRAM traffic, zero CUDACachingAllocator fragmentation on growing G)
+                tile = 256
+                z_ctl = torch.zeros(tile, 3, dtype=torch.int32, device=dev)
+                sel_tmp = torch.empty(tile, 4 * gt + 3, dtype=torch.int32, device=dev)
+                for i in range(0, T, tile):
+                    qt = qg[i:i + tile]
+                    t = qt.shape[0]
+                    G = (L0 + i + t - 1) // rr
+                    if G < gt:
+                        continue
+                    z = NV.idx_logits_prefill(qi[i:i + tile], st.gk[li][:G], wsc[i:i + tile], qt)
+                    SK.qsa_select(z, z_ctl[:t], sel_tmp[:t])
+                    lst = qt >= gt
+                    sel[i:i + tile] = torch.where(lst[:, None], sel_tmp[:t, :4 * gt], sel[i:i + tile])
+                    ctl[i:i + tile, 1] = torch.where(lst, NS - (rr - 1) + slots[i:i + tile] % rr, slots[i:i + tile] + 1).to(torch.int32)
+                    ctl[i:i + tile, 2] = lst.to(torch.int32)
+                return ctl, sel
         # a tile's scores are [rows, heads, groups] fp32: at most 512 MiB of them (an element's bits do not depend on the
         # tile: `mm` and `wsum_relu` compute every element alone)
         tile = max(1, min(256, (1 << 29) // (nh * (qlast + 1) * 4)))

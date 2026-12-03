@@ -11,3 +11,5 @@ void hy4_silu_mul_rot_in(torch::Tensor g, torch::Tensor u, torch::Tensor suh, to
 void hy4_combine_rot_prefill(torch::Tensor yd, torch::Tensor ids, torch::Tensor wts, torch::Tensor suh, torch::Tensor xh);
 void hy4_zmat_score(torch::Tensor qa, torch::Tensor qr, torch::Tensor base_or_ptrs, torch::Tensor scr, torch::Tensor idx, torch::Tensor aux1, torch::Tensor aux2, torch::Tensor lane, torch::Tensor s_out, int64_t mode, int64_t layer_off, int64_t cap, int64_t block, double scale, bool sep_part);
 void hy4_zmat_pv(torch::Tensor p, torch::Tensor base_or_ptrs, torch::Tensor scr, torch::Tensor idx, torch::Tensor aux1, torch::Tensor aux2, torch::Tensor lane, torch::Tensor mix_out, int64_t mode, int64_t layer_off, int64_t cap, int64_t block, bool sep_part);
+void hy4_idx_logits_prefill(torch::Tensor qi, torch::Tensor gk, torch::Tensor wsc, torch::Tensor qg, torch::Tensor z_out);
+void hy4_idx_logits_decode(torch::Tensor qi, torch::Tensor gk_or_ptrs, torch::Tensor lane, int64_t layer_off, torch::Tensor wsc, torch::Tensor logit_out, int64_t gcap, bool multi);

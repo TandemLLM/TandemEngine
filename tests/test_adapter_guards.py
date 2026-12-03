@@ -244,8 +244,9 @@ GOLDEN_FP4 = {
     # hy4_pair_rot, hy4_prefill_gud_35, fused prefill EXL3 input rotations, _mla_sparse_hb16x2, 3-launch engram_fused,
     # router_tiled, group_keys_fused, HY4_HC_FUSED_MIN=1, heads_mm_bf16, mm_big, _mla_win_q3_exact, gather_1slot),
     # layer-major prefill windowing (layer_major.py), DFly2 EXL3Block.group + heads_mm_bf16/mm_big + dfly_blk_mix +
-    # lse_top2, 4 KiB coalesced Engram AIO + 4-slot ping-pong ring, finer JOINT_ROWS, mtp_look_backoff, host_blocks
-    "hy_v4_flash": "99408e7184a6db073a63893e0eaa2d211952f10d33f25ef99f453e4884b31d16",
+    # lse_top2, 4 KiB coalesced Engram AIO + 4-slot ping-pong ring, finer JOINT_ROWS, mtp_look_backoff, host_blocks,
+    # fused SM121a sparse indexer logits (hy4_idx_logits_prefill / hy4_idx_logits_decode with 0-bit parity)
+    "hy_v4_flash": "ee5e2f20bf1bc368662431b20f6ccdec277253c9c66889c7bc60fe41dc2f1322",
     # LingSante (ENG-599): a new family, its first golden (its description, the ops and passes that run it, the shared
     # loader, LFM2.5's reader and Hy4-flash's kernels; engine/models/lingsante/describe.py MODULES); ENG-605 round 4 P1:
     # a prompt chunk's experts in one grouped call (describe.py, ops/mlp_moe.py's handed chunk for a clamp pair,

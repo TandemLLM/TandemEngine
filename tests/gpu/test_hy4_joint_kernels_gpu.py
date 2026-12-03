@@ -215,6 +215,60 @@ def test_select_gcap_and_qi_reshape_is_bit_equal():
     return "ctx=2200,3538,8500 gcap vs Gc=65536 equal"
 
 
+def test_hy4_idx_logits_prefill_and_decode_bit_equal():
+    if SKIP:
+        return SKIP
+    from engine.models.hy4_flash import kernels as K_
+    from engine.models.hy4_flash import kernels_opt as K_OPT
+    from engine.models.hy4_flash import native as NV
+    if not NV.available(DEV):
+        return "skipped: native zmat extension unavailable"
+    g = torch.Generator(device=DEV).manual_seed(7)
+    with NV.pf_workspace():
+        for T, G in ((64, 513), (64, 516), (64, 2048), (64, 8192)):
+            qi = torch.randn(T, 16, 128, device=DEV, generator=g).to(torch.bfloat16)
+            gk = torch.randn(G, 128, device=DEV, generator=g).to(torch.bfloat16)
+            wsc = torch.randn(T, 16, device=DEV, generator=g)
+            qg = torch.randint(max(1, G - 64), G + 1, (T,), dtype=torch.int64, device=DEV, generator=g)
+            sc_ref = K_OPT.mm_big(qi.reshape(1, T * 16, 128), gk.t().unsqueeze(0), 64).view(T, 16, G)
+            lg_ref = K_.wsum_relu(sc_ref, wsc)
+            z_ref = torch.cat((lg_ref, torch.zeros_like(lg_ref[:, :1])), dim=1)
+            ar = torch.arange(G + 1, device=DEV)
+            z_ref = z_ref.masked_fill(ar[None, :] > qg[:, None], float("-inf")).masked_fill(ar[None, :] == qg[:, None], float("inf"))
+            z_got = NV.idx_logits_prefill(qi, gk, wsc, qg).clone()
+            assert _bits_equal(z_ref, z_got), ("prefill", T, G)
+    BG = 9
+    for M, gcap in ((6, 2048), (6, 8192)):
+        qi = torch.randn(M, 16, 128, device=DEV, generator=g).to(torch.bfloat16)
+        gk = torch.randn(gcap + BG, 128, device=DEV, generator=g).to(torch.bfloat16)
+        bgk = torch.randn(M, BG, 128, device=DEV, generator=g).to(torch.bfloat16)
+        wsc = torch.randn(M, 16, device=DEV, generator=g)
+        sc_ref = torch.cat((K_.mm(qi.reshape(1, M * 16, 128), gk[:gcap].t().unsqueeze(0), 64).view(M, 16, gcap),
+                            K_.mm(qi, bgk.transpose(1, 2), 64)), dim=-1)
+        lg_ref = K_.wsum_relu(sc_ref, wsc)
+        lg_got = torch.empty(M, gcap + BG, dtype=torch.float32, device=DEV)
+        NV.idx_logits_decode(qi, gk, wsc, lg_got, gcap)
+        lg_got[:, gcap:].copy_(K_.wsum_relu(K_.mm(qi, bgk.transpose(1, 2), 64), wsc))
+        assert _bits_equal(lg_ref, lg_got), ("decode_single", M, gcap)
+    # Multi-lane shuffled with unused slots and >8 rows on one lane
+    M, gcap = 18, 2048
+    qi = torch.randn(M, 16, 128, device=DEV, generator=g).to(torch.bfloat16)
+    bgk = torch.randn(M, BG, 128, device=DEV, generator=g).to(torch.bfloat16)
+    wsc = torch.randn(M, 16, device=DEV, generator=g)
+    gks = [torch.randn(2, gcap + BG, 128, device=DEV, generator=g).to(torch.bfloat16) for _ in range(8)]
+    gptrs = torch.tensor([x.data_ptr() for x in gks], dtype=torch.int64, device=DEV)
+    lane = torch.tensor([2, 5, 2, 0, 2, 5, 2, 2, 0, 2, 2, 5, 2, 0, 2, 5, 2, 0], dtype=torch.int64, device=DEV)
+    loff = (gcap + BG) * 128
+    sc_ref = torch.cat((K_.mm_lanes(qi, gptrs, lane, loff, 128, gcap, 1, 128, 64),
+                        K_.mm(qi, bgk.transpose(1, 2), 64)), dim=-1)
+    lg_ref = K_.wsum_relu(sc_ref, wsc)
+    lg_got = torch.empty(M, gcap + BG, dtype=torch.float32, device=DEV)
+    NV.idx_logits_decode_multi(qi, gptrs, lane, loff, wsc, lg_got, gcap)
+    lg_got[:, gcap:].copy_(K_.wsum_relu(K_.mm(qi, bgk.transpose(1, 2), 64), wsc))
+    assert _bits_equal(lg_ref, lg_got), "decode_multi"
+    return "prefill (G%16==0 & !=0), decode single & multi-lane bit-equal"
+
+
 if __name__ == "__main__":
     passed = failed = 0
     for name, fn in sorted(globals().items()):

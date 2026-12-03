@@ -44,6 +44,7 @@ def _module():
                                   "hy4_rot_in_multi", "hy4_mul_sigmoid_rot_in", "hy4_silu_mul_rot_in",
                                   "hy4_combine_rot_prefill",
                                   "hy4_zmat_score", "hy4_zmat_pv",
+                                  "hy4_idx_logits_prefill", "hy4_idx_logits_decode",
                                   "fn_set_pdl", "fn_set_moe_warps", "fn_set_moe_gr", "fn_set_moe_st"],
                        extra_cuda_cflags=["-O3", "-lineinfo", *_gpu.arch_flags("fn_kernels")], verbose=False)
         gpu = _gpu.profile()
@@ -268,3 +269,24 @@ def combine_rot_prefill(yd: torch.Tensor, ids: torch.Tensor, wts: torch.Tensor, 
     xh = torch.empty(1, M, K, dtype=torch.float16, device=yd.device)
     _module().hy4_combine_rot_prefill(yd.contiguous(), ids.to(torch.int32).contiguous(), wts.contiguous(), suh, xh)
     return xh
+
+
+def idx_logits_prefill(qi: torch.Tensor, gk: torch.Tensor, wsc: torch.Tensor, qg: torch.Tensor) -> torch.Tensor:
+    """Fused sparse indexer score GEMM + wsum_relu + causal/self mask -> fp32 [t, G+1] in pf_workspace (0-bit diff)."""
+    t = qi.shape[0]
+    G = gk.shape[0]
+    z_out = _ws_get("sparse_z", (t, G + 1), torch.float32, qi.device)
+    _module().hy4_idx_logits_prefill(qi.contiguous(), gk.contiguous(), wsc.contiguous(), qg.to(torch.int64).contiguous(), z_out)
+    return z_out
+
+
+def idx_logits_decode(qi: torch.Tensor, gk: torch.Tensor, wsc: torch.Tensor, logit_out: torch.Tensor, gcap: int) -> None:
+    """Fused single-lane decode sparse indexer score GEMM + wsum_relu into `logit_out[:, :gcap]` (0-bit diff)."""
+    empty_i64 = torch.empty(0, dtype=torch.int64, device=qi.device)
+    _module().hy4_idx_logits_decode(qi.contiguous(), gk.contiguous(), empty_i64, 0, wsc.contiguous(), logit_out, int(gcap), False)
+
+
+def idx_logits_decode_multi(qi: torch.Tensor, gptrs: torch.Tensor, lane: torch.Tensor, layer_off: int,
+                            wsc: torch.Tensor, logit_out: torch.Tensor, gcap: int) -> None:
+    """Fused multi-lane decode sparse indexer score GEMM + wsum_relu into `logit_out[:, :gcap]` (0-bit diff)."""
+    _module().hy4_idx_logits_decode(qi.contiguous(), gptrs, lane.contiguous(), int(layer_off), wsc.contiguous(), logit_out, int(gcap), True)
