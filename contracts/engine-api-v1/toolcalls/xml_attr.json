@@ -1,0 +1,163 @@
+{
+ "version": "1.3",
+ "form": "xml_attr",
+ "about": "Tool-call fixtures in the xml_attr form (<function name=\"...\"><param name=\"...\"><![CDATA[...]]></param></function>, engine API 1.3).",
+ "tool_sets": {
+  "edit": [
+   {
+    "type": "function",
+    "function": {
+     "name": "write_file",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string"
+       },
+       "content": {
+        "type": "string"
+       },
+       "n": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "path",
+       "content"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "get_time",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   }
+  ]
+ },
+ "cases": [
+  {
+   "id": "one-call-cdata",
+   "text": "Writing it.<function name=\"write_file\"><param name=\"path\">/tmp/a b.py</param><param name=\"content\"><![CDATA[def f(x):\n    return x < 10 and x > 0\n# literal </function> inside CDATA\n]]></param><param name=\"n\">3</param></function>",
+   "eos": true,
+   "tools": "edit",
+   "names": true,
+   "types": "schema",
+   "stream": [
+    1,
+    3,
+    7,
+    0
+   ],
+   "want": {
+    "content": "Writing it.",
+    "calls": [
+     {
+      "name": "write_file",
+      "arguments": "{\"path\": \"/tmp/a b.py\", \"content\": \"def f(x):\\n    return x < 10 and x > 0\\n# literal </function> inside CDATA\\n\", \"n\": 3}"
+     }
+    ],
+    "renames": [],
+    "stream": {
+     "content": "Writing it.",
+     "calls": [
+      {
+       "name": "write_file",
+       "arguments": "{\"path\": \"/tmp/a b.py\", \"content\": \"def f(x):\\n    return x < 10 and x > 0\\n# literal </function> inside CDATA\\n\", \"n\": 3}"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "two-calls-text-after",
+   "text": "Checking.<function name=\"write_file\"><param name=\"path\">/tmp/x</param><param name=\"content\">ok</param></function><function name=\"get_time\"></function> Done.",
+   "eos": true,
+   "tools": "edit",
+   "names": true,
+   "types": "schema",
+   "stream": [
+    1,
+    3,
+    7,
+    0
+   ],
+   "want": {
+    "content": "Checking. Done.",
+    "calls": [
+     {
+      "name": "write_file",
+      "arguments": "{\"path\": \"/tmp/x\", \"content\": \"ok\"}"
+     },
+     {
+      "name": "get_time",
+      "arguments": "{}"
+     }
+    ],
+    "renames": [],
+    "stream": {
+     "content": "Checking. Done.",
+     "calls": [
+      {
+       "name": "write_file",
+       "arguments": "{\"path\": \"/tmp/x\", \"content\": \"ok\"}"
+      },
+      {
+       "name": "get_time",
+       "arguments": "{}"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "cut-unclosed-fallback",
+   "text": "Drafting.<function name=\"write_file\"><param name=\"path\">/tmp/a</param><param name=\"content\">unfinished",
+   "eos": false,
+   "tools": "edit",
+   "names": true,
+   "types": "schema",
+   "stream": [
+    1,
+    5,
+    0
+   ],
+   "want": {
+    "content": "Drafting.<function name=\"write_file\"><param name=\"path\">/tmp/a</param><param name=\"content\">unfinished",
+    "calls": [],
+    "renames": [],
+    "stream": {
+     "content": "Drafting.<function name=\"write_file\"><param name=\"path\">/tmp/a</param><param name=\"content\">unfinished",
+     "calls": []
+    }
+   }
+  },
+  {
+   "id": "malformed-param-fallback",
+   "text": "Oops.<function name=\"write_file\"><param name=\"path\">/tmp/a</function> ok",
+   "eos": true,
+   "tools": "edit",
+   "names": true,
+   "types": "schema",
+   "stream": [
+    1,
+    4,
+    0
+   ],
+   "want": {
+    "content": "Oops.<function name=\"write_file\"><param name=\"path\">/tmp/a</function> ok",
+    "calls": [],
+    "renames": [],
+    "stream": {
+     "content": "Oops.<function name=\"write_file\"><param name=\"path\">/tmp/a</function> ok",
+     "calls": []
+    }
+   }
+  }
+ ]
+}
