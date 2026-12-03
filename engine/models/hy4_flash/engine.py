@@ -34,6 +34,7 @@ it row by row. Against the reference forward the pass is within rounding, measur
 
 from __future__ import annotations
 
+import os
 import sys
 
 import torch
@@ -53,7 +54,7 @@ BLOCK = 32
 #: rows `dense_rows` takes in one call (fn_dense_rows supports M=1..32 with MG=2, 0-bit diff)
 ROWS_TILE = 32
 #: SPD-349 / SPD-365 / SPD-376: the joint row pass's padded row counts (finer buckets cut 2-3 slot padding waste)
-JOINT_ROWS = (4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 32, 40, 48, 64)
+JOINT_ROWS = (4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 30, 32, 36, 40, 42, 48, 64)
 JOINT_LANES = 8
 #: SPD-349: sparse indexer group-key buckets (multiples of BJ=64); a pass scores only groups 0..gcap-1
 GCAP_BUCKETS = (1024, 2048, 4096, 8192, 16384, 32768, 65536)
@@ -333,12 +334,63 @@ class Hy4FlashEngine(Hy4FlashRef):
         self.opt_prefill_moe = True
         self.opt_dfly = True
         self.opt_zmat = True
+        self.opt_wide_dense = True
+        self.opt_engram_decode = True
+        self.opt_tgroups = os.environ.get("QWEN38_HY4_TGROUPS", "1") != "0"
+        self.opt_moe_wide_gr = 16
+        self.opt_fused_rot = True
+        self.opt_idx_full = True
+        self.opt_cuda_ops = True
+        self._gkw_cache: dict = {}
         self._zmat_sep_part = False
         self._zmat_avail = bool(self.kernels and dtype == torch.bfloat16 and NV.available(self.device))
+        self._moe_wide_ok = bool(self._zmat_avail and NV.moe_wide_ok())
+        self._tgroups = self._init_target_groups() if (self.kernels and dtype == torch.bfloat16 and self.opt_tgroups) else {}
         self._epin: dict = {}
         self.prompt_hidden = None
         self.layer_yield = None
         self.stats = {"rows": 0, "blocks": 0, "prefill_rows": 0, "engram_rows": 0}
+
+    def _init_target_groups(self) -> dict:
+        """Fuse shared-input EXL3 projections across target attention and MLP via zero-copy `EXL3Block.group` +
+        `member` views (0 extra VRAM, identical per-member `tile_n` so M=1..48 stay bit-equal)."""
+        from tools.exl3_linear import EXL3Block
+        grps: dict = {}
+        cfg = self.cfg
+
+        def _try(gkey, full_keys: list[str]) -> bool:
+            if not all(k in self.W for k in full_keys):
+                return False
+            blocks = [self.W[k] for k in full_keys]
+            if not all(hasattr(b, "suh") and b.t.is_cuda and not b.out_fp32 and b.suh.shape[0] == 1 for b in blocks):
+                return False
+            if len({b.kb for b in blocks}) != 1 or len({b.K for b in blocks}) != 1:
+                return False
+            cuts = [self.cuts.pop(id(b), b.N) for b in blocks]
+            grp = EXL3Block.group(blocks, full_keys)
+            offs = []
+            off = 0
+            for idx_m, (fk, cut_n) in enumerate(zip(full_keys, cuts)):
+                mem = grp.member(idx_m)
+                self.W[fk] = mem
+                if cut_n != mem.N:
+                    self.cuts[id(mem)] = cut_n
+                offs.append((off, cut_n))
+                off += mem.N
+            del blocks
+            grps[gkey] = (grp, offs)
+            return True
+
+        for li in range(cfg.num_hidden_layers):
+            pa = f"layers.{li}.self_attn."
+            _try(("attn", li), [pa + "linear_gate.weight", pa + "q_a_proj.weight", pa + "kv_a_proj_with_mqa.weight"])
+            pm = f"layers.{li}.mlp."
+            if cfg.is_dense_mlp(li):
+                _try(("dmlp", li), [pm + "gate_proj.weight", pm + "up_proj.weight"])
+            else:
+                sp = pm + "shared_experts."
+                _try(("mlp", li), [pm + "routed_expert_down_proj.weight", sp + "gate_proj.weight", sp + "up_proj.weight"])
+        return grps
 
     def new_state(self, cap: int | None = None, paged: bool = False) -> Hy4EngState:
         return Hy4EngState(self.cfg, cap or self.max_len, self.dtype, self.device, self.pick_layers, paged=paged)
@@ -391,25 +443,37 @@ class Hy4FlashEngine(Hy4FlashRef):
         same in any round), else `lin1`'s choice."""
         if not (self.rows1 and self.kernels and x.dtype == torch.bfloat16 and x.shape[0] == 1):
             return self.lin1(x, w)
-        from tools import fn_kernels as FK
         if x.shape[-1] < w.K:
             x = F.pad(x, (0, w.K - x.shape[-1]))
-        y = FK.dense_rows(x.contiguous(), w)
+        if self.opt_wide_dense and self._zmat_avail:
+            y = NV.dense_rows_wide(x.contiguous(), w)
+        else:
+            from tools import fn_kernels as FK
+            y = FK.dense_rows(x.contiguous(), w)
         n = self.cuts.get(id(w))
         return y if n is None else y[:, :n]
 
-    def _dense_block(self, x: torch.Tensor, w) -> torch.Tensor:
-        """x [M <= BLOCK, K] contiguous through an EXL3 projection on the row kernels. A block's rows on the kernel
-        that decodes each tile once for up to 16 of them (tools/fn_kernels.dense_rows: every output byte is the
-        one-row call's), in 16-row slices past 16 rows (SPD-345: up to 32, a joint verify's and a head's rows);
-        a lone row, and every row with `block_rows` off, on `dense`. The same bytes a row either way."""
+    def _dense_block(self, x: torch.Tensor, w, out: torch.Tensor | None = None) -> torch.Tensor:
+        """x [M <= BLOCK, K] contiguous through an EXL3 projection on the row kernels. Uses `hy4_dense_rows_wide`
+        (physical cluster folding `(S,4)->(S/2,8)`, `WARPS=4/8`, `WN=4`, `M=1` fused `rot_in`, `dq8_frac35_fast`)
+        whenever available; every output byte is the one-row call's."""
         from tools import fn_kernels as FK
         M = x.shape[0]
-        if not self.block_rows or M <= 1:
-            return FK.dense(x, w) if M <= BLOCK else torch.cat([FK.dense(x[i:i + BLOCK], w) for i in range(0, M, BLOCK)])
+        if not self.block_rows:
+            if M <= BLOCK:
+                return FK.dense(x, w, out=out)
+            y = torch.cat([FK.dense(x[i:i + BLOCK], w) for i in range(0, M, BLOCK)])
+            if out is not None:
+                out.copy_(y)
+                return out
+            return y
+        if self.opt_wide_dense and self._zmat_avail:
+            return NV.dense_rows_wide(x, w, out=out)
+        if M <= 1:
+            return FK.dense(x, w, out=out)
         if M <= ROWS_TILE:
-            return FK.dense_rows(x, w)
-        y = torch.empty(M, w.N, dtype=torch.float32 if w.out_fp32 else torch.bfloat16, device=x.device)
+            return FK.dense_rows(x, w, out=out)
+        y = out if out is not None else torch.empty(M, w.N, dtype=torch.float32 if w.out_fp32 else torch.bfloat16, device=x.device)
         for i in range(0, M, ROWS_TILE):
             j = min(M, i + ROWS_TILE)
             if j - i == 1:
@@ -661,7 +725,12 @@ class Hy4FlashEngine(Hy4FlashRef):
                       norm_prob: bool, fused: bool = False, lin=None) -> tuple[torch.Tensor, torch.Tensor]:
         """Shared sigmoid-topk + optional renormalization router (reused by target layers and MoE drafters)."""
         if fused and self.kernels and (k & (k - 1) == 0):
-            if K_OPT.HAVE_TRITON and x.dtype == torch.bfloat16 and x.shape[0] >= 6 and x.shape[1] <= 4096:
+            if (self.opt_cuda_ops and self._zmat_avail and x.dtype == torch.bfloat16
+                    and gate_w.dtype in (torch.float16, torch.bfloat16)
+                    and 2048 < x.shape[1] <= 4096 and x.shape[1] % 8 == 0
+                    and gate_w.shape[0] <= 512 and k <= 32):
+                return NV.router_cuda(x, gate_w, bias, k, scale, norm_prob)
+            if K_OPT.HAVE_TRITON and x.dtype == torch.bfloat16 and x.shape[0] >= 2 and x.shape[1] <= 4096:
                 return K_OPT.router_tiled(x, gate_w, bias, k, scale, norm_prob)
             return K_.router(x, gate_w, bias, k, scale, norm_prob)
         scores = (lin or self.linr)(x, gate_w.float()).sigmoid()
@@ -714,11 +783,16 @@ class Hy4FlashEngine(Hy4FlashRef):
     def _attend_qa(self, q: torch.Tensor, li: int, M: int) -> torch.Tensor:
         a = self.cfg.attn(li)
         R = self.cfg.kv_lora_rank
+        qn = q[..., :a.nope]
+        if (self.fused and self.opt_cuda_ops and self._zmat_avail and self.dtype == torch.bfloat16
+                and a.nope % 64 == 0 and R % 64 == 0 and qn.stride(2) == 1
+                and qn.stride(0) % 8 == 0 and qn.stride(1) % 8 == 0):
+            return NV.heads_qa_bf16(qn, self.wk[li])
         if self.fused and M > 1:
             if self.opt_mm_big and M >= 2 and self.dtype == torch.bfloat16:
-                return K_OPT.heads_mm_bf16(q[..., :a.nope], self.wk[li], bi=16)
-            return self.mm(q[..., :a.nope].transpose(0, 1), self.wk[li]).to(self.dtype).transpose(0, 1)
-        return self.mm(q[..., :a.nope].reshape(M * a.heads, 1, a.nope), self.wk[li]).view(M, a.heads, R).to(self.dtype)
+                return K_OPT.heads_mm_bf16(qn, self.wk[li])
+            return self.mm(qn.transpose(0, 1), self.wk[li]).to(self.dtype).transpose(0, 1)
+        return self.mm(qn.reshape(M * a.heads, 1, a.nope), self.wk[li]).view(M, a.heads, R).to(self.dtype)
 
     def _attend_wv(self, mix: torch.Tensor, li: int, M: int) -> torch.Tensor:
         a = self.cfg.attn(li)
@@ -761,13 +835,21 @@ class Hy4FlashEngine(Hy4FlashRef):
                     base_or_ptrs: torch.Tensor, scr: torch.Tensor, idx: torch.Tensor,
                     aux1: torch.Tensor, aux2: torch.Tensor, lane: torch.Tensor,
                     layer_off: int, cap: int) -> torch.Tensor:
-        """Zero-materialization decode attention: indirect-gather m16n8k16 score -> K_.softmax_sink -> indirect PV."""
+        """Zero-materialization decode attention: fused window (score+softmax+PV+WHT128) or sparse (score->softmax->PV+WHT128) -> vdense_xh."""
         a = self.cfg.attn(li)
         M = q.shape[0]
         qa = self._attend_qa(q, li, M)
+        use_xh = bool(self.opt_cuda_ops and self.fused and self.value_packed and li in self.vpk)
         s = NV.zmat_score(qa, q[..., a.nope:], base_or_ptrs, scr, idx, aux1, aux2, lane,
                           mode, layer_off, cap, BLOCK, a.qk ** -0.5, sep_part=self._zmat_sep_part)
         p = K_.softmax_sink(s, valid, self.sinks[li])
+        if self.opt_cuda_ops:
+            suh = self.vpk[li].suh if use_xh else None
+            out = NV.zmat_pv_xh(p, base_or_ptrs, scr, idx, aux1, aux2, lane, suh,
+                                mode, layer_off, cap, BLOCK, sep_part=self._zmat_sep_part)
+            if use_xh:
+                return NV.vdense_xh(out, self.vpk[li], a.heads, a.nope + a.v, a.nope, a.v).view(M, a.heads, a.v)
+            return self._attend_wv(out, li, M)
         mix = NV.zmat_pv(p, base_or_ptrs, scr, idx, aux1, aux2, lane,
                          mode, layer_off, cap, BLOCK, sep_part=self._zmat_sep_part)
         return self._attend_wv(mix, li, M)
@@ -782,18 +864,18 @@ class Hy4FlashEngine(Hy4FlashRef):
         fast = self.opt_mm_big and self.fused and self.dtype == torch.bfloat16 and K_OPT.HAVE_TRITON
         if qa is None:
             if fast:
-                qa = K_OPT.heads_mm_bf16(q[..., :a.nope], wk, bi=16)
+                qa = K_OPT.heads_mm_bf16(q[..., :a.nope], wk)
             else:
                 qa = self.mm(q[..., :a.nope].transpose(0, 1), wk).to(self.dtype).transpose(0, 1)
         qa = qa.reshape(B, Q * H, R)
         if fast:
-            s = K_OPT.mm_big(qa, Kl[..., :R].transpose(1, 2), bi_bf16=16) + K_OPT.mm_big(
-                q[..., a.nope:].reshape(B, Q * H, a.rope), Kl[..., R:].transpose(1, 2), bi_bf16=16)
+            s = K_OPT.mm_big(qa, Kl[..., :R].transpose(1, 2)) + K_OPT.mm_big(
+                q[..., a.nope:].reshape(B, Q * H, a.rope), Kl[..., R:].transpose(1, 2))
             p = K_.softmax_sink((s * (a.qk ** -0.5)).view(B * Q, H, n), valid, sinks)
-            mix = K_OPT.mm_big(p.view(B, Q * H, n), Kl[..., :R], bi_bf16=16, out_bf16=not latent).view(B * Q, H, R)
+            mix = K_OPT.mm_big(p.view(B, Q * H, n), Kl[..., :R], out_bf16=not latent).view(B * Q, H, R)
             if latent:
                 return mix
-            return K_OPT.heads_mm_bf16(mix, wv, bi=16)
+            return K_OPT.heads_mm_bf16(mix, wv)
         s = self.mm(qa, Kl[..., :R].transpose(1, 2)) + self.mm(q[..., a.nope:].reshape(B, Q * H, a.rope), Kl[..., R:].transpose(1, 2))
         p = K_.softmax_sink((s * (a.qk ** -0.5)).view(B * Q, H, n), valid, sinks)
         mix = self.mm(p.view(B, Q * H, n), Kl[..., :R]).view(B * Q, H, R)
@@ -833,6 +915,13 @@ class Hy4FlashEngine(Hy4FlashRef):
             if (self.opt_zmat and self._zmat_avail and self.dtype == torch.bfloat16 and nh == 16 and D == 128
                     and (((gcap + BG) & 15) == 0) == ((BG & 15) == 0)):
                 wsc = (hw.float() * (nh ** -0.5 * D ** -0.5)).contiguous()
+                if self.opt_idx_full and BG <= 16:
+                    masked = NV.idx_logits_decode_full(qi, st.gk[li], st.bgk[li], c["cidx"], c["gmax"], c["bok"],
+                                                       wsc, gcap, BG)
+                    top = topk_stable(masked, cfg.group_topk - 1)[1]
+                    groups = torch.where(top < gcap, top, c["bgid"].gather(1, (top - gcap).clamp(0, BG - 1))).sort(dim=-1).values
+                    off = self.ar(rr)
+                    return torch.cat(((groups.unsqueeze(-1) * rr + off).flatten(1), c["qg"][:, None] * rr + off), dim=-1)
                 logit = torch.empty(M, gcap + BG, dtype=torch.float32, device=self.device)
                 NV.idx_logits_decode(qi, st.gk[li], wsc, logit, gcap)
                 sc_b = self.mm(qi, st.bgk[li][c["cidx"]].transpose(1, 2), 64)
@@ -1020,10 +1109,19 @@ class Hy4FlashEngine(Hy4FlashRef):
         h = self.embed(rb["ctl"][:, 0]).unsqueeze(1).expand(-1, cfg.hc_mult, -1).contiguous()
         if self.fused:
             n = self._run_fused(st, M, select, c, rb, live, h)
-            lg = self.head_rows(n)
             rb["hidden"].copy_(n)
-            rb["logits"].copy_(lg)
-            rb["next"].copy_(lg.argmax(dim=-1))
+            w_lm = self.w("lm_head.weight")
+            if (self.kernels and hasattr(w_lm, "bf16_cached") and w_lm.out_fp32
+                    and w_lm.N == cfg.vocab_size and id(w_lm) not in self.cuts):
+                self._dense_block(n.contiguous(), w_lm, out=rb["logits"])
+                lg = rb["logits"]
+            else:
+                lg = self.head_rows(n)
+                rb["logits"].copy_(lg)
+            if self._zmat_avail and lg.dtype == torch.float32 and lg.stride(1) == 1 and lg.stride(0) % 4 == 0:
+                NV.argmax_fp32(lg, rb["next"])
+            else:
+                rb["next"].copy_(lg.argmax(dim=-1))
             return
         # the device takes the block's rows together: its element-wise kernels compute every element alone. A
         # CPU's vector math does not (a value's bits can depend on where it sits in the vector), so there, and
@@ -1068,23 +1166,39 @@ class Hy4FlashEngine(Hy4FlashRef):
     def _hcw(self, p: str) -> tuple:
         return self.w(p + "hc_fn"), self.w(p + "hc_base"), self.w(p + "hc_scale")
 
+    def _gkw(self, li: int) -> tuple:
+        t = self._gkw_cache.get(li)
+        if t is None:
+            p = f"layers.{li}.self_attn.compressed_indexer."
+            wv = self.w(p + "key_value_projection.weight").float().contiguous()
+            wg = self.w(p + "key_gate_projection.weight").float().contiguous()
+            ape = self.w(p + "intra_group_ape").float().contiguous()
+            wn = self.w(p + "key_norm.weight").to(self.dtype).contiguous()
+            t = self._gkw_cache[li] = (wv, wg, ape, wn)
+        return t
+
     def _run_fused(self, st: Hy4EngState, M: int, select: bool, c: dict, rb: dict, live: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
         """The layers on the fused kernels: a hyper-connection with the inject before it and the norm after it is
         three launches, a norm one, the router two. -> the head's inputs [M, H]."""
         cfg = self.cfg
         eps, he, mag = cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_magnitude
+        hc_fn = K_OPT.hc_fast if self.opt_cuda_ops else K_.hc
         sl, pend = slice(0, M), None
         for li in range(cfg.num_hidden_layers):
             pre = f"layers.{li}."
             if li in self.hashes:
                 if pend is not None:
                     h, pend = K_.inject(h, pend[0], pend[1]), None
-                h = (h + self.engram_r(h, self._engram_staged(rb, self._elayers.index(li), li, M), li, live, lin=self._rows_mm)).contiguous()
-            x, post, h = K_.hc(h, pend, *self._hcw(pre + "hc_attn_layer.hc_pre."), self.w(pre + "input_layernorm.weight"), eps, he, mag)
+                er = self._engram_staged(rb, self._elayers.index(li), li, M)
+                if self.opt_engram_decode:
+                    h = self._engram_add_fused(h, er, li, live)
+                else:
+                    h = (h + self.engram_r(h, er, li, live, lin=self._rows_mm)).contiguous()
+            x, post, h = hc_fn(h, pend, *self._hcw(pre + "hc_attn_layer.hc_pre."), self.w(pre + "input_layernorm.weight"), eps, he, mag)
             y = self.attention_fused(x, li, st, sl, select, c)
-            x, post, h = K_.hc(h, (y, post), *self._hcw(pre + "hc_mlp_layer.hc_pre."), self.w(pre + "post_attention_layernorm.weight"), eps, he, mag)
+            x, post, h = hc_fn(h, (y, post), *self._hcw(pre + "hc_mlp_layer.hc_pre."), self.w(pre + "post_attention_layernorm.weight"), eps, he, mag)
             pend = (self.mlp_fused(x, li), post)
-        return K_.hc(h, pend, self.w("hc_head.hc_head_fn"), self.w("hc_head.hc_head_base"), self.w("hc_head.hc_head_scale"),
+        return hc_fn(h, pend, self.w("hc_head.hc_head_fn"), self.w("hc_head.hc_head_base"), self.w("hc_head.hc_head_scale"),
                      self.w("norm.weight"), eps, he, mag, head=True)[0]
 
     def attention_fused(self, x: torch.Tensor, li: int, st: Hy4EngState, sl: slice, select: bool, c: dict) -> torch.Tensor:
@@ -1092,35 +1206,79 @@ class Hy4FlashEngine(Hy4FlashRef):
         a, kind, p_ = cfg.attn(li), cfg.layer_types[li], f"layers.{li}.self_attn."
         R, NS, Lt, M, eps = cfg.kv_lora_rank, cfg.index_topk, c["Lt"], x.shape[0], cfg.rms_norm_eps
         rbm = st.rb[len(st.bparents)]
-        gate = self.lin1(x, self.w(p_ + "linear_gate.weight"))
-        qres = K_.norm(self.lin1(x, self.w(p_ + "q_a_proj.weight")), self.w(p_ + "q_a_layernorm.weight"), eps)
+        use_cops = bool(self.opt_cuda_ops and self._zmat_avail and self.dtype == torch.bfloat16)
+        ag = self._tgroups.get(("attn", li)) if self.opt_tgroups else None
+        if ag is not None:
+            y_ag = self.lin1(x, ag[0])
+            (o0, n0), (o1, n1), (o2, n2) = ag[1]
+            gate = y_ag[:, o0:o0 + n0]
+            qres = K_.norm(y_ag[:, o1:o1 + n1], self.w(p_ + "q_a_layernorm.weight"), eps)
+            ckv_raw = y_ag[:, o2:o2 + n2]
+        else:
+            gate = self.lin1(x, self.w(p_ + "linear_gate.weight"))
+            qres = K_.norm(self.lin1(x, self.w(p_ + "q_a_proj.weight")), self.w(p_ + "q_a_layernorm.weight"), eps)
+            ckv_raw = self.lin1(x, self.w(p_ + "kv_a_proj_with_mqa.weight"))
         q = self.lin1(qres, self.w(p_ + "q_b_proj.weight")).contiguous().view(M, a.heads, a.qk)
-        ckv = self.lin1(x, self.w(p_ + "kv_a_proj_with_mqa.weight")).contiguous()
         cos, sin = c["rope"][kind]
         K_.rot(q, cos, sin, a.nope)
-        K_.norm(ckv[:, :R], self.w(p_ + "kv_a_layernorm.weight"), eps, out=ckv[:, :R])
-        K_.rot(ckv.view(M, 1, R + a.rope), cos, sin, R)
-        st.blat[li][sl] = ckv
+        if use_cops and R == 512 and a.rope <= 256:
+            NV.ckv_norm_rot_store(ckv_raw, self.w(p_ + "kv_a_layernorm.weight"), cos, sin, st.blat[li][sl], R, a.rope, eps)
+        else:
+            ckv = ckv_raw.contiguous()
+            K_.norm(ckv[:, :R], self.w(p_ + "kv_a_layernorm.weight"), eps, out=ckv[:, :R])
+            K_.rot(ckv.view(M, 1, R + a.rope), cos, sin, R)
+            st.blat[li][sl] = ckv
         if kind == SPARSE:
             ip = p_ + "compressed_indexer."
             D, rd = cfg.index_head_dim, a.rope
-            st.bik[li][sl] = K_.norm(K_.gemv(x, self.w(ip + "token_key_projection.weight"), bf16=True), self.w(ip + "token_key_norm.weight"), eps)
-            g_ik = (K_OPT.gather_1slot(st.ik[li], st.bik[li], c["gq"], Lt, c["anc"], BLOCK) if self.opt_gather_1slot
-                    else self._gather(st.ik[li], st.bik[li], c["gq"], Lt, c["anc"]))
-            gk = self.group_keys_r(g_ik, li).contiguous()
+            w_tk = self.w(ip + "token_key_projection.weight")
+            w_hw = self.w(ip + "head_weight_projection.weight")
+            if use_cops and 2048 < x.shape[1] <= 4096 and x.shape[1] % 8 == 0 and w_tk.dtype == torch.bfloat16:
+                tk_raw, hw_pre = NV.idx_tk_hw_gemv(x, w_tk, w_hw if select else None)
+                st.bik[li][sl] = K_.norm(tk_raw, self.w(ip + "token_key_norm.weight"), eps)
+            else:
+                st.bik[li][sl] = K_.norm(K_.gemv(x, w_tk, bf16=True), self.w(ip + "token_key_norm.weight"), eps)
+                hw_pre = None
             c0, s0 = c["grope"]
-            K_.rot(gk.view(M, 1, D), c0, s0, D - rd)
-            st.bgk[li][sl] = gk
-            pq = self.ar(NS).expand(M, -1)
-            if select:
+            if use_cops and D == 128 and cfg.index_kpool == 4:
+                wv, wg, ape, wn_g = self._gkw(li)
+                NV.grp_key_fused(st.ik[li], st.bik[li], c["gq"], Lt, c["anc"], None, 0, st.ik[li].shape[0], BLOCK,
+                                 wv, wg, ape, wn_g, c0, s0, st.bgk[li][sl], eps, rd, False)
+            else:
+                g_ik = (K_OPT.gather_1slot(st.ik[li], st.bik[li], c["gq"], Lt, c["anc"], BLOCK) if self.opt_gather_1slot
+                        else self._gather(st.ik[li], st.bik[li], c["gq"], Lt, c["anc"]))
+                gk = self.group_keys_r(g_ik, li).contiguous()
+                K_.rot(gk.view(M, 1, D), c0, s0, D - rd)
+                st.bgk[li][sl] = gk
+            gcap = c.get("gcap") or st.Gc
+            nh = cfg.index_n_heads
+            fused_sel = (select and use_cops and self.opt_zmat and self.opt_idx_full and nh == 16 and D == 128
+                         and st.BG <= 16 and (((gcap + st.BG) & 15) == 0) == ((st.BG & 15) == 0))
+            if fused_sel:
                 iq = self.lin_rows(qres, self.w(ip + "query_projection.weight"))
-                hw = K_.gemv(x, self.w(ip + "head_weight_projection.weight"), bf16=True)
-                pq = torch.where(c["qg"][:, None] < cfg.group_topk, pq, self._select(li, st, iq, hw, cos, sin, c))
-            valid = pq <= c["p"][:, None]
-            if li in st.pick_layers:
-                pi = st.pick_layers.index(li)
-                rbm["pick_q"][pi, sl].copy_(pq)
-                rbm["pick_ok"][pi, sl].copy_(valid)
+                hw = hw_pre if hw_pre is not None else K_.gemv(x, w_hw, bf16=True)
+                qi = iq.reshape(M, nh, D).contiguous()
+                K_.rot_exact(qi, cos.contiguous(), sin.contiguous(), D - rd)
+                wsc = (hw.float() * (nh ** -0.5 * D ** -0.5)).contiguous()
+                masked = NV.idx_logits_decode_full(qi, st.gk[li], st.bgk[li], c["cidx"], c["gmax"], c["bok"],
+                                                   wsc, gcap, st.BG)
+                pi_s = st.pick_layers.index(li) if li in st.pick_layers else -1
+                pq, valid = NV.idx_topk_select(
+                    masked, gcap, st.BG, cfg.group_topk, cfg.index_kpool, c["bgid"], c["qg"], c["p"],
+                    rbm["pick_q"][pi_s, sl] if pi_s >= 0 else None,
+                    rbm["pick_ok"][pi_s, sl] if pi_s >= 0 else None,
+                )
+            else:
+                pq = self.ar(NS).expand(M, -1)
+                if select:
+                    iq = self.lin_rows(qres, self.w(ip + "query_projection.weight"))
+                    hw = hw_pre if hw_pre is not None else K_.gemv(x, w_hw, bf16=True)
+                    pq = torch.where(c["qg"][:, None] < cfg.group_topk, pq, self._select(li, st, iq, hw, cos, sin, c))
+                valid = pq <= c["p"][:, None]
+                if li in st.pick_layers:
+                    pi = st.pick_layers.index(li)
+                    rbm["pick_q"][pi, sl].copy_(pq)
+                    rbm["pick_ok"][pi, sl].copy_(valid)
             if self._can_zmat(a, NS):
                 ao = self.attend_zmat(q, valid, li, 0, st.lat[li], st.blat[li], pq, Lt, c["anc"], pq,
                                       0, st.lat[li].shape[0]).reshape(M, -1)
@@ -1137,22 +1295,74 @@ class Hy4FlashEngine(Hy4FlashRef):
             else:
                 Kr, valid = torch.cat((st.win[li], st.blat[li]))[c["wsrc"]], c["wval"]
                 ao = self.attend_r(q, Kr, valid, li).reshape(M, -1)
-        y = K_.mul_sigmoid(ao, gate) if self._ms else (ao * torch.sigmoid(gate))
-        return K_.norm(self.lin1(y, self.w(p_ + "o_proj.weight")), self.w(p_ + "post_proj_norm.weight"), eps)
+        wo = self.w(p_ + "o_proj.weight")
+        if (M >= 2 and self._ms and self.opt_fused_rot and self.block_rows and self._zmat_avail
+                and hasattr(wo, "suh") and wo.suh.shape[0] == 1 and wo.K == ao.shape[-1] and id(wo) not in self.cuts):
+            y_out = NV.dense_rows_wide_xh(NV.mul_sigmoid_rot_in(ao, gate, wo.suh), wo)
+        else:
+            y = K_.mul_sigmoid(ao, gate) if self._ms else (ao * torch.sigmoid(gate))
+            y_out = self.lin1(y, wo)
+        return K_.norm(y_out, self.w(p_ + "post_proj_norm.weight"), eps)
 
     def mlp_fused(self, x: torch.Tensor, li: int) -> torch.Tensor:
         cfg, p, eps = self.cfg, f"layers.{li}.mlp.", self.cfg.rms_norm_eps
+        M = x.shape[0]
+        can_fr = bool(M >= 2 and self.opt_fused_rot and self.block_rows and self._zmat_avail)
         if cfg.is_dense_mlp(li):
-            g = F.silu(self.lin1(x, self.w(p + "gate_proj.weight")))
-            y = self.lin1(g * self.lin1(x, self.w(p + "up_proj.weight")), self.w(p + "down_proj.weight"))
+            dg = self._tgroups.get(("dmlp", li)) if self.opt_tgroups else None
+            wd = self.w(p + "down_proj.weight")
+            if dg is not None:
+                y_dg = self.lin1(x, dg[0])
+                (o0, n0), (o1, n1) = dg[1]
+                g_sl, u_sl = y_dg[:, o0:o0 + n0], y_dg[:, o1:o1 + n1]
+            else:
+                g_sl = self.lin1(x, self.w(p + "gate_proj.weight"))
+                u_sl = self.lin1(x, self.w(p + "up_proj.weight"))
+            if can_fr and hasattr(wd, "suh") and wd.suh.shape[0] == 1 and wd.K == g_sl.shape[-1] and id(wd) not in self.cuts:
+                y = NV.dense_rows_wide_xh(NV.silu_mul_rot_in(g_sl, u_sl, wd.suh), wd)
+            else:
+                y = self.lin1(F.silu(g_sl) * u_sl, wd)
             return K_.norm(y, self.w(p + "post_fc2_norm.weight"), eps)
         idx, wts = self.route_weights(x, self.w(p + "gate.weight"), self.w(p + "gate.e_score_correction_bias"),
                                       cfg.num_experts_per_tok, cfg.routed_scaling_factor, cfg.norm_topk_prob, fused=True)
-        z = self.lin1(x, self.w(p + "routed_expert_down_proj.weight"))
-        routed = self.lin1(self.combine(self.expert_pairs(z, idx, li, grouped=self.block_grouped), idx, wts), self.w(p + "routed_expert_up_proj.weight"))
         sp = p + "shared_experts."
-        g = F.silu(self.lin1(x, self.w(sp + "gate_proj.weight")))
-        shared = self.lin1(g * self.lin1(x, self.w(sp + "up_proj.weight")), self.w(sp + "down_proj.weight"))
+        w_up = self.w(p + "routed_expert_up_proj.weight")
+        w_sd = self.w(sp + "down_proj.weight")
+        mg = self._tgroups.get(("mlp", li)) if self.opt_tgroups else None
+        if mg is not None:
+            y_mg = self.lin1(x, mg[0])
+            (o0, n0), (o1, n1), (o2, n2) = mg[1]
+            z = y_mg[:, o0:o0 + n0]
+            if not (self.moe_as and self._moe_wide_ok):
+                z = z.contiguous()
+            sg, su = y_mg[:, o1:o1 + n1], y_mg[:, o2:o2 + n2]
+            if can_fr and hasattr(w_sd, "suh") and w_sd.suh.shape[0] == 1 and w_sd.K == sg.shape[-1] and id(w_sd) not in self.cuts:
+                s_xh = NV.silu_mul_rot_in(sg, su, w_sd.suh)
+                del sg, su
+                sgu = None
+            else:
+                sgu = F.silu(sg) * su
+                del sg, su
+                s_xh = None
+        else:
+            z = self.lin1(x, self.w(p + "routed_expert_down_proj.weight"))
+            sg = self.lin1(x, self.w(sp + "gate_proj.weight"))
+            su = self.lin1(x, self.w(sp + "up_proj.weight"))
+            if can_fr and hasattr(w_sd, "suh") and w_sd.suh.shape[0] == 1 and w_sd.K == sg.shape[-1] and id(w_sd) not in self.cuts:
+                s_xh = NV.silu_mul_rot_in(sg, su, w_sd.suh)
+                sgu = None
+            else:
+                sgu = F.silu(sg) * su
+                s_xh = None
+        yd = self.expert_pairs(z, idx, li, grouped=self.block_grouped)
+        if can_fr and hasattr(w_up, "suh") and w_up.suh.shape[0] == 1 and w_up.K == yd.shape[-1] and id(w_up) not in self.cuts:
+            routed = NV.dense_rows_wide_xh(NV.combine_rot_prefill(yd, idx, wts, w_up.suh), w_up)
+        else:
+            routed = self.lin1(self.combine(yd, idx, wts), w_up)
+        shared = NV.dense_rows_wide_xh(s_xh, w_sd) if s_xh is not None else self.lin1(sgu, w_sd)
+        if (self.opt_cuda_ops and self._zmat_avail and self.dtype == torch.bfloat16
+                and 2048 < routed.shape[1] <= 4096 and routed.shape[1] % 8 == 0):
+            return NV.add_rms_norm(routed, shared, self.w(p + "combine_output_norm.weight"), eps)
         return K_.norm(routed + shared, self.w(p + "combine_output_norm.weight"), eps)
 
     def attention_rows(self, x: torch.Tensor, li: int, st: Hy4EngState, sl: slice, select: bool, c: dict) -> torch.Tensor:
@@ -1202,9 +1412,30 @@ class Hy4FlashEngine(Hy4FlashRef):
         if bank is not None:
             from tools import fn_kernels as FK
             mod = FK._module()
+            yd = torch.empty(M * k, bank.H, dtype=torch.float32, device=z.device)
+            if M == 1 and self.moe_as and self._moe_wide_ok:
+                flat = idx.reshape(-1).to(torch.int32).contiguous()
+                xs = torch.empty(k, 2, bank.H, dtype=torch.float16, device=z.device)
+                xd = torch.empty(k, bank.I, dtype=torch.float16, device=z.device)
+                NV.moe_m1_fused(z, flat, bank, xs, xd, yd, lim)
+                return yd
+            if grouped and M > 1 and self.moe_as and self._moe_wide_ok and self.opt_moe_wide_gr >= 8:
+                gr = 8 if M <= 8 else (16 if (M <= 16 or self.opt_moe_wide_gr <= 16) else 32)
+                max_g = min(M * k, bank.n + (M * k) // gr)
+                if M <= 64 and M * k <= 1024 and bank.n <= 1024:
+                    gt, ng = NV.moe_sort_groups_wide(idx.to(torch.int32).contiguous(), bank.n, gr=gr)
+                else:
+                    flat = idx.reshape(-1).to(torch.int32).contiguous()
+                    order = FK.expert_order(idx.to(torch.int32))
+                    gt, ng = NV.moe_groups_wide(flat, order, gr=gr)
+                xs = torch.empty(M * k, 2, bank.H, dtype=torch.float16, device=z.device)
+                NV.moe_gu_stage_grouped(z, gt, ng, k, max_g, bank, xs)
+                xd = torch.empty(M * k, bank.I, dtype=torch.float16, device=z.device)
+                NV.moe_gud_clamp_wide(gt, ng, bank, xs, xd, lim, gr=gr, max_g=max_g)
+                NV.moe_down_group_wide(gt, ng, bank, xd, yd, gr=gr, max_g=max_g)
+                return yd
             flat = idx.reshape(-1).to(torch.int32).contiguous()
             order = FK.expert_order(idx.to(torch.int32)) if M > 1 else torch.empty(0, dtype=torch.int32, device=z.device)
-            yd = torch.empty(M * k, bank.H, dtype=torch.float32, device=z.device)
             if grouped and M > 1:
                 gt = torch.empty(M * k, 2 + FK.MOE_GR, dtype=torch.int32, device=z.device)
                 ng = torch.empty(1, dtype=torch.int32, device=z.device)
@@ -1430,6 +1661,88 @@ class Hy4FlashEngine(Hy4FlashRef):
             st.picks_at = st.length
         st.btok, st.bparents = [], []
         st.jsrc = None
+
+    @torch.no_grad()
+    def commit_multi(self, items: list) -> None:
+        """Commit multiple joint-verified lanes [(st, path), ...] in ONE pinned H2D copy + ONE CUDA launch (0-bit diff)."""
+        if not items:
+            return
+        if len(items) == 1 or not (self.zero_sync_commit and self._zmat_avail and self.device.type == "cuda"):
+            for st, path in items:
+                self.commit(st, path)
+            return
+        jp0 = items[0][0].jsrc[0] if items[0][0].jsrc is not None else None
+        if jp0 is None or len(items) > JOINT_LANES or not all(
+            st.jsrc is not None and st.jsrc[0] is jp0
+            and st.lat_all.is_contiguous() and st.ik_all.is_contiguous()
+            and st.gk_all.is_contiguous() and st.win_all.is_contiguous()
+            and st.hist.is_contiguous()
+            and (not st.pick_layers or (st.pick_q.is_contiguous() and st.pick_ok.is_contiguous()))
+            for st, _ in items
+        ):
+            for st, path in items:
+                self.commit(st, path)
+            return
+        cfg = self.cfg
+        rr, Wn = cfg.index_kpool, cfg.sliding_window
+        paths = [[int(r) for r in path] for _, path in items]
+        for (st, _), path in zip(items, paths):
+            for i, r in enumerate(path):
+                if r >= len(st.bparents) or st.bparents[r] != (path[i - 1] if i else -1):
+                    raise ValueError(f"{path} is not a chain of the last block from its anchor")
+        stride = 12 + 2 * BLOCK
+        if "cm_h" not in jp0:
+            jp0["cm_h"] = torch.zeros(JOINT_LANES, stride, dtype=torch.int64, pin_memory=True)
+            jp0["cm_d"] = torch.zeros(JOINT_LANES, stride, dtype=torch.int64, device=self.device)
+            jp0["cm_ev"] = torch.cuda.Event()
+        else:
+            jp0["cm_ev"].synchronize()
+        mh = jp0["cm_h"]
+        L_lanes = len(items)
+        any_pick = False
+        for b, ((st, _), path) in enumerate(zip(items, paths)):
+            n = len(path)
+            r0 = st.jsrc[1]
+            row = mh[b]
+            row[0] = st.lat_all.data_ptr()
+            row[1] = st.ik_all.data_ptr()
+            row[2] = st.gk_all.data_ptr()
+            row[3] = st.win_all.data_ptr()
+            if st.pick_layers:
+                row[4] = st.pick_q.data_ptr()
+                row[5] = st.pick_ok.data_ptr()
+                any_pick = True
+            else:
+                row[4] = 0
+                row[5] = 0
+            row[6] = st.hist.data_ptr()
+            row[7] = st.length
+            row[8] = n
+            row[9] = st.lat_all.shape[1]
+            row[10] = st.gk_all.shape[1]
+            row[11] = st.hist.shape[0]
+            for i, r in enumerate(path):
+                row[12 + i] = r0 + r
+                row[12 + BLOCK + i] = int(st.btok[r])
+        md = jp0["cm_d"][:L_lanes]
+        md.copy_(mh[:L_lanes], non_blocking=True)
+        jp0["cm_ev"].record()
+        NV.commit_multi(
+            md, BLOCK, jp0["blat"], jp0["bik"], jp0["bgk"],
+            jp0["pick_q"] if any_pick else None, jp0["pick_ok"] if any_pick else None,
+            self._sidx, self._widx, rr, Wn,
+        )
+        for (st, _), path in zip(items, paths):
+            n = len(path)
+            if not n:
+                continue
+            if st.hist_host is not None:
+                st.hist_host = (st.hist_host + [int(st.btok[r]) for r in path])[-st.hist.shape[0]:]
+            st.length += n
+            if st.pick_layers:
+                st.picks_at = st.length
+            st.btok, st.bparents = [], []
+            st.jsrc = None
 
     @torch.no_grad()
     def verify_multi(self, items: list) -> list:
@@ -1703,6 +2016,14 @@ class Hy4FlashEngine(Hy4FlashRef):
         if (self.opt_zmat and self._zmat_avail and self.dtype == torch.bfloat16 and nh == 16 and D == 128
                 and (((gcap + BG) & 15) == 0) == ((BG & 15) == 0)):
             wsc = (hw.float() * (nh ** -0.5 * D ** -0.5)).contiguous()
+            if self.opt_idx_full and BG <= 16:
+                masked = NV.idx_logits_decode_full_multi(qi, self._jp["ptr"][3], self._jp["bgk"][si], c["cidx"],
+                                                         c["gmax"], c["bok"], c["lane"], si * (Gc + BG) * D,
+                                                         wsc, gcap, BG)
+                top = topk_stable(masked, cfg.group_topk - 1)[1]
+                groups = torch.where(top < gcap, top, c["bgid"].gather(1, (top - gcap).clamp(0, BG - 1))).sort(dim=-1).values
+                off = self.ar(rr)
+                return torch.cat(((groups.unsqueeze(-1) * rr + off).flatten(1), c["qg"][:, None] * rr + off), dim=-1)
             logit = torch.empty(M, gcap + BG, dtype=torch.float32, device=self.device)
             NV.idx_logits_decode_multi(qi, self._jp["ptr"][3], c["lane"], si * (Gc + BG) * D, wsc, logit, gcap)
             sc_b = self.mm(qi, self._jp["bgk"][si][c["cidx"]].transpose(1, 2), 64)
@@ -1728,34 +2049,79 @@ class Hy4FlashEngine(Hy4FlashRef):
         a, kind, p_ = cfg.attn(li), cfg.layer_types[li], f"layers.{li}.self_attn."
         R, NS, M, eps = cfg.kv_lora_rank, cfg.index_topk, x.shape[0], cfg.rms_norm_eps
         C = R + a.rope
-        gate = self.lin1(x, self.w(p_ + "linear_gate.weight"))
-        qres = K_.norm(self.lin1(x, self.w(p_ + "q_a_proj.weight")), self.w(p_ + "q_a_layernorm.weight"), eps)
+        use_cops = bool(self.opt_cuda_ops and self._zmat_avail and self.dtype == torch.bfloat16)
+        ag = self._tgroups.get(("attn", li)) if self.opt_tgroups else None
+        if ag is not None:
+            y_ag = self.lin1(x, ag[0])
+            (o0, n0), (o1, n1), (o2, n2) = ag[1]
+            gate = y_ag[:, o0:o0 + n0]
+            qres = K_.norm(y_ag[:, o1:o1 + n1], self.w(p_ + "q_a_layernorm.weight"), eps)
+            ckv_raw = y_ag[:, o2:o2 + n2]
+        else:
+            gate = self.lin1(x, self.w(p_ + "linear_gate.weight"))
+            qres = K_.norm(self.lin1(x, self.w(p_ + "q_a_proj.weight")), self.w(p_ + "q_a_layernorm.weight"), eps)
+            ckv_raw = self.lin1(x, self.w(p_ + "kv_a_proj_with_mqa.weight"))
         q = self.lin1(qres, self.w(p_ + "q_b_proj.weight")).contiguous().view(M, a.heads, a.qk)
-        ckv = self.lin1(x, self.w(p_ + "kv_a_proj_with_mqa.weight")).contiguous()
         cos, sin = c["rope"][kind]
         K_.rot(q, cos, sin, a.nope)
-        K_.norm(ckv[:, :R], self.w(p_ + "kv_a_layernorm.weight"), eps, out=ckv[:, :R])
-        K_.rot(ckv.view(M, 1, R + a.rope), cos, sin, R)
-        jp["blat"][li][:M] = ckv
+        if use_cops and R == 512 and a.rope <= 256:
+            NV.ckv_norm_rot_store(ckv_raw, self.w(p_ + "kv_a_layernorm.weight"), cos, sin, jp["blat"][li][:M], R, a.rope, eps)
+        else:
+            ckv = ckv_raw.contiguous()
+            K_.norm(ckv[:, :R], self.w(p_ + "kv_a_layernorm.weight"), eps, out=ckv[:, :R])
+            K_.rot(ckv.view(M, 1, R + a.rope), cos, sin, R)
+            jp["blat"][li][:M] = ckv
         if kind == SPARSE:
             si = self._sidx_of[li]
             ip = p_ + "compressed_indexer."
             D, rd = cfg.index_head_dim, a.rope
-            jp["bik"][si][:M] = K_.norm(K_.gemv(x, self.w(ip + "token_key_projection.weight"), bf16=True), self.w(ip + "token_key_norm.weight"), eps)
-            gk = self.group_keys_r(self._gather_m(1, si * st0.cap * D, st0.cap, D, jp["bik"][si], c["gq"], c), li).contiguous()
+            w_tk = self.w(ip + "token_key_projection.weight")
+            w_hw = self.w(ip + "head_weight_projection.weight")
+            if use_cops and 2048 < x.shape[1] <= 4096 and x.shape[1] % 8 == 0 and w_tk.dtype == torch.bfloat16:
+                tk_raw, hw_pre = NV.idx_tk_hw_gemv(x, w_tk, w_hw if select else None)
+                jp["bik"][si][:M] = K_.norm(tk_raw, self.w(ip + "token_key_norm.weight"), eps)
+            else:
+                jp["bik"][si][:M] = K_.norm(K_.gemv(x, w_tk, bf16=True), self.w(ip + "token_key_norm.weight"), eps)
+                hw_pre = None
             c0, s0 = c["grope"]
-            K_.rot(gk.view(M, 1, D), c0, s0, D - rd)
-            jp["bgk"][si][:M] = gk
-            pq = self.ar(NS).expand(M, -1)
-            if select:
+            if use_cops and D == 128 and cfg.index_kpool == 4:
+                wv, wg, ape, wn_g = self._gkw(li)
+                NV.grp_key_fused(jp["ptr"][1], jp["bik"][si], c["gq"], c["Lt"].squeeze(-1), c["anc"], c["lane"],
+                                 si * st0.cap * D, st0.cap, BLOCK, wv, wg, ape, wn_g, c0, s0, jp["bgk"][si][:M],
+                                 eps, rd, True)
+            else:
+                gk = self.group_keys_r(self._gather_m(1, si * st0.cap * D, st0.cap, D, jp["bik"][si], c["gq"], c), li).contiguous()
+                K_.rot(gk.view(M, 1, D), c0, s0, D - rd)
+                jp["bgk"][si][:M] = gk
+            nh = cfg.index_n_heads
+            fused_sel = (select and use_cops and self.opt_zmat and self.opt_idx_full and nh == 16 and D == 128
+                         and st0.BG <= 16 and (((gcap + st0.BG) & 15) == 0) == ((st0.BG & 15) == 0))
+            if fused_sel:
                 iq = self.lin_rows(qres, self.w(ip + "query_projection.weight"))
-                hw = K_.gemv(x, self.w(ip + "head_weight_projection.weight"), bf16=True)
-                pq = torch.where(c["qg"][:, None] < cfg.group_topk, pq, self._select_m(li, si, st0, iq, hw, cos, sin, c, gcap))
-            valid = pq <= c["p"][:, None]
-            if li in st0.pick_layers:
-                pi = st0.pick_layers.index(li)
-                jp["pick_q"][pi, :M].copy_(pq)
-                jp["pick_ok"][pi, :M].copy_(valid)
+                hw = hw_pre if hw_pre is not None else K_.gemv(x, w_hw, bf16=True)
+                qi = iq.reshape(M, nh, D).contiguous()
+                K_.rot_exact(qi, cos.contiguous(), sin.contiguous(), D - rd)
+                wsc = (hw.float() * (nh ** -0.5 * D ** -0.5)).contiguous()
+                masked = NV.idx_logits_decode_full_multi(qi, jp["ptr"][3], jp["bgk"][si], c["cidx"],
+                                                         c["gmax"], c["bok"], c["lane"],
+                                                         si * (st0.Gc + st0.BG) * D, wsc, gcap, st0.BG)
+                pi_s = st0.pick_layers.index(li) if li in st0.pick_layers else -1
+                pq, valid = NV.idx_topk_select(
+                    masked, gcap, st0.BG, cfg.group_topk, cfg.index_kpool, c["bgid"], c["qg"], c["p"],
+                    jp["pick_q"][pi_s, :M] if pi_s >= 0 else None,
+                    jp["pick_ok"][pi_s, :M] if pi_s >= 0 else None,
+                )
+            else:
+                pq = self.ar(NS).expand(M, -1)
+                if select:
+                    iq = self.lin_rows(qres, self.w(ip + "query_projection.weight"))
+                    hw = hw_pre if hw_pre is not None else K_.gemv(x, w_hw, bf16=True)
+                    pq = torch.where(c["qg"][:, None] < cfg.group_topk, pq, self._select_m(li, si, st0, iq, hw, cos, sin, c, gcap))
+                valid = pq <= c["p"][:, None]
+                if li in st0.pick_layers:
+                    pi = st0.pick_layers.index(li)
+                    jp["pick_q"][pi, :M].copy_(pq)
+                    jp["pick_ok"][pi, :M].copy_(valid)
             if self._can_zmat(a, NS):
                 ao = self.attend_zmat(q, valid, li, 2, jp["ptr"][0], jp["blat"][li], pq, c["Lt"], c["anc"], c["lane"],
                                       si * st0.cap * C, st0.cap).reshape(M, -1)
@@ -1771,8 +2137,14 @@ class Hy4FlashEngine(Hy4FlashRef):
             else:
                 Kr = K_.gather_lanes(c["widx"], c["wfl"], c["lane"], jp["ptr"][2], wi * Wn * C, C, jp["blat"][li], C)
                 ao = self.attend_r(q, Kr, c["wval"], li).reshape(M, -1)
-        y = K_.mul_sigmoid(ao, gate) if self._ms else (ao * torch.sigmoid(gate))
-        return K_.norm(self.lin1(y, self.w(p_ + "o_proj.weight")), self.w(p_ + "post_proj_norm.weight"), eps)
+        wo = self.w(p_ + "o_proj.weight")
+        if (M >= 2 and self._ms and self.opt_fused_rot and self.block_rows and self._zmat_avail
+                and hasattr(wo, "suh") and wo.suh.shape[0] == 1 and wo.K == ao.shape[-1] and id(wo) not in self.cuts):
+            y_out = NV.dense_rows_wide_xh(NV.mul_sigmoid_rot_in(ao, gate, wo.suh), wo)
+        else:
+            y = K_.mul_sigmoid(ao, gate) if self._ms else (ao * torch.sigmoid(gate))
+            y_out = self.lin1(y, wo)
+        return K_.norm(y_out, self.w(p_ + "post_proj_norm.weight"), eps)
 
     @torch.no_grad()
     def run_multi(self, Rp: int, select: bool, st0: Hy4EngState, gcap: int | None = None) -> None:
@@ -1786,6 +2158,7 @@ class Hy4FlashEngine(Hy4FlashRef):
         live = ctl[:, 6] != 0
         h = self.embed(ctl[:, 0]).unsqueeze(1).expand(-1, cfg.hc_mult, -1).contiguous()
         eps, he, mag = cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_magnitude
+        hc_fn = K_OPT.hc_fast if self.opt_cuda_ops else K_.hc
         heads = cfg.engram_heads
         pend = None
         for li in range(cfg.num_hidden_layers):
@@ -1801,17 +2174,29 @@ class Hy4FlashEngine(Hy4FlashRef):
                     from engine.models.hy4_flash.table import decode_rows
                     er = decode_rows(jp["e_d"][k, :Rp * heads], jp["ehead"][:Rp * heads], self._ebias[li], t.K,
                                      t.codebook(self.device), t.dim).to(self.dtype).view(Rp, heads, -1)
-                h = (h + self.engram_r(h, er, li, live, lin=self._rows_mm)).contiguous()
-            x, post, h = K_.hc(h, pend, *self._hcw(pre + "hc_attn_layer.hc_pre."), self.w(pre + "input_layernorm.weight"), eps, he, mag)
+                if self.opt_engram_decode:
+                    h = self._engram_add_fused(h, er, li, live)
+                else:
+                    h = (h + self.engram_r(h, er, li, live, lin=self._rows_mm)).contiguous()
+            x, post, h = hc_fn(h, pend, *self._hcw(pre + "hc_attn_layer.hc_pre."), self.w(pre + "input_layernorm.weight"), eps, he, mag)
             y = self._attention_m(x, li, st0, select, gc, c)
-            x, post, h = K_.hc(h, (y, post), *self._hcw(pre + "hc_mlp_layer.hc_pre."), self.w(pre + "post_attention_layernorm.weight"), eps, he, mag)
+            x, post, h = hc_fn(h, (y, post), *self._hcw(pre + "hc_mlp_layer.hc_pre."), self.w(pre + "post_attention_layernorm.weight"), eps, he, mag)
             pend = (self.mlp_fused(x, li), post)
-        n = K_.hc(h, pend, self.w("hc_head.hc_head_fn"), self.w("hc_head.hc_head_base"), self.w("hc_head.hc_head_scale"),
+        n = hc_fn(h, pend, self.w("hc_head.hc_head_fn"), self.w("hc_head.hc_head_base"), self.w("hc_head.hc_head_scale"),
                   self.w("norm.weight"), eps, he, mag, head=True)[0]
-        lg = self.head_rows(n)
         jp["hidden"][:Rp].copy_(n)
-        jp["logits"][:Rp].copy_(lg)
-        jp["next"][:Rp].copy_(lg.argmax(dim=-1))
+        w_lm = self.w("lm_head.weight")
+        if (self.kernels and hasattr(w_lm, "bf16_cached") and w_lm.out_fp32
+                and w_lm.N == cfg.vocab_size and id(w_lm) not in self.cuts):
+            self._dense_block(n.contiguous(), w_lm, out=jp["logits"][:Rp])
+            lg = jp["logits"][:Rp]
+        else:
+            lg = self.head_rows(n)
+            jp["logits"][:Rp].copy_(lg)
+        if self._zmat_avail and lg.dtype == torch.float32 and lg.stride(1) == 1 and lg.stride(0) % 4 == 0:
+            NV.argmax_fp32(lg, jp["next"][:Rp])
+        else:
+            jp["next"][:Rp].copy_(lg.argmax(dim=-1))
 
     def _capture_multi(self, Rp: int, select: bool, st0: Hy4EngState, gcap: int):
         """The joint pass of Rp rows as a CUDA graph on its own stream and the joint graphs' one pool (two runs first:

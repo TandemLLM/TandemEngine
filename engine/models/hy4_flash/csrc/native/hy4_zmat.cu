@@ -814,3 +814,997 @@ void hy4_idx_logits_decode(torch::Tensor qi, torch::Tensor gk_or_ptrs, torch::Te
         }
     }
 }
+
+// ------------------------------------------------------------------- Wide multi-row EXL3 dense (MT=1/2/3, WARPS=4/8, WN=4, physical folding)
+// Decodes each 16x16 trellis tile ONCE across up to 16*MT rows with physical cluster folding:
+// logical (S, W=4) with even S >= 2 folds to physical (S_phys=S/2, W_phys=8) (identical S*W contiguous K-slices
+// reduced strictly left-to-right -> 0-bit diff vs `FK.dense` & `dense_rows_kernel`).
+// For (S_phys=1, W_phys=4, MT>=2), WN=4 x WK=4 (16 warps, NTW=2) cuts acc regs 4x (192->48) for 16 warps/SM & high wave util.
+template <int KB, int ST, int WARPS, int MT>
+__global__ void __launch_bounds__(32 * WARPS) hy4_dense_rows_wide_kernel(const __half* __restrict__ XH,
+        const uint32_t* __restrict__ T, int ldt, const __half* __restrict__ SVH,
+        void* __restrict__ Yv, int ldy, int M, int Kin, int N, int b1, int b2, int S, bool of32) {
+    extern __shared__ uint32_t smem[];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int g = lane >> 2, t = lane & 3;
+    constexpr int MSTEP = 16 * MT;
+    const int MG = (M + MSTEP - 1) / MSTEP;
+    const int rank = blockIdx.x % S, t2 = blockIdx.x / S;
+    const int grp = t2 % MG, cb = t2 / MG;
+    const int member = (cb >= b1) + (cb >= b2);
+    const int KT = Kin / 16, per_r = KT / S;
+    const int ka = rank * per_r, kb = ka + per_r;
+    const int r_base = grp * MSTEP;
+    const int Rtot = min(MSTEP, M - r_base);
+    RowGemm<KB, ST, WARPS> rg(T, ldt, cb, ka, kb, smem);
+    rg.issue_first();
+    pdl_wait();
+    pdl_trigger();
+    const uint32_t* xh_u32 = reinterpret_cast<const uint32_t*>(XH + ((size_t)member * M + r_base) * Kin);
+    const size_t xh_rs = (size_t)(Kin >> 1);
+    int d35_i0 = 0, d35_i1 = 0, d35_i2 = 0, d35_o0 = 0;
+    if constexpr (KB == 35) hy4_dq35_init(lane, d35_i0, d35_i1, d35_i2, d35_o0);
+    bool lo[MT], hi[MT];
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+        lo[mt] = (mt * 16 + g) < Rtot;
+        hi[mt] = (mt * 16 + g + 8) < Rtot;
+    }
+    float acc[MT][8][2][4];
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+#pragma unroll
+            for (int h = 0; h < 2; ++h)
+#pragma unroll
+                for (int c = 0; c < 4; ++c) acc[mt][j][h][c] = 0.f;
+    for (int kt = rg.k0; kt < rg.k1; ++kt) {
+        const int i = kt - rg.k0;
+        const size_t koff = (size_t)kt * 8 + t;
+        uint32_t a0[MT], a1[MT], a2[MT], a3[MT];
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+            const size_t rlo = (size_t)(mt * 16 + g) * xh_rs + koff;
+            const size_t rhi = (size_t)(mt * 16 + g + 8) * xh_rs + koff;
+            a0[mt] = lo[mt] ? __ldg(xh_u32 + rlo) : 0u;
+            a1[mt] = hi[mt] ? __ldg(xh_u32 + rhi) : 0u;
+            a2[mt] = lo[mt] ? __ldg(xh_u32 + rlo + 4) : 0u;
+            a3[mt] = hi[mt] ? __ldg(xh_u32 + rhi + 4) : 0u;
+        }
+        rg.issue(kt + ST - 1, (i + ST - 1) % ST);
+        cp_wait<ST - 1>();
+        __syncwarp();
+        const uint32_t* buf = rg.stage + (i % ST) * rg.SW;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            FragB f0, f1;
+            if constexpr (KB == 35) dq8_frac35_fast(buf + j * rg.TW, d35_i0, d35_i1, d35_i2, d35_o0, f0, f1);
+            else dq_tile<KB>(buf + j * rg.TW, lane * 8, f0, f1);
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+                mma(acc[mt][j][0], a0[mt], a1[mt], a2[mt], a3[mt], f0.r[0], f0.r[1]);
+                mma(acc[mt][j][1], a0[mt], a1[mt], a2[mt], a3[mt], f1.r[0], f1.r[1]);
+            }
+        }
+        __syncwarp();
+    }
+    cp_wait<0>();
+    __syncthreads();
+    float* red = reinterpret_cast<float*>(smem);
+    cg::cluster_group cluster = cg::this_cluster();
+    const int c = 4 * lane, n = cb * 128 + 4 * lane;
+    const uint2 sv = *reinterpret_cast<const uint2*>(SVH + n);
+    const __half2 s01 = *reinterpret_cast<const __half2*>(&sv.x), s23 = *reinterpret_cast<const __half2*>(&sv.y);
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+        const int r0 = r_base + mt * 16;
+        const int R = min(16, M - r0);
+        if (R > 0) {
+            if (mt > 0) {
+                if (S > 1) cluster.sync();
+                else __syncthreads();
+            }
+            const bool mlo = g < R, mhi = g + 8 < R;
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int col = j * 16 + h * 8 + 2 * t;
+                    if (mlo) {
+                        red[((size_t)warp * R + g) * 128 + col] = acc[mt][j][h][0];
+                        red[((size_t)warp * R + g) * 128 + col + 1] = acc[mt][j][h][1];
+                    }
+                    if (mhi) {
+                        red[((size_t)warp * R + g + 8) * 128 + col] = acc[mt][j][h][2];
+                        red[((size_t)warp * R + g + 8) * 128 + col + 1] = acc[mt][j][h][3];
+                    }
+                }
+            __syncthreads();
+            if (S > 1) cluster.sync();
+            for (int r = rank * WARPS + warp; r < R; r += S * WARPS) {
+                float v0 = 0.f, v1 = 0.f, v2 = 0.f, v3 = 0.f;
+                for (int q = 0; q < S; ++q) {
+                    const float* rr = S == 1 ? red : cluster.map_shared_rank(red, q);
+                    float4 p[WARPS];
+#pragma unroll
+                    for (int w = 0; w < WARPS; ++w) p[w] = *reinterpret_cast<const float4*>(rr + ((size_t)w * R + r) * 128 + c);
+#pragma unroll
+                    for (int w = 0; w < WARPS; ++w) {
+                        if (q == 0 && w == 0) { v0 = p[w].x; v1 = p[w].y; v2 = p[w].z; v3 = p[w].w; }
+                        else { v0 += p[w].x; v1 += p[w].y; v2 += p[w].z; v3 += p[w].w; }
+                    }
+                }
+                wht128(v0, v1, v2, v3, lane);
+                v0 = v0 * RSQRT128 * __low2float(s01);  v1 = v1 * RSQRT128 * __high2float(s01);
+                v2 = v2 * RSQRT128 * __low2float(s23);  v3 = v3 * RSQRT128 * __high2float(s23);
+                const size_t m = (size_t)(r0 + r);
+                if (of32) {
+                    *reinterpret_cast<float4*>(reinterpret_cast<float*>(Yv) + m * ldy + n) = make_float4(v0, v1, v2, v3);
+                } else {
+                    __nv_bfloat162 o01 = __floats2bfloat162_rn(v0, v1), o23 = __floats2bfloat162_rn(v2, v3);
+                    uint2 o; o.x = *reinterpret_cast<uint32_t*>(&o01); o.y = *reinterpret_cast<uint32_t*>(&o23);
+                    *reinterpret_cast<uint2*>(reinterpret_cast<__nv_bfloat16*>(Yv) + m * ldy + n) = o;
+                }
+            }
+        }
+    }
+    if (S > 1) cluster.sync();
+}
+
+// WN=4 x WK=4 (16 warps = 512 threads, NTW=2 tiles/warp) for S_phys=1, W_phys=4, MT=2/3:
+// cuts accumulator regs 4x (192->48) for 16 warps/SM, zero spills, and 1-CTA/SM wave efficiency (97.9% on win_attn).
+template <int KB, int ST, int MT>
+__global__ void __launch_bounds__(512) hy4_dense_rows_wide_wn4_kernel(const __half* __restrict__ XH,
+        const uint32_t* __restrict__ T, int ldt, const __half* __restrict__ SVH,
+        void* __restrict__ Yv, int ldy, int M, int Kin, int N, int b1, int b2, bool of32) {
+    extern __shared__ uint32_t smem[];
+    constexpr int TW = tile_u32(KB), SW = 2 * TW;
+    constexpr int MSTEP = 16 * MT;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int wn = warp >> 2, wk = warp & 3;
+    const int g = lane >> 2, t = lane & 3;
+    const int MG = (M + MSTEP - 1) / MSTEP;
+    const int grp = (int)blockIdx.x % MG, cb = (int)blockIdx.x / MG;
+    const int member = (cb >= b1) + (cb >= b2);
+    const int KT = Kin / 16, per_w = KT / 4;
+    const int k0 = wk * per_w, k1 = k0 + per_w;
+    const int nt0 = cb * 8 + wn * 2;
+    const int r_base = grp * MSTEP;
+    const int Rtot = min(MSTEP, M - r_base);
+    uint32_t* stage = smem + (size_t)warp * ST * SW;
+    auto issue = [&](int kt, int buf) {
+        if (kt < k1) {
+            const uint4* src = reinterpret_cast<const uint4*>(T + ((size_t)kt * ldt + nt0) * TW);
+            uint4* dst = reinterpret_cast<uint4*>(stage + buf * SW);
+            if (lane < SW / 4) cp_async16(dst + lane, src + lane);
+        }
+        cp_commit();
+    };
+#pragma unroll
+    for (int s = 0; s < ST - 1; ++s) issue(k0 + s, s);
+    pdl_wait();
+    pdl_trigger();
+    const uint32_t* xh_u32 = reinterpret_cast<const uint32_t*>(XH + ((size_t)member * M + r_base) * Kin);
+    const size_t xh_rs = (size_t)(Kin >> 1);
+    int d35_i0 = 0, d35_i1 = 0, d35_i2 = 0, d35_o0 = 0;
+    if constexpr (KB == 35) hy4_dq35_init(lane, d35_i0, d35_i1, d35_i2, d35_o0);
+    bool lo[MT], hi[MT];
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+        lo[mt] = (mt * 16 + g) < Rtot;
+        hi[mt] = (mt * 16 + g + 8) < Rtot;
+    }
+    float acc[MT][2][2][4];
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+#pragma unroll
+            for (int h = 0; h < 2; ++h)
+#pragma unroll
+                for (int c = 0; c < 4; ++c) acc[mt][j][h][c] = 0.f;
+    for (int kt = k0; kt < k1; ++kt) {
+        const int i = kt - k0;
+        const size_t koff = (size_t)kt * 8 + t;
+        uint32_t a0[MT], a1[MT], a2[MT], a3[MT];
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+            const size_t rlo = (size_t)(mt * 16 + g) * xh_rs + koff;
+            const size_t rhi = (size_t)(mt * 16 + g + 8) * xh_rs + koff;
+            a0[mt] = lo[mt] ? __ldg(xh_u32 + rlo) : 0u;
+            a1[mt] = hi[mt] ? __ldg(xh_u32 + rhi) : 0u;
+            a2[mt] = lo[mt] ? __ldg(xh_u32 + rlo + 4) : 0u;
+            a3[mt] = hi[mt] ? __ldg(xh_u32 + rhi + 4) : 0u;
+        }
+        issue(kt + ST - 1, (i + ST - 1) % ST);
+        cp_wait<ST - 1>();
+        __syncwarp();
+        const uint32_t* buf = stage + (i % ST) * SW;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            FragB f0, f1;
+            if constexpr (KB == 35) dq8_frac35_fast(buf + j * TW, d35_i0, d35_i1, d35_i2, d35_o0, f0, f1);
+            else dq_tile<KB>(buf + j * TW, lane * 8, f0, f1);
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+                mma(acc[mt][j][0], a0[mt], a1[mt], a2[mt], a3[mt], f0.r[0], f0.r[1]);
+                mma(acc[mt][j][1], a0[mt], a1[mt], a2[mt], a3[mt], f1.r[0], f1.r[1]);
+            }
+        }
+        __syncwarp();
+    }
+    cp_wait<0>();
+    __syncthreads();
+    float* red = reinterpret_cast<float*>(smem);
+    const int c = 4 * lane, n = cb * 128 + 4 * lane;
+    const uint2 sv = *reinterpret_cast<const uint2*>(SVH + n);
+    const __half2 s01 = *reinterpret_cast<const __half2*>(&sv.x), s23 = *reinterpret_cast<const __half2*>(&sv.y);
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+        const int r0 = r_base + mt * 16;
+        const int R = min(16, M - r0);
+        if (R > 0) {
+            if (mt > 0) __syncthreads();
+            const bool mlo = g < R, mhi = g + 8 < R;
+#pragma unroll
+            for (int j = 0; j < 2; ++j)
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int col = wn * 32 + j * 16 + h * 8 + 2 * t;
+                    if (mlo) {
+                        red[((size_t)wk * R + g) * 128 + col] = acc[mt][j][h][0];
+                        red[((size_t)wk * R + g) * 128 + col + 1] = acc[mt][j][h][1];
+                    }
+                    if (mhi) {
+                        red[((size_t)wk * R + g + 8) * 128 + col] = acc[mt][j][h][2];
+                        red[((size_t)wk * R + g + 8) * 128 + col + 1] = acc[mt][j][h][3];
+                    }
+                }
+            __syncthreads();
+            if (warp < R) {
+                const int r = warp;
+                const float4 p0 = *reinterpret_cast<const float4*>(red + ((size_t)0 * R + r) * 128 + c);
+                const float4 p1 = *reinterpret_cast<const float4*>(red + ((size_t)1 * R + r) * 128 + c);
+                const float4 p2 = *reinterpret_cast<const float4*>(red + ((size_t)2 * R + r) * 128 + c);
+                const float4 p3 = *reinterpret_cast<const float4*>(red + ((size_t)3 * R + r) * 128 + c);
+                float v0 = ((p0.x + p1.x) + p2.x) + p3.x;
+                float v1 = ((p0.y + p1.y) + p2.y) + p3.y;
+                float v2 = ((p0.z + p1.z) + p2.z) + p3.z;
+                float v3 = ((p0.w + p1.w) + p2.w) + p3.w;
+                wht128(v0, v1, v2, v3, lane);
+                v0 = v0 * RSQRT128 * __low2float(s01);  v1 = v1 * RSQRT128 * __high2float(s01);
+                v2 = v2 * RSQRT128 * __low2float(s23);  v3 = v3 * RSQRT128 * __high2float(s23);
+                const size_t m = (size_t)(r0 + r);
+                if (of32) {
+                    *reinterpret_cast<float4*>(reinterpret_cast<float*>(Yv) + m * ldy + n) = make_float4(v0, v1, v2, v3);
+                } else {
+                    __nv_bfloat162 o01 = __floats2bfloat162_rn(v0, v1), o23 = __floats2bfloat162_rn(v2, v3);
+                    uint2 o; o.x = *reinterpret_cast<uint32_t*>(&o01); o.y = *reinterpret_cast<uint32_t*>(&o23);
+                    *reinterpret_cast<uint2*>(reinterpret_cast<__nv_bfloat16*>(Yv) + m * ldy + n) = o;
+                }
+            }
+        }
+    }
+}
+
+// M=1 fused rot_in + physical cluster folding + dq8_frac35_fast (exact 0-bit diff with `dense_body`).
+template <int KB, int ST, int WARPS>
+__global__ void __launch_bounds__(32 * WARPS) hy4_dense_m1_folded_kernel(const __nv_bfloat16* __restrict__ X, int ldx,
+        const uint32_t* __restrict__ T, int ldt, const __half* __restrict__ SUH, const __half* __restrict__ SVH,
+        void* __restrict__ Yv, int ldy, int Kin, int N, int b1, int b2, int S, bool of32) {
+    extern __shared__ uint32_t smem[];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int g = lane >> 2, t = lane & 3;
+    const int rank = blockIdx.x % S, cb = blockIdx.x / S;
+    const int member = (cb >= b1) + (cb >= b2);
+    const int KT = Kin / 16, per_r = KT / S;
+    const int ka = rank * per_r, kb = ka + per_r;
+    __half* xh = reinterpret_cast<__half*>(smem);
+    float* red = reinterpret_cast<float*>(smem + per_r * 8);
+    RowGemm<KB, ST, WARPS> rg(T, ldt, cb, ka, kb, smem + per_r * 8 + WARPS * 128);
+    rg.issue_first();
+    pdl_wait();
+    pdl_trigger();
+    const __half* suh = SUH + (size_t)member * Kin;
+    for (int blk = ka / 8 + warp; blk < kb / 8; blk += WARPS) {
+        const int k = blk * 128 + 4 * lane;
+        const uint2 xr = *reinterpret_cast<const uint2*>(X + k);
+        const uint2 sr = *reinterpret_cast<const uint2*>(suh + k);
+        float v0 = __uint_as_float(xr.x << 16), v1 = __uint_as_float(xr.x & 0xffff0000u);
+        float v2 = __uint_as_float(xr.y << 16), v3 = __uint_as_float(xr.y & 0xffff0000u);
+        const __half2 s01 = *reinterpret_cast<const __half2*>(&sr.x), s23 = *reinterpret_cast<const __half2*>(&sr.y);
+        v0 *= __low2float(s01); v1 *= __high2float(s01); v2 *= __low2float(s23); v3 *= __high2float(s23);
+        wht128(v0, v1, v2, v3, lane);
+        __half2 o01 = __floats2half2_rn(v0 * RSQRT128, v1 * RSQRT128);
+        __half2 o23 = __floats2half2_rn(v2 * RSQRT128, v3 * RSQRT128);
+        uint2 o; o.x = *reinterpret_cast<uint32_t*>(&o01); o.y = *reinterpret_cast<uint32_t*>(&o23);
+        *reinterpret_cast<uint2*>(xh + (k - ka * 16)) = o;
+    }
+    __syncthreads();
+    int d35_i0 = 0, d35_i1 = 0, d35_i2 = 0, d35_o0 = 0;
+    if constexpr (KB == 35) hy4_dq35_init(lane, d35_i0, d35_i1, d35_i2, d35_o0);
+    float acc[8][2][4];
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+#pragma unroll
+        for (int h = 0; h < 2; ++h)
+#pragma unroll
+            for (int c = 0; c < 4; ++c) acc[j][h][c] = 0.f;
+    const __half* xh_base = xh - ka * 16;
+    for (int kt = rg.k0; kt < rg.k1; ++kt) {
+        const int i = kt - rg.k0;
+        rg.issue(kt + ST - 1, (i + ST - 1) % ST);
+        cp_wait<ST - 1>();
+        __syncwarp();
+        const uint32_t* buf = rg.stage + (i % ST) * rg.SW;
+        const uint32_t* xw = reinterpret_cast<const uint32_t*>(xh_base + kt * 16);
+        const uint32_t a0 = g == 0 ? xw[t] : 0u, a2 = g == 0 ? xw[t + 4] : 0u;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            FragB f0, f1;
+            if constexpr (KB == 35) dq8_frac35_fast(buf + j * rg.TW, d35_i0, d35_i1, d35_i2, d35_o0, f0, f1);
+            else dq_tile<KB>(buf + j * rg.TW, lane * 8, f0, f1);
+            mma(acc[j][0], a0, 0u, a2, 0u, f0.r[0], f0.r[1]);
+            mma(acc[j][1], a0, 0u, a2, 0u, f1.r[0], f1.r[1]);
+        }
+        __syncwarp();
+    }
+    cp_wait<0>();
+    if (g == 0) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int col = j * 16 + h * 8 + 2 * t;
+                red[warp * 128 + col] = acc[j][h][0];
+                red[warp * 128 + col + 1] = acc[j][h][1];
+            }
+    }
+    __syncthreads();
+    float v0 = 0.f, v1 = 0.f, v2 = 0.f, v3 = 0.f;
+    if (S > 1) {
+        cg::cluster_group cluster = cg::this_cluster();
+        cluster.sync();
+        if (rank == 0 && warp == 0) {
+            const int c = 4 * lane;
+            for (int r = 0; r < S; ++r) {
+                const float* rr = r == 0 ? red : cluster.map_shared_rank(red, r);
+#pragma unroll
+                for (int w = 0; w < WARPS; ++w) {
+                    if (r == 0 && w == 0) { v0 = rr[c]; v1 = rr[c + 1]; v2 = rr[c + 2]; v3 = rr[c + 3]; }
+                    else { v0 += rr[w * 128 + c]; v1 += rr[w * 128 + c + 1]; v2 += rr[w * 128 + c + 2]; v3 += rr[w * 128 + c + 3]; }
+                }
+            }
+            wht128(v0, v1, v2, v3, lane);
+        }
+        cluster.sync();
+        if (rank != 0) return;
+    } else if (warp == 0) {
+        red_rot<WARPS>(red, lane, v0, v1, v2, v3);
+    }
+    if (warp == 0) {
+        const int n = cb * 128 + 4 * lane;
+        const uint2 sv = *reinterpret_cast<const uint2*>(SVH + n);
+        const __half2 s01 = *reinterpret_cast<const __half2*>(&sv.x), s23 = *reinterpret_cast<const __half2*>(&sv.y);
+        v0 = v0 * RSQRT128 * __low2float(s01);  v1 = v1 * RSQRT128 * __high2float(s01);
+        v2 = v2 * RSQRT128 * __low2float(s23);  v3 = v3 * RSQRT128 * __high2float(s23);
+        if (of32) {
+            *reinterpret_cast<float4*>(reinterpret_cast<float*>(Yv) + n) = make_float4(v0, v1, v2, v3);
+        } else {
+            __nv_bfloat162 o01 = __floats2bfloat162_rn(v0, v1), o23 = __floats2bfloat162_rn(v2, v3);
+            uint2 o; o.x = *reinterpret_cast<uint32_t*>(&o01); o.y = *reinterpret_cast<uint32_t*>(&o23);
+            *reinterpret_cast<uint2*>(reinterpret_cast<__nv_bfloat16*>(Yv) + n) = o;
+        }
+    }
+}
+
+template <int KB, int ST, int WARPS, int MT>
+static void hy4_dense_rows_wide_launch(const torch::Tensor& xh, const torch::Tensor& t, const torch::Tensor& svh,
+                                       torch::Tensor& y, int M, int Kin, int N, int b1, int b2, int S, bool of32,
+                                       cudaStream_t st) {
+    constexpr int SW = 8 * tile_u32(KB);
+    constexpr int MSTEP = 16 * MT;
+    const size_t smem = std::max((size_t)WARPS * ST * SW * 4, (size_t)WARPS * std::min(16, M) * 128 * 4);
+    auto kern = hy4_dense_rows_wide_kernel<KB, ST, WARPS, MT>;
+    static bool attr = false;
+    if (!attr) {
+        cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024);
+        cudaFuncSetAttribute(kern, cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
+        attr = true;
+    }
+    const int MG = (M + MSTEP - 1) / MSTEP;
+    launch_cluster(kern, dim3((N / 128) * MG * S), dim3(32 * WARPS), smem, S, st,
+        (const __half*)xh.data_ptr(), (const uint32_t*)t.data_ptr(), (int)(t.stride(0) / t.stride(1)),
+        (const __half*)svh.data_ptr(), (void*)y.data_ptr(), (int)y.stride(0), M, Kin, N, b1, b2, S, of32);
+}
+
+template <int KB, int ST, int MT>
+static void hy4_dense_rows_wide_wn4_launch(const torch::Tensor& xh, const torch::Tensor& t, const torch::Tensor& svh,
+                                           torch::Tensor& y, int M, int Kin, int N, int b1, int b2, bool of32,
+                                           cudaStream_t st) {
+    constexpr int SW = 2 * tile_u32(KB);
+    constexpr int MSTEP = 16 * MT;
+    const size_t smem = std::max((size_t)16 * ST * SW * 4, (size_t)4 * std::min(16, M) * 128 * 4);
+    auto kern = hy4_dense_rows_wide_wn4_kernel<KB, ST, MT>;
+    static bool attr = false;
+    if (!attr) {
+        cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024);
+        attr = true;
+    }
+    const int MG = (M + MSTEP - 1) / MSTEP;
+    launch(kern, dim3((N / 128) * MG), dim3(512), smem, st,
+        (const __half*)xh.data_ptr(), (const uint32_t*)t.data_ptr(), (int)(t.stride(0) / t.stride(1)),
+        (const __half*)svh.data_ptr(), (void*)y.data_ptr(), (int)y.stride(0), M, Kin, N, b1, b2, of32);
+}
+
+template <int KB>
+static void hy4_dense_wide_dispatch(const torch::Tensor& xh, const torch::Tensor& t, const torch::Tensor& svh,
+                                    torch::Tensor& y, int M, int Kin, int N, int b1, int b2,
+                                    int S_phys, int W_phys, int mt, bool of32, cudaStream_t st) {
+    if (S_phys == 1 && W_phys == 4 && mt >= 2) {
+        if (mt == 3) hy4_dense_rows_wide_wn4_launch<KB, 3, 3>(xh, t, svh, y, M, Kin, N, b1, b2, of32, st);
+        else hy4_dense_rows_wide_wn4_launch<KB, 3, 2>(xh, t, svh, y, M, Kin, N, b1, b2, of32, st);
+        return;
+    }
+    if (W_phys == 8) {
+        if (mt == 3) hy4_dense_rows_wide_launch<KB, 3, 8, 3>(xh, t, svh, y, M, Kin, N, b1, b2, S_phys, of32, st);
+        else if (mt == 2) hy4_dense_rows_wide_launch<KB, 3, 8, 2>(xh, t, svh, y, M, Kin, N, b1, b2, S_phys, of32, st);
+        else hy4_dense_rows_wide_launch<KB, 3, 8, 1>(xh, t, svh, y, M, Kin, N, b1, b2, S_phys, of32, st);
+    } else {
+        if (mt == 3) hy4_dense_rows_wide_launch<KB, 3, 4, 3>(xh, t, svh, y, M, Kin, N, b1, b2, S_phys, of32, st);
+        else if (mt == 2) hy4_dense_rows_wide_launch<KB, 3, 4, 2>(xh, t, svh, y, M, Kin, N, b1, b2, S_phys, of32, st);
+        else hy4_dense_rows_wide_launch<KB, 3, 4, 1>(xh, t, svh, y, M, Kin, N, b1, b2, S_phys, of32, st);
+    }
+}
+
+template <int KB>
+static bool hy4_dense_m1_folded_launch(const torch::Tensor& x, const torch::Tensor& t, const torch::Tensor& suh,
+                                       const torch::Tensor& svh, torch::Tensor& y, int Kin, int N,
+                                       int b1, int b2, int S_phys, int W_phys, bool of32, cudaStream_t st) {
+    constexpr int SW = 8 * tile_u32(KB);
+    const int per_r = (Kin / 16) / S_phys;
+    const size_t smem = (size_t)(per_r * 8 + W_phys * 128 + W_phys * 3 * SW) * 4;
+    if (smem > 96 * 1024) return false;
+    if (W_phys == 8) {
+        auto kern = hy4_dense_m1_folded_kernel<KB, 3, 8>;
+        static bool attr8 = false;
+        if (!attr8) {
+            cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024);
+            cudaFuncSetAttribute(kern, cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
+            attr8 = true;
+        }
+        launch_cluster(kern, dim3((N / 128) * S_phys), dim3(256), smem, S_phys, st,
+            (const __nv_bfloat16*)x.data_ptr(), (int)x.stride(0), (const uint32_t*)t.data_ptr(),
+            (int)(t.stride(0) / t.stride(1)), (const __half*)suh.data_ptr(), (const __half*)svh.data_ptr(),
+            (void*)y.data_ptr(), (int)y.stride(0), Kin, N, b1, b2, S_phys, of32);
+    } else {
+        auto kern = hy4_dense_m1_folded_kernel<KB, 3, 4>;
+        static bool attr4 = false;
+        if (!attr4) {
+            cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024);
+            cudaFuncSetAttribute(kern, cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
+            attr4 = true;
+        }
+        launch_cluster(kern, dim3((N / 128) * S_phys), dim3(128), smem, S_phys, st,
+            (const __nv_bfloat16*)x.data_ptr(), (int)x.stride(0), (const uint32_t*)t.data_ptr(),
+            (int)(t.stride(0) / t.stride(1)), (const __half*)suh.data_ptr(), (const __half*)svh.data_ptr(),
+            (void*)y.data_ptr(), (int)y.stride(0), Kin, N, b1, b2, S_phys, of32);
+    }
+    return true;
+}
+
+static void hy4_dense_wide_switch(int kb, const torch::Tensor& xh, const torch::Tensor& t, const torch::Tensor& svh,
+                                  torch::Tensor& y, int M, int Kin, int N, int b1, int b2,
+                                  int S_phys, int W_phys, int mt, bool of32, cudaStream_t st) {
+    switch (kb) {
+        case 2: hy4_dense_wide_dispatch<2>(xh, t, svh, y, M, Kin, N, b1, b2, S_phys, W_phys, mt, of32, st); break;
+        case 3: hy4_dense_wide_dispatch<3>(xh, t, svh, y, M, Kin, N, b1, b2, S_phys, W_phys, mt, of32, st); break;
+        case 4: hy4_dense_wide_dispatch<4>(xh, t, svh, y, M, Kin, N, b1, b2, S_phys, W_phys, mt, of32, st); break;
+        case 5: hy4_dense_wide_dispatch<5>(xh, t, svh, y, M, Kin, N, b1, b2, S_phys, W_phys, mt, of32, st); break;
+        case 6: hy4_dense_wide_dispatch<6>(xh, t, svh, y, M, Kin, N, b1, b2, S_phys, W_phys, mt, of32, st); break;
+        case 7: hy4_dense_wide_dispatch<7>(xh, t, svh, y, M, Kin, N, b1, b2, S_phys, W_phys, mt, of32, st); break;
+        case 8: hy4_dense_wide_dispatch<8>(xh, t, svh, y, M, Kin, N, b1, b2, S_phys, W_phys, mt, of32, st); break;
+        case 15: hy4_dense_wide_dispatch<15>(xh, t, svh, y, M, Kin, N, b1, b2, S_phys, W_phys, mt, of32, st); break;
+        case 25: hy4_dense_wide_dispatch<25>(xh, t, svh, y, M, Kin, N, b1, b2, S_phys, W_phys, mt, of32, st); break;
+        case 35: hy4_dense_wide_dispatch<35>(xh, t, svh, y, M, Kin, N, b1, b2, S_phys, W_phys, mt, of32, st); break;
+        default: TORCH_CHECK(false, "hy4_dense_rows_wide: K 2..8, 1.5, 2.5, 3.5");
+    }
+}
+
+void hy4_dense_rows_wide(torch::Tensor x, torch::Tensor t, torch::Tensor suh, torch::Tensor svh, torch::Tensor xh,
+                         torch::Tensor y, int64_t b1, int64_t b2, int64_t S, int64_t warps, int64_t max_mt) {
+    const at::cuda::OptionalCUDAGuard guard(x.device());
+    cudaStream_t st = at::cuda::getCurrentCUDAStream().stream();
+    TORCH_CHECK(x.dtype() == torch::kBFloat16 && x.dim() == 2 && x.stride(1) == 1 && x.stride(0) % 4 == 0, "x bf16 [M, Kin]");
+    TORCH_CHECK(t.dtype() == torch::kInt16 && t.dim() == 3 && t.stride(2) == 1 && t.stride(1) == t.size(2), "trellis");
+    const int kb = t.size(2) % 16 ? 10 * (int)(t.size(2) / 16) + 5 : (int)(t.size(2) / 16);
+    const int M = x.size(0), Kin = x.size(1), N = t.size(1) * 16;
+    const int G = suh.dim() == 2 ? suh.size(0) : 1;
+    TORCH_CHECK(t.size(0) * 16 == Kin && N % 128 == 0 && Kin % 128 == 0, "shapes");
+    TORCH_CHECK(S >= 1 && S <= 8 && (Kin / 16) % (8 * S) == 0, "K slice");
+    TORCH_CHECK(suh.dtype() == torch::kHalf && suh.is_contiguous() && suh.size(-1) == Kin, "suh");
+    TORCH_CHECK(svh.dtype() == torch::kHalf && svh.numel() == N, "svh");
+    TORCH_CHECK(y.size(0) == M && y.size(1) == N && y.stride(1) == 1, "y");
+    TORCH_CHECK(M >= 1 && (warps == 4 || warps == 8), "M, warps");
+    const bool of32 = y.dtype() == torch::kFloat;
+    TORCH_CHECK(of32 || y.dtype() == torch::kBFloat16, "y bf16 or fp32");
+    int S_phys = (int)S, W_phys = (int)warps;
+    if (W_phys == 4 && S_phys >= 2 && (S_phys % 2 == 0)) {
+        S_phys /= 2;
+        W_phys = 8;
+    }
+    // M == 1 fused rot_in + physical cluster folding + dq8_frac35_fast (no dense_rot_kernel launch)
+    if (M == 1) {
+        bool ok = false;
+        switch (kb) {
+            case 2: ok = hy4_dense_m1_folded_launch<2>(x, t, suh, svh, y, Kin, N, (int)b1, (int)b2, S_phys, W_phys, of32, st); break;
+            case 3: ok = hy4_dense_m1_folded_launch<3>(x, t, suh, svh, y, Kin, N, (int)b1, (int)b2, S_phys, W_phys, of32, st); break;
+            case 4: ok = hy4_dense_m1_folded_launch<4>(x, t, suh, svh, y, Kin, N, (int)b1, (int)b2, S_phys, W_phys, of32, st); break;
+            case 5: ok = hy4_dense_m1_folded_launch<5>(x, t, suh, svh, y, Kin, N, (int)b1, (int)b2, S_phys, W_phys, of32, st); break;
+            case 6: ok = hy4_dense_m1_folded_launch<6>(x, t, suh, svh, y, Kin, N, (int)b1, (int)b2, S_phys, W_phys, of32, st); break;
+            case 7: ok = hy4_dense_m1_folded_launch<7>(x, t, suh, svh, y, Kin, N, (int)b1, (int)b2, S_phys, W_phys, of32, st); break;
+            case 8: ok = hy4_dense_m1_folded_launch<8>(x, t, suh, svh, y, Kin, N, (int)b1, (int)b2, S_phys, W_phys, of32, st); break;
+            case 15: ok = hy4_dense_m1_folded_launch<15>(x, t, suh, svh, y, Kin, N, (int)b1, (int)b2, S_phys, W_phys, of32, st); break;
+            case 25: ok = hy4_dense_m1_folded_launch<25>(x, t, suh, svh, y, Kin, N, (int)b1, (int)b2, S_phys, W_phys, of32, st); break;
+            case 35: ok = hy4_dense_m1_folded_launch<35>(x, t, suh, svh, y, Kin, N, (int)b1, (int)b2, S_phys, W_phys, of32, st); break;
+            default: ok = false; break;
+        }
+        if (ok) return;
+        if (xh.numel() < (int64_t)G * M * Kin) {
+            xh = torch::empty({G, M, Kin}, x.options().dtype(torch::kHalf));
+        }
+    }
+    TORCH_CHECK(xh.dtype() == torch::kHalf && xh.is_contiguous() && xh.numel() >= (int64_t)G * M * Kin, "xh");
+    launch(dense_rot_kernel, dim3((Kin + 511) / 512, M, G), dim3(128), 0, st, (const __nv_bfloat16*)x.data_ptr(),
+        (int)x.stride(0), (const __half*)suh.data_ptr(), (__half*)xh.data_ptr(), M, Kin);
+    const int mt = (max_mt >= 3 && M > 32 && (M <= 48 || M > 64)) ? 3 : ((max_mt >= 2 && M > 16) ? 2 : 1);
+    hy4_dense_wide_switch(kb, xh, t, svh, y, M, Kin, N, (int)b1, (int)b2, S_phys, W_phys, mt, of32, st);
+}
+
+void hy4_dense_rows_wide_xh(torch::Tensor xh, torch::Tensor t, torch::Tensor svh, torch::Tensor y,
+                            int64_t b1, int64_t b2, int64_t S, int64_t warps, int64_t max_mt) {
+    const at::cuda::OptionalCUDAGuard guard(xh.device());
+    cudaStream_t st = at::cuda::getCurrentCUDAStream().stream();
+    TORCH_CHECK(xh.dtype() == torch::kHalf && xh.is_contiguous() && xh.dim() == 3, "xh fp16 [G, M, Kin]");
+    TORCH_CHECK(t.dtype() == torch::kInt16 && t.dim() == 3 && t.stride(2) == 1 && t.stride(1) == t.size(2), "trellis");
+    const int kb = t.size(2) % 16 ? 10 * (int)(t.size(2) / 16) + 5 : (int)(t.size(2) / 16);
+    const int M = (int)xh.size(1), Kin = (int)xh.size(2), N = (int)t.size(1) * 16;
+    TORCH_CHECK(t.size(0) * 16 == Kin && N % 128 == 0 && Kin % 128 == 0, "shapes");
+    TORCH_CHECK(S >= 1 && S <= 8 && (Kin / 16) % (8 * S) == 0, "K slice");
+    TORCH_CHECK(svh.dtype() == torch::kHalf && svh.numel() == N, "svh");
+    TORCH_CHECK(y.size(0) == M && y.size(1) == N && y.stride(1) == 1, "y");
+    TORCH_CHECK(M >= 1 && (warps == 4 || warps == 8), "M, warps");
+    const bool of32 = y.dtype() == torch::kFloat;
+    TORCH_CHECK(of32 || y.dtype() == torch::kBFloat16, "y bf16 or fp32");
+    int S_phys = (int)S, W_phys = (int)warps;
+    if (W_phys == 4 && S_phys >= 2 && (S_phys % 2 == 0)) {
+        S_phys /= 2;
+        W_phys = 8;
+    }
+    const int mt = (max_mt >= 3 && M > 32 && (M <= 48 || M > 64)) ? 3 : ((max_mt >= 2 && M > 16) ? 2 : 1);
+    hy4_dense_wide_switch(kb, xh, t, svh, y, M, Kin, N, (int)b1, (int)b2, S_phys, W_phys, mt, of32, st);
+}
+
+// Fast 1-launch coalesced float4 argmax over [M, V] fp32 -> int64 [M] (lowest index on ties, 0-bit diff with torch.argmax).
+__global__ void __launch_bounds__(256) hy4_argmax_fp32_kernel(const float* __restrict__ X, int64_t ldx, int V,
+        int64_t* __restrict__ OUT) {
+    __shared__ float sv[8];
+    __shared__ int si[8];
+    const int m = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const float* row = X + (int64_t)m * ldx;
+    float bv = -INFINITY;
+    int bi = 0x7fffffff;
+    const int v4 = V >> 2;
+    const float4* row4 = reinterpret_cast<const float4*>(row);
+    for (int i = tid; i < v4; i += 256) {
+        const float4 f = row4[i];
+        const int base = i << 2;
+        if (f.x > bv || (f.x == bv && base < bi)) { bv = f.x; bi = base; }
+        if (f.y > bv || (f.y == bv && base + 1 < bi)) { bv = f.y; bi = base + 1; }
+        if (f.z > bv || (f.z == bv && base + 2 < bi)) { bv = f.z; bi = base + 2; }
+        if (f.w > bv || (f.w == bv && base + 3 < bi)) { bv = f.w; bi = base + 3; }
+    }
+    for (int c = (v4 << 2) + tid; c < V; c += 256) {
+        const float f = row[c];
+        if (f > bv || (f == bv && c < bi)) { bv = f; bi = c; }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if (lane == 0) { sv[warp] = bv; si[warp] = bi; }
+    __syncthreads();
+    if (warp == 0) {
+        bv = (lane < 8) ? sv[lane] : -INFINITY;
+        bi = (lane < 8) ? si[lane] : 0x7fffffff;
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) OUT[m] = (int64_t)bi;
+    }
+}
+
+void hy4_argmax_fp32(torch::Tensor x, torch::Tensor out) {
+    const at::cuda::OptionalCUDAGuard guard(x.device());
+    cudaStream_t st = at::cuda::getCurrentCUDAStream().stream();
+    TORCH_CHECK(x.dtype() == torch::kFloat && x.dim() == 2 && x.stride(1) == 1 && (x.data_ptr<float>() != nullptr), "x fp32 [M, V]");
+    TORCH_CHECK((x.stride(0) & 3) == 0 && (((uintptr_t)x.data_ptr()) & 15) == 0, "16B aligned rows");
+    TORCH_CHECK(out.dtype() == torch::kInt64 && out.is_contiguous() && out.numel() == x.size(0), "out int64 [M]");
+    const int M = (int)x.size(0), V = (int)x.size(1);
+    if (M == 0 || V == 0) return;
+    hy4_launch_plain(hy4_argmax_fp32_kernel, dim3(M), dim3(256), 0, st,
+        (const float*)x.data_ptr(), (int64_t)x.stride(0), V, (int64_t*)out.data_ptr());
+}
+
+// ------------------------------------------------------------------- Wave 2: Full Fused Decode Sparse Indexer Logits
+// Scores committed GK [0..gcap-1] (masked by g < gmax[m]) AND block-closed BGK [gcap..gcap+BG-1] (masked by bok[m, b])
+// in ONE launch -> logit_out [M, gcap + BG] fp32 ready for topk_stable (0-bit diff, eliminates 10 launches/layer).
+template <bool MULTI, bool V4>
+__global__ void __launch_bounds__(256) hy4_idx_logits_decode_full_kernel(
+        const __nv_bfloat16* __restrict__ QI,
+        const __nv_bfloat16* __restrict__ GK,
+        const int64_t* __restrict__ GPTRS,
+        const __nv_bfloat16* __restrict__ BGK,
+        const int64_t* __restrict__ CIDX,
+        const int64_t* __restrict__ GMAX,
+        const uint8_t* __restrict__ BOK,
+        const int64_t* __restrict__ LANE,
+        int64_t layer_off,
+        const float* __restrict__ WSC,
+        float* __restrict__ LOGIT_OUT,
+        int M, int gcap, int bg, int num_g_blk) {
+    constexpr int GK_STRIDE_U32 = 68;
+    constexpr int SC_STRIDE = 65;
+    extern __shared__ uint32_t smem[];
+    __shared__ int m_list[256];
+    __shared__ int n_rows_s;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int g = lane >> 2, t = lane & 3;
+    const int out_stride = gcap + bg;
+
+    const __nv_bfloat16* gk_base = nullptr;
+    int n_rows;
+    if constexpr (MULTI) {
+        const int lane_id = blockIdx.x;
+        if (tid == 0) {
+            int n = 0;
+            for (int m = 0; m < M; ++m) {
+                if ((int)LANE[m] == lane_id) m_list[n++] = m;
+            }
+            n_rows_s = n;
+        }
+        __syncthreads();
+        n_rows = n_rows_s;
+        if (n_rows == 0) return;
+        gk_base = reinterpret_cast<const __nv_bfloat16*>(GPTRS[lane_id]) + layer_off;
+    } else {
+        const int m_base = blockIdx.x * 8;
+        n_rows = min(8, M - m_base);
+        if (n_rows <= 0) return;
+        gk_base = GK;
+    }
+
+    if ((int)blockIdx.y == num_g_blk) {
+        // Tail block: per-row block-closed groups (bg <= 16)
+        uint32_t* w_bgk = smem + warp * (16 * GK_STRIDE_U32);  // 8 * 16 * 68 * 4 = 34,816 B
+        for (int r0 = 0; r0 < n_rows; r0 += 8) {
+            const bool active = (r0 + warp < n_rows);
+            if (active) {
+                const int m = MULTI ? m_list[r0 + warp] : (blockIdx.x * 8 + warp);
+                for (int b = 0; b < 16; ++b) {
+                    if (b < bg) {
+                        const int64_t ridx = CIDX[(int64_t)m * bg + b];
+                        const uint4* src = reinterpret_cast<const uint4*>(BGK + ridx * 128);
+                        if (lane < 16) reinterpret_cast<uint4*>(w_bgk + b * GK_STRIDE_U32)[lane] = src[lane];
+                    } else if (lane < 16) {
+                        reinterpret_cast<uint4*>(w_bgk + b * GK_STRIDE_U32)[lane] = make_uint4(0, 0, 0, 0);
+                    }
+                }
+                __syncwarp();
+                float acc[2][4];
+                acc[0][0] = acc[0][1] = acc[0][2] = acc[0][3] = 0.f;
+                acc[1][0] = acc[1][1] = acc[1][2] = acc[1][3] = 0.f;
+                const __nv_bfloat16* qi_lo0 = QI + (int64_t)m * 2048 + (int64_t)g * 128;
+                const __nv_bfloat16* qi_hi0 = QI + (int64_t)m * 2048 + (int64_t)(g + 8) * 128;
+#pragma unroll
+                for (int kt = 0; kt < 8; ++kt) {
+                    const int kin = kt * 16;
+                    const uint32_t* alo = reinterpret_cast<const uint32_t*>(qi_lo0 + kin);
+                    const uint32_t* ahi = reinterpret_cast<const uint32_t*>(qi_hi0 + kin);
+                    const uint32_t a0 = alo[t], a1 = ahi[t], a2 = alo[t + 4], a3 = ahi[t + 4];
+                    const int k_u32 = kin >> 1;
+#pragma unroll
+                    for (int jn = 0; jn < 2; ++jn) {
+                        const uint32_t* bk_p = w_bgk + (jn * 8 + g) * GK_STRIDE_U32 + k_u32;
+                        zm_mma_bf16(acc[jn], a0, a1, a2, a3, bk_p[t], bk_p[t + 4]);
+                    }
+                }
+                __syncwarp();
+                float* sc_b = reinterpret_cast<float*>(w_bgk);  // 16 * 17 floats << 16 * 68 floats
+#pragma unroll
+                for (int jn = 0; jn < 2; ++jn) {
+                    sc_b[g * 17 + jn * 8 + 2 * t] = acc[jn][0];
+                    sc_b[g * 17 + jn * 8 + 2 * t + 1] = acc[jn][1];
+                    sc_b[(g + 8) * 17 + jn * 8 + 2 * t] = acc[jn][2];
+                    sc_b[(g + 8) * 17 + jn * 8 + 2 * t + 1] = acc[jn][3];
+                }
+                __syncwarp();
+                float w[16];
+                const float* wp = WSC + (int64_t)m * 16;
+#pragma unroll
+                for (int h = 0; h < 16; ++h) w[h] = wp[h];
+                float* out_row = LOGIT_OUT + (int64_t)m * out_stride;
+                if (lane < bg) {
+                    const float v = idx_wsum_relu16<V4>(sc_b + lane, 17, w);
+                    out_row[gcap + lane] = (BOK[(int64_t)m * bg + lane] != 0) ? v : -INFINITY;
+                }
+            }
+        }
+        return;
+    }
+
+    const int j0 = blockIdx.y * 64;
+    uint32_t* gk_smem = smem;
+
+    for (int r0 = 0; r0 < n_rows; r0 += 8) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int idx = tid + i * 256;
+            const int jj = idx >> 4;
+            const int qq = idx & 15;
+            uint4* dst = reinterpret_cast<uint4*>(gk_smem + jj * GK_STRIDE_U32) + qq;
+            if (j0 + jj < gcap) {
+                const uint4* src = reinterpret_cast<const uint4*>(gk_base + (int64_t)(j0 + jj) * 128) + qq;
+                *dst = *src;
+            } else {
+                *dst = make_uint4(0, 0, 0, 0);
+            }
+        }
+        __syncthreads();
+
+        const bool active = (r0 + warp < n_rows);
+        const int m = active ? (MULTI ? m_list[r0 + warp] : (blockIdx.x * 8 + warp)) : 0;
+
+        float acc[8][4];
+        if (active) {
+#pragma unroll
+            for (int jn = 0; jn < 8; ++jn)
+                acc[jn][0] = acc[jn][1] = acc[jn][2] = acc[jn][3] = 0.f;
+            const __nv_bfloat16* qi_lo0 = QI + (int64_t)m * 2048 + (int64_t)g * 128;
+            const __nv_bfloat16* qi_hi0 = QI + (int64_t)m * 2048 + (int64_t)(g + 8) * 128;
+#pragma unroll
+            for (int kt = 0; kt < 8; ++kt) {
+                const int kin = kt * 16;
+                const uint32_t* alo = reinterpret_cast<const uint32_t*>(qi_lo0 + kin);
+                const uint32_t* ahi = reinterpret_cast<const uint32_t*>(qi_hi0 + kin);
+                const uint32_t a0 = alo[t], a1 = ahi[t], a2 = alo[t + 4], a3 = ahi[t + 4];
+                const int k_u32 = kin >> 1;
+#pragma unroll
+                for (int jn = 0; jn < 8; ++jn) {
+                    const uint32_t* bk_p = gk_smem + (jn * 8 + g) * GK_STRIDE_U32 + k_u32;
+                    zm_mma_bf16(acc[jn], a0, a1, a2, a3, bk_p[t], bk_p[t + 4]);
+                }
+            }
+        }
+        __syncthreads();
+
+        if (active) {
+            float* sc_w = reinterpret_cast<float*>(smem) + warp * (16 * SC_STRIDE);
+#pragma unroll
+            for (int jn = 0; jn < 8; ++jn) {
+                sc_w[g * SC_STRIDE + jn * 8 + 2 * t] = acc[jn][0];
+                sc_w[g * SC_STRIDE + jn * 8 + 2 * t + 1] = acc[jn][1];
+                sc_w[(g + 8) * SC_STRIDE + jn * 8 + 2 * t] = acc[jn][2];
+                sc_w[(g + 8) * SC_STRIDE + jn * 8 + 2 * t + 1] = acc[jn][3];
+            }
+            __syncwarp();
+            float w[16];
+            const float* wp = WSC + (int64_t)m * 16;
+#pragma unroll
+            for (int h = 0; h < 16; ++h) w[h] = wp[h];
+            const int64_t gm = GMAX[m];
+            float* out_row = LOGIT_OUT + (int64_t)m * out_stride;
+#pragma unroll
+            for (int c_step = 0; c_step < 2; ++c_step) {
+                const int j_col = lane + c_step * 32;
+                const int g_idx = j0 + j_col;
+                if (g_idx < gcap) {
+                    out_row[g_idx] = ((int64_t)g_idx < gm) ? idx_wsum_relu16<V4>(sc_w + j_col, SC_STRIDE, w) : -INFINITY;
+                }
+            }
+        }
+        if (r0 + 8 < n_rows) __syncthreads();
+    }
+}
+
+void hy4_idx_logits_decode_full(torch::Tensor qi, torch::Tensor gk_or_ptrs, torch::Tensor bgk,
+                                torch::Tensor cidx, torch::Tensor gmax, torch::Tensor bok,
+                                torch::Tensor lane, int64_t layer_off, torch::Tensor wsc,
+                                torch::Tensor logit_out, int64_t gcap, int64_t bg, bool multi) {
+    const at::cuda::OptionalCUDAGuard guard(qi.device());
+    cudaStream_t st = at::cuda::getCurrentCUDAStream().stream();
+    const int M = (int)qi.size(0);
+    const int out_stride = (int)logit_out.size(1);
+    TORCH_CHECK(qi.dtype() == torch::kBFloat16 && bgk.dtype() == torch::kBFloat16, "dtypes");
+    TORCH_CHECK(wsc.dtype() == torch::kFloat32 && logit_out.dtype() == torch::kFloat32, "dtypes");
+    TORCH_CHECK(cidx.dtype() == torch::kInt64 && gmax.dtype() == torch::kInt64, "idx dtypes");
+    TORCH_CHECK(bok.dtype() == torch::kBool || bok.dtype() == torch::kUInt8, "bok dtype");
+    TORCH_CHECK(qi.is_contiguous() && bgk.is_contiguous() && cidx.is_contiguous() && gmax.is_contiguous()
+                && bok.is_contiguous() && wsc.is_contiguous() && logit_out.is_contiguous(), "contiguous");
+    TORCH_CHECK(qi.size(1) == 16 && qi.size(2) == 128 && bgk.size(1) == 128 && bg >= 1 && bg <= 16
+                && out_stride == gcap + bg, "shapes");
+    if (M == 0) return;
+    const dim3 blk(256);
+    const size_t smem = 8 * 16 * 68 * sizeof(uint32_t);  // 34,816 B (>= 33,280 B sc_smem)
+    const int num_g_blk = ((int)gcap + 63) / 64;
+    const bool v4 = ((out_stride & 15) == 0);
+    if (multi) {
+        TORCH_CHECK(M <= 256, "multi M <= 256");
+        const int num_lanes = (int)gk_or_ptrs.size(0);
+        if (num_lanes == 0) return;
+        const dim3 grid(num_lanes, num_g_blk + 1);
+        if (v4) {
+            hy4_launch_plain(hy4_idx_logits_decode_full_kernel<true, true>, grid, blk, smem, st,
+                             (const __nv_bfloat16*)qi.data_ptr(), (const __nv_bfloat16*)nullptr,
+                             (const int64_t*)gk_or_ptrs.data_ptr(), (const __nv_bfloat16*)bgk.data_ptr(),
+                             (const int64_t*)cidx.data_ptr(), (const int64_t*)gmax.data_ptr(),
+                             (const uint8_t*)bok.data_ptr(), (const int64_t*)lane.data_ptr(),
+                             layer_off, (const float*)wsc.data_ptr(), (float*)logit_out.data_ptr(),
+                             M, (int)gcap, (int)bg, num_g_blk);
+        } else {
+            hy4_launch_plain(hy4_idx_logits_decode_full_kernel<true, false>, grid, blk, smem, st,
+                             (const __nv_bfloat16*)qi.data_ptr(), (const __nv_bfloat16*)nullptr,
+                             (const int64_t*)gk_or_ptrs.data_ptr(), (const __nv_bfloat16*)bgk.data_ptr(),
+                             (const int64_t*)cidx.data_ptr(), (const int64_t*)gmax.data_ptr(),
+                             (const uint8_t*)bok.data_ptr(), (const int64_t*)lane.data_ptr(),
+                             layer_off, (const float*)wsc.data_ptr(), (float*)logit_out.data_ptr(),
+                             M, (int)gcap, (int)bg, num_g_blk);
+        }
+    } else {
+        TORCH_CHECK(gk_or_ptrs.dtype() == torch::kBFloat16 && gk_or_ptrs.is_contiguous() && gk_or_ptrs.size(1) == 128, "gk");
+        const dim3 grid((M + 7) / 8, num_g_blk + 1);
+        if (v4) {
+            hy4_launch_plain(hy4_idx_logits_decode_full_kernel<false, true>, grid, blk, smem, st,
+                             (const __nv_bfloat16*)qi.data_ptr(), (const __nv_bfloat16*)gk_or_ptrs.data_ptr(),
+                             (const int64_t*)nullptr, (const __nv_bfloat16*)bgk.data_ptr(),
+                             (const int64_t*)cidx.data_ptr(), (const int64_t*)gmax.data_ptr(),
+                             (const uint8_t*)bok.data_ptr(), (const int64_t*)nullptr,
+                             0, (const float*)wsc.data_ptr(), (float*)logit_out.data_ptr(),
+                             M, (int)gcap, (int)bg, num_g_blk);
+        } else {
+            hy4_launch_plain(hy4_idx_logits_decode_full_kernel<false, false>, grid, blk, smem, st,
+                             (const __nv_bfloat16*)qi.data_ptr(), (const __nv_bfloat16*)gk_or_ptrs.data_ptr(),
+                             (const int64_t*)nullptr, (const __nv_bfloat16*)bgk.data_ptr(),
+                             (const int64_t*)cidx.data_ptr(), (const int64_t*)gmax.data_ptr(),
+                             (const uint8_t*)bok.data_ptr(), (const int64_t*)nullptr,
+                             0, (const float*)wsc.data_ptr(), (float*)logit_out.data_ptr(),
+                             M, (int)gcap, (int)bg, num_g_blk);
+        }
+    }
+}
+
+// ------------------------------------------------------------------- Wave 2: Single-launch multi-lane joint commit
+// Commits all L lanes' accepted rows across all sparse, window, pick, and hist buffers in 1 CUDA kernel.
+__global__ void __launch_bounds__(256) hy4_commit_multi_kernel(
+        const int64_t* __restrict__ META, int meta_stride, int max_block,
+        const __nv_bfloat16* __restrict__ BLAT, int blat_rows,
+        const __nv_bfloat16* __restrict__ BIK, int bik_rows,
+        const __nv_bfloat16* __restrict__ BGK, int bgk_rows,
+        const int64_t* __restrict__ JP_PICK_Q, int pick_rows,
+        const uint8_t* __restrict__ JP_PICK_OK,
+        const int64_t* __restrict__ SIDX, const int64_t* __restrict__ WIDX,
+        int n_sparse, int n_win, int n_pick, int rr, int Wn, int C, int D, int NS) {
+    const int b = blockIdx.y;
+    const int bid = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int64_t* m = META + (int64_t)b * meta_stride;
+    const int n = (int)m[8];
+    if (n <= 0) return;
+    const int64_t L_pos = m[7];
+    const int64_t cap = m[9];
+    const int64_t gc_stride = m[10];
+    const int64_t* rows = m + 12;
+
+    if (bid < n_sparse) {
+        const int si = bid;
+        const int li = (int)SIDX[si];
+        __nv_bfloat16* lat_all = reinterpret_cast<__nv_bfloat16*>(m[0]) + (int64_t)si * cap * C;
+        __nv_bfloat16* ik_all = reinterpret_cast<__nv_bfloat16*>(m[1]) + (int64_t)si * cap * D;
+        __nv_bfloat16* gk_all = reinterpret_cast<__nv_bfloat16*>(m[2]) + (int64_t)si * gc_stride * D;
+        const __nv_bfloat16* blat_l = BLAT + (int64_t)li * blat_rows * C;
+        const __nv_bfloat16* bik_l = BIK + (int64_t)si * bik_rows * D;
+        const __nv_bfloat16* bgk_l = BGK + (int64_t)si * bgk_rows * D;
+        const int C4 = C >> 2, D4 = D >> 2;
+        for (int i = 0; i < n; ++i) {
+            const int64_t r = rows[i];
+            const int64_t slot = L_pos + i;
+            const uint2* src_l = reinterpret_cast<const uint2*>(blat_l + r * C);
+            uint2* dst_l = reinterpret_cast<uint2*>(lat_all + slot * C);
+            for (int k = tid; k < C4; k += 256) dst_l[k] = src_l[k];
+            const bool closes = ((slot % rr) == (rr - 1));
+            const uint2* src_i = reinterpret_cast<const uint2*>((closes ? bgk_l : bik_l) + r * D);
+            uint2* dst_i = reinterpret_cast<uint2*>(ik_all + slot * D);
+            if (tid < D4) dst_i[tid] = src_i[tid];
+            if (closes && tid < D4) {
+                uint2* dst_g = reinterpret_cast<uint2*>(gk_all + (slot / rr) * D);
+                dst_g[tid] = src_i[tid];
+            }
+        }
+    } else if (bid < n_sparse + n_win) {
+        const int wi = bid - n_sparse;
+        const int li = (int)WIDX[wi];
+        __nv_bfloat16* win_all = reinterpret_cast<__nv_bfloat16*>(m[3]) + (int64_t)wi * Wn * C;
+        const __nv_bfloat16* blat_l = BLAT + (int64_t)li * blat_rows * C;
+        const int C4 = C >> 2;
+        const int i0 = n > Wn ? (n - Wn) : 0;
+        for (int i = i0; i < n; ++i) {
+            const int64_t r = rows[i];
+            const int64_t wslot = (L_pos + i) % Wn;
+            const uint2* src_l = reinterpret_cast<const uint2*>(blat_l + r * C);
+            uint2* dst_l = reinterpret_cast<uint2*>(win_all + wslot * C);
+            for (int k = tid; k < C4; k += 256) dst_l[k] = src_l[k];
+        }
+    } else if (bid < n_sparse + n_win + n_pick) {
+        const int pi = bid - n_sparse - n_win;
+        if (m[4] != 0 && m[5] != 0 && JP_PICK_Q != nullptr && JP_PICK_OK != nullptr) {
+            const int64_t rlast = rows[n - 1];
+            const int64_t* src_q = JP_PICK_Q + ((int64_t)pi * pick_rows + rlast) * NS;
+            int64_t* dst_q = reinterpret_cast<int64_t*>(m[4]) + (int64_t)pi * NS;
+            const uint8_t* src_ok = JP_PICK_OK + ((int64_t)pi * pick_rows + rlast) * NS;
+            uint8_t* dst_ok = reinterpret_cast<uint8_t*>(m[5]) + (int64_t)pi * NS;
+            for (int k = tid; k < NS; k += 256) {
+                dst_q[k] = src_q[k];
+                dst_ok[k] = src_ok[k];
+            }
+        }
+    } else if (tid == 0) {
+        int64_t* hist = reinterpret_cast<int64_t*>(m[6]);
+        const int hl = (int)m[11];
+        const int64_t* toks = m + 12 + max_block;
+        if (n >= hl) {
+            for (int j = 0; j < hl; ++j) hist[j] = toks[n - hl + j];
+        } else {
+            for (int j = 0; j < hl - n; ++j) hist[j] = hist[j + n];
+            for (int j = 0; j < n; ++j) hist[hl - n + j] = toks[j];
+        }
+    }
+}
+
+void hy4_commit_multi(torch::Tensor meta, int64_t max_block, torch::Tensor blat, torch::Tensor bik,
+                      torch::Tensor bgk, c10::optional<torch::Tensor> pick_q, c10::optional<torch::Tensor> pick_ok,
+                      torch::Tensor sidx, torch::Tensor widx, int64_t rr, int64_t Wn) {
+    const at::cuda::OptionalCUDAGuard guard(meta.device());
+    cudaStream_t st = at::cuda::getCurrentCUDAStream().stream();
+    const int L = (int)meta.size(0);
+    if (L == 0) return;
+    const int meta_stride = (int)meta.size(1);
+    const int n_sparse = (int)sidx.numel(), n_win = (int)widx.numel();
+    const int n_pick = pick_q.has_value() ? (int)pick_q->size(0) : 0;
+    const int blat_rows = (int)blat.size(1), C = (int)blat.size(2);
+    const int bik_rows = (int)bik.size(1), D = (int)bik.size(2);
+    const int bgk_rows = (int)bgk.size(1);
+    const int pick_rows = pick_q.has_value() ? (int)pick_q->size(1) : 0;
+    const int NS = pick_q.has_value() ? (int)pick_q->size(2) : 0;
+    TORCH_CHECK(meta.dtype() == torch::kInt64 && meta.is_contiguous() && meta_stride >= 12 + 2 * max_block, "meta");
+    TORCH_CHECK(blat.is_contiguous() && bik.is_contiguous() && bgk.is_contiguous() && C % 4 == 0 && D % 4 == 0, "scratch");
+    const dim3 grid(n_sparse + n_win + n_pick + 1, L);
+    hy4_launch_plain(hy4_commit_multi_kernel, grid, dim3(256), 0, st,
+        (const int64_t*)meta.data_ptr(), meta_stride, (int)max_block,
+        (const __nv_bfloat16*)blat.data_ptr(), blat_rows,
+        (const __nv_bfloat16*)bik.data_ptr(), bik_rows,
+        (const __nv_bfloat16*)bgk.data_ptr(), bgk_rows,
+        pick_q.has_value() ? (const int64_t*)pick_q->data_ptr() : (const int64_t*)nullptr, pick_rows,
+        pick_ok.has_value() ? (const uint8_t*)pick_ok->data_ptr() : (const uint8_t*)nullptr,
+        (const int64_t*)sidx.data_ptr(), (const int64_t*)widx.data_ptr(),
+        n_sparse, n_win, n_pick, (int)rr, (int)Wn, C, D, NS);
+}

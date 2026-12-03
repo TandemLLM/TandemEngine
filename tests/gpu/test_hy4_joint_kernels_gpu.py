@@ -269,6 +269,200 @@ def test_hy4_idx_logits_prefill_and_decode_bit_equal():
     return "prefill (G%16==0 & !=0), decode single & multi-lane bit-equal"
 
 
+def test_phase3_dense_wide_moe_and_argmax_bit_equal():
+    if SKIP:
+        return SKIP
+    from tools.exl3_linear import EXL3Block
+    from tools import fn_kernels as FK
+    from engine.models.hy4_flash import kernels as K_
+    from engine.models.hy4_flash import native as NV
+    if not NV.available(DEV):
+        return "skipped: native extension unavailable"
+    g = torch.Generator(device=DEV).manual_seed(31)
+
+    def mk_exl3(N, K, kb, out_fp32=False):
+        ww = (16 * kb) if kb < 10 else (16 * (kb // 10) + 8)
+        tr = torch.randint(-32768, 32768, (K // 16, N // 16, ww), dtype=torch.int16, device=DEV, generator=g)
+        suh = torch.where(torch.rand(K, device=DEV, generator=g) > 0.5, 1.0, -1.0).to(torch.float16)
+        svh = (torch.randn(N, device=DEV, generator=g) * 0.05).to(torch.float16)
+        return EXL3Block(tr, suh, svh, out_fp32=out_fp32)
+
+    for K, N, kb in ((3072, 1536, 5), (3072, 4096, 35), (8192, 3072, 5)):
+        w = mk_exl3(N, K, kb)
+        for M in (1, 6, 48):
+            x = torch.randn(M, K, device=DEV, dtype=torch.bfloat16, generator=g)
+            ref = torch.cat([FK.dense(x[r:r + 1], w) for r in range(M)], dim=0)
+            got = NV.dense_rows_wide(x, w)
+            assert _bits_equal(ref, got), ("dense_rows_wide", K, N, kb, M)
+    # Fused mul_sigmoid_rot_in + dense_rows_wide_xh
+    wo = mk_exl3(3072, 8192, 5)
+    x = torch.randn(48, 8192, device=DEV, dtype=torch.bfloat16, generator=g)
+    gt = torch.randn(48, 8192, device=DEV, dtype=torch.bfloat16, generator=g)
+    ref_o = NV.dense_rows_wide(K_.mul_sigmoid(x, gt), wo)
+    got_o = NV.dense_rows_wide_xh(NV.mul_sigmoid_rot_in(x, gt, wo.suh), wo)
+    assert _bits_equal(ref_o, got_o), "mul_sigmoid_rot_in+dense_rows_wide_xh"
+    # hy4_argmax_fp32 (including ties and negative infinities)
+    lg = torch.randn(48, 120832, device=DEV, dtype=torch.float32, generator=g)
+    lg[0, 500] = lg[0, 99999] = 999.0
+    out_a = torch.empty(48, dtype=torch.int64, device=DEV)
+    NV.argmax_fp32(lg, out_a)
+    assert torch.equal(out_a, lg.argmax(dim=-1)), "argmax_fp32"
+    # MoE kb=35 wide (M=6, 48) + M=1 fused
+    if NV.moe_wide_ok():
+        E, H, I, S = 32, 1536, 1536, 16
+        exps = [(mk_exl3(I, H, 35), mk_exl3(I, H, 35), mk_exl3(H, I, 35)) for _ in range(E)]
+        bank = FK.MoEBank([tuple((b.t, b.suh[0], b.svh) for b in e) for e in exps], DEV)
+        mod = FK._module()
+        for M in (1, 6, 48):
+            xm = torch.randn(M, H, device=DEV, dtype=torch.bfloat16, generator=g) * 0.2
+            ids = torch.stack([torch.randperm(E, device=DEV, generator=g)[:S] for _ in range(M)]).to(torch.int32)
+            flat = ids.reshape(-1)
+            order = flat.argsort(stable=True).to(torch.int32)
+            g_ref = torch.empty(M * S, 2 + FK.MOE_GR, dtype=torch.int32, device=DEV)
+            ng_ref = torch.empty(1, dtype=torch.int32, device=DEV)
+            mod.fn_moe_groups(flat, order, g_ref, ng_ref)
+            xs_r = torch.empty(M * S, 2, H, dtype=torch.float16, device=DEV)
+            mod.fn_moe_gu_stage(xm, flat, S, bank.tr, bank.kb, bank.su, bank.sv, xs_r)
+            xd_r = torch.empty(M * S, I, dtype=torch.float16, device=DEV)
+            NV.moe_gud_clamp(g_ref, ng_ref, bank, xs_r, xd_r, 7.0)
+            yd_r = torch.empty(M * S, H, dtype=torch.float32, device=DEV)
+            mod.fn_moe_down_group_s(g_ref, ng_ref, bank.tr, bank.kb, bank.su, bank.sv, xd_r, yd_r, bank.ks[-1])
+            yd_w = torch.empty(M * S, H, dtype=torch.float32, device=DEV)
+            if M == 1:
+                xs_w = torch.empty(S, 2, H, dtype=torch.float16, device=DEV)
+                xd_w = torch.empty(S, I, dtype=torch.float16, device=DEV)
+                NV.moe_m1_fused(xm, flat, bank, xs_w, xd_w, yd_w, 7.0)
+            else:
+                max_g = min(M * S, E + (M * S) // 16)
+                gt_w, ng_w = NV.moe_sort_groups_wide(ids, E, gr=16)
+                xs_w = torch.empty(M * S, 2, H, dtype=torch.float16, device=DEV)
+                NV.moe_gu_stage_grouped(xm, gt_w, ng_w, S, max_g, bank, xs_w)
+                xd_w = torch.empty(M * S, I, dtype=torch.float16, device=DEV)
+                NV.moe_gud_clamp_wide(gt_w, ng_w, bank, xs_w, xd_w, 7.0, gr=16, max_g=max_g)
+                NV.moe_down_group_wide(gt_w, ng_w, bank, xd_w, yd_w, gr=16, max_g=max_g)
+            assert _bits_equal(yd_r, yd_w), ("moe_kb35", M)
+    return "dense_rows_wide (kb=5/35), argmax_fp32, moe_wide/m1 (kb=35) bit-equal"
+
+
+def test_phase3_ops_and_hc_fast_bit_equal():
+    if SKIP:
+        return SKIP
+    from engine.models.flashnext.ref import topk_stable
+    from engine.models.hy4_flash import kernels as K_
+    from engine.models.hy4_flash import kernels_opt as K_OPT
+    from engine.models.hy4_flash import native as NV
+    if not NV.available(DEV):
+        return "skipped: native extension unavailable"
+    g = torch.Generator(device=DEV).manual_seed(32)
+    w_rt = torch.randn(512, 3072, device=DEV, dtype=torch.float16, generator=g) * 0.1
+    bias_rt = torch.randn(512, device=DEV, dtype=torch.float32, generator=g) * 0.05
+    w_tk = torch.randn(128, 3072, device=DEV, dtype=torch.bfloat16, generator=g) * 0.1
+    w_hw = torch.randn(16, 3072, device=DEV, dtype=torch.bfloat16, generator=g) * 0.1
+    wn512 = torch.randn(512, device=DEV, dtype=torch.bfloat16, generator=g)
+    wn3072 = torch.randn(3072, device=DEV, dtype=torch.bfloat16, generator=g)
+    fn_hc = torch.randn(8, 12288, device=DEV, dtype=torch.float32, generator=g) * 0.05
+    base_hc = torch.randn(8, device=DEV, dtype=torch.float32, generator=g) * 0.1
+    scale_hc = torch.rand(2, device=DEV, dtype=torch.float32, generator=g)
+    for M in (1, 6, 48):
+        x = torch.randn(M, 3072, device=DEV, dtype=torch.bfloat16, generator=g)
+        sc_r = K_.gemv(x, w_rt, sigmoid=True)
+        sc_g = NV.gemv_exact(x, w_rt, sigmoid=True)
+        assert _bits_equal(sc_r, sc_g), ("gemv_exact", M)
+        id_r, wt_r = K_.router(x, w_rt, bias_rt, 16, 2.5, True)
+        id_g, wt_g = NV.router_cuda(x, w_rt, bias_rt, 16, 2.5, True)
+        assert _bits_equal(id_r.to(torch.int32), id_g.to(torch.int32)) and _bits_equal(wt_r, wt_g), ("router_cuda", M)
+        tk_r, hw_r = K_.gemv(x, w_tk, bf16=True), K_.gemv(x, w_hw, bf16=True)
+        tk_g, hw_g = NV.idx_tk_hw_gemv(x, w_tk, w_hw)
+        assert _bits_equal(tk_r, tk_g) and _bits_equal(hw_r, hw_g), ("idx_tk_hw", M)
+        # ckv_norm_rot_store
+        ckv = torch.randn(M, 576, device=DEV, dtype=torch.bfloat16, generator=g)
+        cos = torch.randn(M, 32, device=DEV, dtype=torch.bfloat16, generator=g)
+        sin = torch.randn(M, 32, device=DEV, dtype=torch.bfloat16, generator=g)
+        ref_c = ckv.clone()
+        K_.norm(ref_c[:, :512], wn512, 1e-6, out=ref_c[:, :512])
+        K_.rot(ref_c.view(M, 1, 576), cos, sin, 512)
+        got_c = torch.empty_like(ckv)
+        NV.ckv_norm_rot_store(ckv, wn512, cos, sin, got_c, 512, 64, 1e-6)
+        assert _bits_equal(ref_c, got_c), ("ckv_norm_rot_store", M)
+        # add_rms_norm
+        xb = torch.randn(M, 3072, device=DEV, dtype=torch.bfloat16, generator=g)
+        assert _bits_equal(K_.norm((x + xb).contiguous(), wn3072, 1e-6), NV.add_rms_norm(x, xb, wn3072, 1e-6)), ("add_rms_norm", M)
+        # hc_fast
+        hh = torch.randn(M, 4, 3072, device=DEV, dtype=torch.bfloat16, generator=g)
+        pp = torch.rand(M, 4, device=DEV, dtype=torch.float32, generator=g)
+        rx, rp, rh = K_.hc(hh, (xb, pp), fn_hc, base_hc, scale_hc, wn3072, 1e-6, 1e-6, 2.0, head=False)
+        gx, gp, gh = K_OPT.hc_fast(hh, (xb, pp), fn_hc, base_hc, scale_hc, wn3072, 1e-6, 1e-6, 2.0, head=False)
+        assert _bits_equal(rx, gx) and _bits_equal(rp, gp) and _bits_equal(rh, gh), ("hc_fast", M)
+    # idx_topk_select bitonic (<=8192) & 4-pass radix (>8192) + ties
+    for gcap in (2048, 16384):
+        M, BG = 12, 9
+        lg = torch.randn(M, gcap + BG, device=DEV, dtype=torch.float32, generator=g)
+        lg[0, 10] = lg[0, 11] = lg[0, 12] = 50.0
+        bgid = torch.randint(0, gcap, (M, BG), dtype=torch.int64, device=DEV, generator=g)
+        qg = torch.full((M,), gcap - 1, dtype=torch.int64, device=DEV)
+        qg[0] = 100
+        p_pos = qg * 4 + 2
+        top = topk_stable(lg, 511)[1]
+        grps = torch.where(top < gcap, top, bgid.gather(1, (top - gcap).clamp(0, BG - 1))).sort(dim=-1).values
+        off = torch.arange(4, device=DEV)
+        pq_r = torch.cat(((grps.unsqueeze(-1) * 4 + off).flatten(1), qg[:, None] * 4 + off), dim=-1)
+        pq_r = torch.where(qg[:, None] < 512, torch.arange(2048, device=DEV).expand(M, -1), pq_r)
+        val_r = pq_r <= p_pos[:, None]
+        pq_g, val_g = NV.idx_topk_select(lg, gcap, BG, 512, 4, bgid, qg, p_pos)
+        assert _bits_equal(pq_r, pq_g) and _bits_equal(val_r, val_g), ("idx_topk_select", gcap)
+    return "gemv_exact, router_topk, idx_tk_hw, idx_topk_select, ckv_nrs, add_rms_norm, hc_fast bit-equal"
+
+
+def test_phase3_attn_v2_and_dfly_flash_mla():
+    if SKIP:
+        return SKIP
+    from tools.exl3_linear import EXL3Block
+    from engine.models.hy4_flash import kernels as K_
+    from engine.models.hy4_flash import native as NV
+    if not NV.available(DEV):
+        return "skipped: native extension unavailable"
+    g = torch.Generator(device=DEV).manual_seed(33)
+    for H in (32, 64):
+        wk = torch.randn(H, 192, 512, device=DEV, dtype=torch.bfloat16, generator=g) * 0.05
+        for M in (1, 6, 48):
+            q = torch.randn(M, H, 256, device=DEV, dtype=torch.bfloat16, generator=g)
+            ref = K_.mm(q[..., :192].transpose(0, 1), wk).to(torch.bfloat16).transpose(0, 1).contiguous()
+            assert _bits_equal(ref, NV.heads_qa_bf16(q[..., :192], wk)), ("heads_qa_bf16", H, M)
+    # zmat_pv_xh + vdense_xh (kb=5 exact vs vdense)
+    tr5 = torch.randint(-32768, 32768, (512 // 16, (64 * 448) // 16, 80), dtype=torch.int16, device=DEV, generator=g)
+    suh5 = torch.where(torch.rand(512, device=DEV, generator=g) > 0.5, 1.0, -1.0).to(torch.float16)
+    svh5 = (torch.randn(64 * 448, device=DEV, generator=g) * 0.05).to(torch.float16)
+    vpk5 = EXL3Block(tr5, suh5, svh5, out_fp32=False)
+    for M in (1, 6, 48):
+        p = torch.randn(M, 64, 512, device=DEV, dtype=torch.bfloat16, generator=g) * 0.02
+        base = torch.randn(512, 576, device=DEV, dtype=torch.bfloat16, generator=g)
+        scr = torch.randn(64, 576, device=DEV, dtype=torch.bfloat16, generator=g)
+        idx = torch.randint(0, 512 + M, (M, 512), dtype=torch.int64, device=DEV, generator=g)
+        mix_r = NV.zmat_pv(p, base, scr, idx, idx, idx, idx, 1, 0, 512, 32, False)
+        y_r = NV.vdense(mix_r.reshape(M * 64, 512).contiguous(), vpk5, 64, 448, 192, 256)
+        mix_xh = NV.zmat_pv_xh(p, base, scr, idx, idx, idx, idx, vpk5.suh, 1, 0, 512, 32, False)
+        y_g = NV.vdense_xh(mix_xh, vpk5, 64, 448, 192, 256)
+        assert _bits_equal(y_r, y_g), ("zmat_pv_xh+vdense_xh", M)
+    # DFly2 Flash-MLA: B=1 == B=4 literal 0-bit invariance + tight numerical accuracy
+    B, Q, H, n_ctx = 4, 6, 32, 256
+    lats = [torch.randn(512, 576, device=DEV, dtype=torch.bfloat16, generator=g) * 0.2 for _ in range(B)]
+    pqs = [torch.randint(0, 400, (n_ctx,), dtype=torch.int64, device=DEV, generator=g) for _ in range(B)]
+    poks = [torch.rand(n_ctx, device=DEV, generator=g) > 0.1 for _ in range(B)]
+    lt = torch.full((B,), 400, dtype=torch.int64, device=DEV)
+    caps = torch.full((B,), 512, dtype=torch.int64, device=DEV)
+    lat_p = torch.tensor([t.data_ptr() for t in lats], dtype=torch.int64, device=DEV)
+    pq_p = torch.tensor([t.data_ptr() for t in pqs], dtype=torch.int64, device=DEV)
+    pok_p = torch.tensor([t.data_ptr() for t in poks], dtype=torch.int64, device=DEV)
+    qa = torch.randn(B * Q, H, 512, device=DEV, dtype=torch.bfloat16, generator=g) * 0.1
+    qr = torch.randn(B * Q, H, 64, device=DEV, dtype=torch.bfloat16, generator=g) * 0.1
+    own = torch.randn(B, Q, 576, device=DEV, dtype=torch.bfloat16, generator=g) * 0.2
+    sink = torch.randn(H, device=DEV, dtype=torch.float32, generator=g) * 0.5
+    o_b4 = NV.dfly_flash_mla(qa, qr, own, lat_p, pq_p, pok_p, lt, caps, sink, None, B, Q, n_ctx, 256 ** -0.5)
+    o_b1 = NV.dfly_flash_mla(qa[:Q], qr[:Q], own[:1], lat_p[:1], pq_p[:1], pok_p[:1], lt[:1], caps[:1], sink, None, 1, Q, n_ctx, 256 ** -0.5)
+    assert _bits_equal(o_b4[:Q], o_b1), "dfly_flash_mla B=1==B=4 invariance"
+    return "heads_qa_bf16, zmat_pv_xh+vdense_xh, dfly_flash_mla B-invariance ok"
+
+
 if __name__ == "__main__":
     passed = failed = 0
     for name, fn in sorted(globals().items()):

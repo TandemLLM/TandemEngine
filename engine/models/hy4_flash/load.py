@@ -226,7 +226,9 @@ def load_dfly_external(path: str, target_cfg, device="cuda", dtype=torch.bfloat1
             continue
         N = widths.get(base)
         if base.endswith("kv_b_proj"):
-            w = _read_exl3_from_map(keymap, base, device).dequant()
+            blk = _read_exl3_from_map(keymap, base, device)
+            W[base + ".packed"] = blk
+            w = blk.dequant()
             W[base + ".weight"] = (w[:N] if N is not None else w).to(dtype).contiguous()
         else:
             blk = _read_exl3_from_map(keymap, base, device)

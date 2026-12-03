@@ -545,8 +545,8 @@ class Hy4FlashServing:
         return len(parents) <= BLOCK
 
     #: SPD-349 / SPD-376: the rows a joint pass keeps by lanes (each lands directly on a JOINT_ROWS graph bucket;
-    #: 3 lanes get 18 = 3x6 full chains, 8 lanes keep 5 rows/lane)
-    JOINT_ROWS_AT = {2: 12, 3: 18, 4: 24, 5: 32, 6: 32, 7: 40, 8: 40}
+    #: full 6-row chains across 2..6 lanes, 8 lanes keep optimal 5 rows/lane = 40 rows where MoE expert diversity wins)
+    JOINT_ROWS_AT = {2: 12, 3: 18, 4: 24, 5: 30, 6: 36, 7: 40, 8: 40}
     #: the round runner's say on a joint graph's capture (server/round_runner.py sets it a round)
     joint_capture_ok = True
 
@@ -640,8 +640,21 @@ class Hy4FlashServing:
     @staticmethod
     @torch.no_grad()
     def commit_tree_multi(items: list) -> None:
-        for s, path in items:
-            s.commit_tree(path)
+        if not items:
+            return
+        if len(items) == 1 or any(s._pre_committed is not None for s, _ in items) or len({id(s.fn) for s, _ in items}) != 1:
+            for s, path in items:
+                s.commit_tree(path)
+            return
+        t0 = time.perf_counter()
+        fn = items[0][0].fn
+        norm_paths = [[int(p) for p in path] for _, path in items]
+        fn.commit_multi([(s.st, p) for (s, _), p in zip(items, norm_paths)])
+        ms = (time.perf_counter() - t0) * 1e3 / len(items)
+        for (s, _), path in zip(items, norm_paths):
+            if path and s._hidden is not None and s._hidden.shape[1] > path[-1]:
+                s._last = s._hidden[0, path[-1]:path[-1] + 1].clone()
+            s.commit_ms = ms
 
     @torch.no_grad()
     def forward_block(self, block: torch.Tensor, start: int) -> torch.Tensor:

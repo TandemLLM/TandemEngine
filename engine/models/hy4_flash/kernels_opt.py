@@ -657,7 +657,7 @@ def heads_mm_bf16(a: torch.Tensor, w: torch.Tensor, bi: int | None = None) -> to
     BJ = 16 if J <= 16 else (32 if J <= 32 else 64)
     both16 = a.dtype == torch.bfloat16 and w.dtype == torch.bfloat16
     bi_cap = bi if bi is not None else 128
-    BI = bi_cap if T >= bi_cap else (64 if T >= 64 else (32 if T >= 32 else 16))
+    BI = bi_cap if T >= bi_cap else (64 if T > 32 else (32 if T > 16 else 16))
     stages = 3 if both16 else 2
     _mm_big_kernel[(triton.cdiv(J, BJ), H, triton.cdiv(T, BI))](
         a, w, out, T, J, K, H,
@@ -776,7 +776,7 @@ def engram_fused(h: torch.Tensor, rows: torch.Tensor, live: torch.Tensor,
         NH=nh, D=d, num_warps=4, enable_fp_fusion=False,
     )
     kv = torch.empty(5, M, H, dtype=torch.bfloat16, device=dev)
-    BI = 128 if M >= 128 else (64 if M >= 64 else (32 if M >= 32 else 16))
+    BI = 128 if M >= 128 else (64 if M > 32 else (32 if M > 16 else 16))
     BJ = 64
     _mm_big_5w_kernel[(5, triton.cdiv(H, BJ), triton.cdiv(M, BI))](
         emb, w_ptrs, b_ptrs, kv, M, H, nh * d,
@@ -986,6 +986,101 @@ if HAVE_TRITON:
         tl.store(OUT + m * D + k, (wn * n.to(tl.float32)).to(tl.bfloat16), mask=msk)
 
 
+    @triton.jit
+    def _hc_sq_fast(Hh, Y, POST, HOUT, MIX, HD, NMIX, S: tl.constexpr, NB: tl.constexpr, INJECT: tl.constexpr):
+        """Division-free `_hc_sq`: replaces `o // HD` and `o % HD` with 3 compares (0-bit diff vs `K_._hc_sq`)."""
+        m = tl.program_id(0).to(tl.int64)
+        o = tl.arange(0, NB)
+        msk = o < S * HD
+        f = tl.load(Hh + m * S * HD + o, mask=msk, other=0.0)
+        if INJECT:
+            s = (o >= HD).to(tl.int32) + (o >= 2 * HD).to(tl.int32) + (o >= 3 * HD).to(tl.int32)
+            k = o - s * HD
+            y = tl.load(Y + m * HD + k, mask=msk, other=0.0).to(tl.float32)
+            p = tl.load(POST + m * S + s, mask=msk, other=0.0)
+            f = (p * y + f.to(tl.float32)).to(tl.bfloat16)
+            tl.store(HOUT + m * S * HD + o, f, mask=msk)
+        ff = f.to(tl.float32)
+        tl.store(MIX + m * (NMIX + 1) + NMIX + tl.arange(0, 1), tl.sum(ff * ff, axis=0) + tl.zeros([1], dtype=tl.float32))
+
+    @triton.jit
+    def _hc_mix_tiled(HOUT, FN, MIX, M, HD, NMIX, S: tl.constexpr, NB: tl.constexpr, TM: tl.constexpr):
+        """Weight-reusing tiled `_hc_mix` reading already-injected `HOUT` (0-bit diff vs `K_._hc_mix`).
+        Loads `FN[j]` ONCE across `TM` rows (8x less weight DRAM at M=48; 8x more SMs at M=1)."""
+        m0 = tl.program_id(0).to(tl.int64) * TM
+        j = tl.program_id(1).to(tl.int64)
+        m_end = tl.minimum(m0 + TM, M)
+        o = tl.arange(0, NB)
+        msk = o < S * HD
+        w = tl.load(FN + j * S * HD + o, mask=msk, other=0.0)
+        for m in range(m0, m_end):
+            f = tl.load(HOUT + m * S * HD + o, mask=msk, other=0.0).to(tl.float32)
+            tl.store(MIX + m * (NMIX + 1) + j + tl.arange(0, 1), tl.sum(f * w, axis=0) + tl.zeros([1], dtype=tl.float32))
+
+
+    @triton.jit
+    def _hc_fused_fast(Hh, Y, POST, HOUT, FN, MIX, BASE, SCALE, W, XN, POSTO, HD, NMIX, hc_eps, mag, eps,
+                       S: tl.constexpr, NB: tl.constexpr, HB: tl.constexpr, INJECT: tl.constexpr, HEAD: tl.constexpr):
+        """Division-free single-launch `_hc_fused` for M >= 16 (zero `div.s32`, zero register spill, 0-bit diff)."""
+        m = tl.program_id(0).to(tl.int64)
+        o = tl.arange(0, NB)
+        msk = o < S * HD
+        f = tl.load(Hh + m * S * HD + o, mask=msk, other=0.0)
+        if INJECT:
+            s = (o >= HD).to(tl.int32) + (o >= 2 * HD).to(tl.int32) + (o >= 3 * HD).to(tl.int32)
+            k = o - s * HD
+            y = tl.load(Y + m * HD + k, mask=msk, other=0.0).to(tl.float32)
+            p = tl.load(POST + m * S + s, mask=msk, other=0.0)
+            f = (p * y + f.to(tl.float32)).to(tl.bfloat16)
+            tl.store(HOUT + m * S * HD + o, f, mask=msk)
+        ff = f.to(tl.float32)
+        tl.store(MIX + m * (NMIX + 1) + NMIX + tl.arange(0, 1), tl.sum(ff * ff, axis=0) + tl.zeros([1], dtype=tl.float32))
+        for j in range(NMIX):
+            w = tl.load(FN + j * S * HD + o, mask=msk, other=0.0)
+            tl.store(MIX + m * (NMIX + 1) + j + tl.arange(0, 1), tl.sum(ff * w, axis=0) + tl.zeros([1], dtype=tl.float32))
+        tl.debug_barrier()
+        js = tl.arange(0, S)
+        ms = tl.sum(tl.load(MIX + m * (NMIX + 1) + NMIX + tl.arange(0, 1)), axis=0) / (S * HD)
+        r = 1.0 / tl.sqrt(ms + eps)
+        s0 = tl.sum(tl.load(SCALE + tl.arange(0, 1)), axis=0)
+        pre = tl.sigmoid(tl.load(MIX + m * (NMIX + 1) + js) * r * s0 + tl.load(BASE + js)) + hc_eps
+        if not HEAD:
+            s1 = tl.sum(tl.load(SCALE + 1 + tl.arange(0, 1)), axis=0)
+            post = mag * tl.sigmoid(tl.load(MIX + m * (NMIX + 1) + S + js) * r * s1 + tl.load(BASE + S + js)) + hc_eps
+            tl.store(POSTO + m * S + js, post)
+        k = tl.arange(0, HB)
+        km = k < HD
+        h = tl.load(HOUT + m * S * HD + js[:, None] * HD + k[None, :], mask=km[None, :], other=0.0).to(tl.float32)
+        xf = tl.sum(pre[:, None] * h, axis=0).to(tl.bfloat16).to(tl.float32)
+        n = (xf * (1.0 / tl.sqrt(tl.sum(xf * xf, axis=0) / HD + eps))).to(tl.bfloat16).to(tl.float32)
+        w = tl.load(W + k, mask=km, other=0.0).to(tl.float32)
+        tl.store(XN + m * HD + k, (w * n).to(tl.bfloat16), mask=km)
+
+
+def hc_fast(h: torch.Tensor, pend: tuple | None, fn: torch.Tensor, base: torch.Tensor, scale: torch.Tensor,
+            w: torch.Tensor, eps: float, hc_eps: float, mag: float, head: bool = False) -> tuple:
+    """Division-free `K_.hc` (0-bit diff): 3-launch 8x-SM split for M < 16 (C1 win), single-launch `_hc_fused_fast` for M >= 16."""
+    B, S, H = h.shape
+    if not (HAVE_TRITON and S == 4):
+        return K_.hc(h, pend, fn, base, scale, w, eps, hc_eps, mag, head=head)
+    NMIX = fn.shape[0]
+    mix = torch.empty(B, NMIX + 1, dtype=torch.float32, device=h.device)
+    y, post = pend if pend is not None else (h, mix)
+    hout = torch.empty_like(h) if pend is not None else h
+    NB = _pow2(S * H)
+    xn = torch.empty(B, H, dtype=torch.bfloat16, device=h.device)
+    posto = None if head else torch.empty(B, S, dtype=torch.float32, device=h.device)
+    if B >= 16:
+        _hc_fused_fast[(B,)](h, y, post, hout, fn, mix, base, scale, w, xn, mix if head else posto, H, NMIX,
+                             hc_eps, mag, eps, S=S, NB=NB, HB=_pow2(H), INJECT=pend is not None, HEAD=head, num_warps=8)
+        return xn, posto, hout
+    _hc_sq_fast[(B,)](h, y, post, hout, mix, H, NMIX, S=S, NB=NB, INJECT=pend is not None, num_warps=8)
+    _hc_mix_tiled[(B, NMIX)](hout, fn, mix, B, H, NMIX, S=S, NB=NB, TM=1, num_warps=8)
+    K_._hc_apply[(B,)](hout, mix, base, scale, w, xn, mix if head else posto, H, NMIX, hc_eps, mag, eps,
+                       S=S, HB=_pow2(H), HEAD=head, num_warps=8)
+    return xn, posto, hout
+
+
 def router_tiled(x: torch.Tensor, w: torch.Tensor, bias: torch.Tensor, k: int, scale: float, renorm: bool) -> tuple:
     """SPD-376: tiled weight-reusing sigmoid router, 0-bit diff with K_.router."""
     from engine.models.hy4_flash import kernels as K_
@@ -995,7 +1090,7 @@ def router_tiled(x: torch.Tensor, w: torch.Tensor, bias: torch.Tensor, k: int, s
     if KB > 4096 or M == 0:
         return K_.router(x, w, bias, k, scale, renorm)
     sc = torch.empty(M, E, dtype=torch.float32, device=x.device)
-    TM, TN = 12, 1
+    TM, TN = 64, 1
     _router_gemv_sig_tile[(triton.cdiv(M, TM), triton.cdiv(E, TN))](
         x, w, sc, M, K, E, x.stride(0), w.stride(0), KB=KB, TM=TM, TN=TN, num_warps=8)
     ids = torch.empty(M, k, dtype=torch.int32, device=x.device)

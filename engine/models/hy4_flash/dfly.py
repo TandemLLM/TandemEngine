@@ -50,7 +50,8 @@ class DFlyHead:
         self.banks = banks if banks is not None else getattr(self.fn, "dfly_banks", None) or {}
         self.draft_head = draft_head if draft_head is not None else getattr(self.fn, "draft_head", None)
         fn, c = self.fn, self.cfg
-        self.wk, self.wv, self.sinks, self.shape = {}, {}, {}, {}
+        from engine.models.hy4_flash import native as NV
+        self.wk, self.wv, self.vpk, self.sinks, self.shape = {}, {}, {}, {}, {}
         for i in range(d.layers):
             sink = self.w(f"{i}.self_attn.learnable_sink_param").float().to(fn.device).reshape(-1, 1)
             heads = sink.shape[0]
@@ -62,6 +63,9 @@ class DFlyHead:
             w = w.view(heads, a.nope + a.v, c.kv_lora_rank)
             self.wk[i], self.wv[i] = w[:, :a.nope].contiguous(), w[:, a.nope:].transpose(1, 2).contiguous()
             self.sinks[i], self.shape[i] = sink, AttnShape(heads, a.nope, a.rope, a.v)
+            pk = self.W.get(self._key(f"{i}.self_attn.kv_b_proj.packed"))
+            if pk is not None and fn.device.type == "cuda" and NV.fits_xh(pk, heads, a.nope + a.v, a.nope, a.v):
+                self.vpk[i] = pk
         self.st = type("DFlyRows", (), {"length": 0})()        # rows the drafter fed (the head keeps none)
         dev = fn.device
         pin = dev.type == "cuda"
@@ -75,6 +79,7 @@ class DFlyHead:
                     "cpar": torch.zeros(8, dtype=torch.float32, device=dev),
                     "ev": torch.cuda.Event() if pin else None}
         self.keyed = None
+        self.hc_vpk = None
         if d.attentive_correction:
             src_pos = d.attentive_source_layer if d.attentive_source_layer >= 0 else d.layers + d.attentive_source_layer
             self.hc_idx_layer = d.index_layers[src_pos]
@@ -88,6 +93,9 @@ class DFlyHead:
             w = w.view(hc_heads, a.nope + a.v, c.kv_lora_rank)
             self.hc_wk, self.hc_wv = w[:, :a.nope].contiguous(), w[:, a.nope:].transpose(1, 2).contiguous()
             self.hc_shape = AttnShape(hc_heads, a.nope, a.rope, a.v)
+            pk = self.W.get(self._key(s + "kv_b_proj.packed"))
+            if pk is not None and fn.device.type == "cuda" and NV.fits_xh(pk, hc_heads, a.nope + a.v, a.nope, a.v):
+                self.hc_vpk = pk
             self.buf["hc_blk"] = torch.zeros(self.depth + 1, c.kv_lora_rank + a.rope, dtype=fn.dtype, device=dev)
             self._hc_back_full = torch.arange(self.depth, -1, -1, device=dev)
         self._mask = torch.full((self.depth,), d.mask_token_id, dtype=torch.int64, device=dev)
@@ -122,7 +130,7 @@ class DFlyHead:
                 return
             if len({b.kb for b in blocks}) != 1 or len({b.K for b in blocks}) != 1:
                 return
-            cuts = [self.fn.cuts.get(id(b), b.N) for b in blocks]
+            cuts = [self.fn.cuts.pop(id(b), b.N) for b in blocks]
             grp = EXL3Block.group(blocks, full_keys)
             offs = []
             off = 0
@@ -133,6 +141,7 @@ class DFlyHead:
                     self.fn.cuts[id(mem)] = cut_n
                 offs.append((off, cut_n))
                 off += mem.N
+            del blocks
             grps[gkey] = (grp, offs)
 
         d = self.d
@@ -500,13 +509,25 @@ class DFlyHead:
         y = fn._rows_mm(x.contiguous(), w).to(fn.dtype)
         return y if n is None else y[:, :n]
 
-    def _key_rows(self, x: torch.Tensor, lin: str, ln: str, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-        """A latent key of rows x: the projection, the norm of its latent half in place, the rotary on the rest."""
+    def _key_rows(self, x: torch.Tensor, lin: str, ln: str, cos: torch.Tensor, sin: torch.Tensor,
+                  out: torch.Tensor | None = None) -> torch.Tensor:
+        """A latent key of rows x: the projection, the norm of its latent half, the rotary on the rest."""
         from engine.models.hy4_flash import kernels as K_
-        R = self.cfg.kv_lora_rank
-        ckv = self._lin(x, lin).contiguous()
+        from engine.models.hy4_flash import native as NV
+        R, fn = self.cfg.kv_lora_rank, self.fn
+        ckv = self._lin(x, lin)
+        rd = ckv.shape[1] - R
+        if (fn.fused and getattr(fn, "opt_cuda_ops", False) and fn._zmat_avail
+                and fn.dtype == torch.bfloat16 and R == 512 and ckv.stride(1) == 1):
+            dst = out if out is not None else torch.empty_like(ckv)
+            NV.ckv_norm_rot_store(ckv, self._wb(ln), cos, sin, dst, R, rd, self.cfg.rms_norm_eps)
+            return dst
+        ckv = ckv.contiguous()
         K_.norm(ckv[:, :R], self._wb(ln), self.cfg.rms_norm_eps, out=ckv[:, :R])
         K_.rot(ckv.view(ckv.shape[0], 1, ckv.shape[1]), cos, sin, R)
+        if out is not None:
+            out.copy_(ckv)
+            return out
         return ckv
 
     def _ctx(self, st, i_layer: int, kv_layer: int, Lt: torch.Tensor) -> tuple:
@@ -515,8 +536,43 @@ class DFlyHead:
         lat = st.lat[kv_layer]
         return lat[pq.clamp(0, lat.shape[0] - 1)], st.pick_ok[pi] & (pq < Lt)
 
+    @staticmethod
+    def _lane_ptrs(fn, lanes: list, i_layer: int, kv_layer: int):
+        """Cached persistent GPU pointer arrays for indirect-gather Flash-MLA (CUDA-graph capture safe)."""
+        key = (i_layer, kv_layer, tuple(
+            (id(st), st.lat[kv_layer].data_ptr(), st.pick_q[st.pick_layers.index(i_layer)].data_ptr(),
+             st.pick_ok[st.pick_layers.index(i_layer)].data_ptr(), int(st.lat[kv_layer].shape[0]),
+             int(st.pick_q.shape[1]))
+            for _, st in lanes))
+        cache = fn.__dict__.setdefault("_dfly_lane_ptrs", {})
+        hit = cache.get(key)
+        if hit is not None:
+            return hit
+        dev = fn.device
+        lat_p, pq_p, pok_p, caps = [], [], [], []
+        n_ctx = 0
+        for _, st in lanes:
+            pi = st.pick_layers.index(i_layer)
+            lat_p.append(int(st.lat[kv_layer].data_ptr()))
+            pq_p.append(int(st.pick_q[pi].data_ptr()))
+            pok_p.append(int(st.pick_ok[pi].data_ptr()))
+            caps.append(int(st.lat[kv_layer].shape[0]))
+            n_ctx = int(st.pick_q[pi].shape[0])
+        res = (torch.tensor(lat_p, dtype=torch.int64, device=dev),
+               torch.tensor(pq_p, dtype=torch.int64, device=dev),
+               torch.tensor(pok_p, dtype=torch.int64, device=dev),
+               torch.tensor(caps, dtype=torch.int64, device=dev),
+               n_ctx)
+        if len(cache) > 512:
+            cache.clear()
+        cache[key] = res
+        return res
+
     def _mlp_f(self, i: int, x: torch.Tensor) -> torch.Tensor:
+        from engine.models.hy4_flash import native as NV
         fn, m = self.fn, f"{i}.mlp."
+        use_fr = bool(fn.fused and getattr(fn, "opt_fused_rot", False) and fn.block_rows and fn._zmat_avail
+                      and fn.dtype == torch.bfloat16)
         if self.d.mlp_type == "dense":
             g = F.silu(self._lin(x, m + "gate_proj.weight"))
             return self._lin(g * self._lin(x, m + "up_proj.weight"), m + "down_proj.weight")
@@ -536,8 +592,21 @@ class DFlyHead:
         experts = None if bank is not None else (self.w(m + "experts.gate_proj"), self.w(m + "experts.up_proj"),
                                                  self.w(m + "experts.down_proj"))
         yd = fn.expert_pairs_bank(z, idx, bank=bank, experts=experts, lim=self.d.swiglu_limit, grouped=True)
-        routed = self._lin(fn.combine(yd, idx, wts), m + "routed_expert_up_proj.weight")
-        shared = self._lin(F.silu(sg) * su, sp + "down_proj.weight")
+        w_up = self.w(m + "routed_expert_up_proj.weight")
+        if (use_fr and hasattr(w_up, "suh") and w_up.suh.shape[0] == 1 and w_up.K == yd.shape[1]
+                and id(w_up) not in fn.cuts and yd.dtype == torch.float32):
+            routed = NV.dense_rows_wide_xh(NV.combine_rot_prefill(yd, idx, wts, w_up.suh), w_up)
+        else:
+            routed = self._lin(fn.combine(yd, idx, wts), m + "routed_expert_up_proj.weight")
+        w_sd = self.w(sp + "down_proj.weight")
+        if (use_fr and hasattr(w_sd, "suh") and w_sd.suh.shape[0] == 1 and w_sd.K == sg.shape[-1]
+                and id(w_sd) not in fn.cuts):
+            shared = NV.dense_rows_wide_xh(NV.silu_mul_rot_in(sg, su, w_sd.suh), w_sd)
+        else:
+            shared = self._lin(F.silu(sg) * su, sp + "down_proj.weight")
+        if (fn.fused and getattr(fn, "opt_cuda_ops", False) and fn._zmat_avail
+                and fn.dtype == torch.bfloat16 and routed.shape[-1] == 3072):
+            return NV.add_rms_norm(routed, shared, self._wb(m + "combine_output_norm.weight"), self.cfg.rms_norm_eps)
         return self._norm(routed + shared, m + "combine_output_norm.weight")
 
     @staticmethod
@@ -551,14 +620,19 @@ class DFlyHead:
         the block's log-sum-exp as element-wise steps) run a row at a time in a launch whose shape is the row's."""
         from engine.models.hy4_flash import kernels as K_
         from engine.models.hy4_flash import kernels_opt as K_OPT
+        from engine.models.hy4_flash import native as NV
         h0 = lanes[0][0]
         fn, d, c = h0.fn, h0.d, h0.cfg
         opt_dfly = bool(getattr(fn, "opt_dfly", True)) and K_OPT.HAVE_TRITON
+        use_dfly_cuda = bool(getattr(fn, "opt_dfly_cuda", True) and getattr(fn, "opt_cuda_ops", False)
+                             and fn._zmat_avail and fn.dtype == torch.bfloat16 and c.kv_lora_rank == 512)
+        use_fr = bool(fn.fused and getattr(fn, "opt_fused_rot", False) and fn.block_rows
+                      and fn._zmat_avail and fn.dtype == torch.bfloat16)
         grps = h0._groups
         depth, Q, B = h0.depth, h0.depth + 1, len(lanes)
         R, dt = c.kv_lora_rank, fn.dtype
         ctl = torch.stack([hd.buf["ctl"] for hd, _ in lanes])                  # [B, 3]: anchor, length, delta
-        anchors, Lt = ctl[:, 0], ctl[:, 1]
+        anchors, Lt = ctl[:, 0], ctl[:, 1].contiguous()
         th = torch.cat([hd.buf["th"] for hd, _ in lanes])
         h = torch.cat((h0._fuse_f(fn.embed(anchors), th).unsqueeze(1), fn.embed(h0._mask).unsqueeze(0).expand(B, -1, -1)), dim=1)
         h = h.reshape(B * Q, -1).contiguous()
@@ -577,14 +651,40 @@ class DFlyHead:
             q = h0._lin(qres, s + "q_b_proj.weight").contiguous().view(B * Q, a.heads, a.qk)
             K_.rot(q, cos, sin, a.nope)
             own = h0._key_rows(x, s + "kv_a_proj_with_mqa.weight", s + "kv_a_layernorm.weight", cos, sin)
-            ctx = [h0._ctx(st, d.index_layers[i], d.kv_layers[i], ctl[b, 1]) for b, (_, st) in enumerate(lanes)]
-            n = ctx[0][0].shape[0]
-            Kl = torch.cat((torch.stack([cx[0] for cx in ctx]), own.view(B, Q, -1)), dim=1)
-            ok = torch.stack([cx[1] for cx in ctx])
-            valid = torch.cat((ok[:, None, :].expand(B, Q, n), h0._tril[None].expand(B, Q, Q)), dim=2).reshape(B * Q, n + Q).contiguous()
-            y = fn.attend_lanes(q, Kl, valid, h0.wk[i], h0.wv[i], h0.sinks[i], a, B, Q).reshape(B * Q, -1)
-            y = K_.mul_sigmoid(y, gate) if fn._ms else y * torch.sigmoid(gate)
-            h = h + h0._norm(h0._lin(y, s + "o_proj.weight"), s + "post_proj_norm.weight")
+            if use_dfly_cuda and Q == 6 and a.heads == 32 and a.nope == 192 and a.rope == 64 and a.v == 256:
+                lat_p, pq_p, pok_p, caps, n_ctx = DFlyHead._lane_ptrs(fn, lanes, d.index_layers[i], d.kv_layers[i])
+                if n_ctx % 32 == 0:
+                    qa = NV.heads_qa_bf16(q[..., :a.nope], h0.wk[i])
+                    vpk = h0.vpk.get(i)
+                    mix = NV.dfly_flash_mla(qa, q[..., a.nope:], own.view(B, Q, -1),
+                                            lat_p, pq_p, pok_p, Lt, caps, h0.sinks[i],
+                                            vpk.suh if vpk is not None else None, B, Q, n_ctx, a.qk ** -0.5)
+                    if vpk is not None:
+                        y = NV.vdense_xh(mix, vpk, a.heads, a.nope + a.v, a.nope, a.v).reshape(B * Q, -1)
+                    else:
+                        y = NV.heads_qa_bf16(mix, h0.wv[i]).reshape(B * Q, -1)
+                else:
+                    ctx = [h0._ctx(st, d.index_layers[i], d.kv_layers[i], ctl[b, 1]) for b, (_, st) in enumerate(lanes)]
+                    n = ctx[0][0].shape[0]
+                    Kl = torch.cat((torch.stack([cx[0] for cx in ctx]), own.view(B, Q, -1)), dim=1)
+                    ok = torch.stack([cx[1] for cx in ctx])
+                    valid = torch.cat((ok[:, None, :].expand(B, Q, n), h0._tril[None].expand(B, Q, Q)), dim=2).reshape(B * Q, n + Q).contiguous()
+                    y = fn.attend_lanes(q, Kl, valid, h0.wk[i], h0.wv[i], h0.sinks[i], a, B, Q).reshape(B * Q, -1)
+            else:
+                ctx = [h0._ctx(st, d.index_layers[i], d.kv_layers[i], ctl[b, 1]) for b, (_, st) in enumerate(lanes)]
+                n = ctx[0][0].shape[0]
+                Kl = torch.cat((torch.stack([cx[0] for cx in ctx]), own.view(B, Q, -1)), dim=1)
+                ok = torch.stack([cx[1] for cx in ctx])
+                valid = torch.cat((ok[:, None, :].expand(B, Q, n), h0._tril[None].expand(B, Q, Q)), dim=2).reshape(B * Q, n + Q).contiguous()
+                y = fn.attend_lanes(q, Kl, valid, h0.wk[i], h0.wv[i], h0.sinks[i], a, B, Q).reshape(B * Q, -1)
+            wo = h0.w(s + "o_proj.weight")
+            if (use_fr and fn._ms and hasattr(wo, "suh") and wo.suh.shape[0] == 1
+                    and wo.K == y.shape[-1] and id(wo) not in fn.cuts):
+                o_out = NV.dense_rows_wide_xh(NV.mul_sigmoid_rot_in(y, gate, wo.suh), wo)
+            else:
+                y = K_.mul_sigmoid(y, gate) if fn._ms else y * torch.sigmoid(gate)
+                o_out = h0._lin(y, s + "o_proj.weight")
+            h = h + h0._norm(o_out, s + "post_proj_norm.weight")
             x = h0._norm(h, f"{i}.post_attention_layernorm.weight")
             h = h + h0._mlp_f(i, x)
         hN = h0._norm(h, "final_norm.weight").view(B, Q, -1)
@@ -597,17 +697,24 @@ class DFlyHead:
         if d.attentive_correction:
             a, sc = h0.hc_shape, "hidden_correction.attention."
             cq, sq = cos.view(B, Q, -1), sin.view(B, Q, -1)
-            hx = [h0._ctx(st, h0.hc_idx_layer, h0.hc_kv_layer, ctl[b, 1]) for b, (_, st) in enumerate(lanes)]
-            ctx_hc, ok_hc = torch.stack([x_[0] for x_ in hx]), torch.stack([x_[1] for x_ in hx]).contiguous()
+            hc_flash_ok = (use_dfly_cuda and a.heads == 32 and a.nope == 192 and a.rope == 64 and a.v == 256)
+            if hc_flash_ok:
+                lat_p_hc, pq_p_hc, pok_p_hc, caps_hc, n_ctx_hc = DFlyHead._lane_ptrs(fn, lanes, h0.hc_idx_layer, h0.hc_kv_layer)
+                hc_flash_ok = (n_ctx_hc % 32 == 0)
+            if not hc_flash_ok:
+                hx = [h0._ctx(st, h0.hc_idx_layer, h0.hc_kv_layer, ctl[b, 1]) for b, (_, st) in enumerate(lanes)]
+                ctx_hc, ok_hc = torch.stack([x_[0] for x_ in hx]), torch.stack([x_[1] for x_ in hx]).contiguous()
             blk = torch.empty(B, Q, R + a.rope, dtype=dt, device=h.device)
-            blk[:, 0] = h0._key_rows(h0._corr_f(hN[:, 0], fn.embed(prev)), sc + "kv_in.weight", sc + "kv_a_layernorm.weight",
-                                     cq[:, 0].contiguous(), sq[:, 0].contiguous())
-            rel_all = h0.w(sc + "block_rel_bias").float()
-            sink_b = h0.w(sc + "block_sink").float()
-            gbias = h0.w(sc + "block_gate_bias").float()
+            h0._key_rows(h0._corr_f(hN[:, 0], fn.embed(prev)), sc + "kv_in.weight", sc + "kv_a_layernorm.weight",
+                         cq[:, 0].contiguous(), sq[:, 0].contiguous(), out=blk[:, 0])
+            rel_all = h0.w(sc + "block_rel_bias").float().contiguous()
+            sink_b = h0.w(sc + "block_sink").float().contiguous()
+            gbias = h0.w(sc + "block_gate_bias").float().contiguous()
             use_hc_exl3 = ("hc_exl3",) in grps
             use_hc_bf16 = ("hc_bf16",) in grps
             fast_hm = bool(fn.opt_mm_big and fn.fused and dt == torch.bfloat16 and K_OPT.HAVE_TRITON)
+            w_hd = h0.w("hidden_correction.down_proj.weight")
+            can_hc_fr = bool(use_fr and hasattr(w_hd, "suh") and w_hd.suh.shape[0] == 1 and id(w_hd) not in fn.cuts)
             for j in range(depth):
                 slot = j + 1
                 cs, ss = cq[:, slot].contiguous(), sq[:, slot].contiguous()
@@ -615,13 +722,17 @@ class DFlyHead:
                 if use_hc_bf16 and inp.shape[-1] == grps[("hc_bf16",)][0].shape[1]:
                     cat_w, n_kv, n_bg = grps[("hc_bf16",)]
                     kv_bg = fn._rows_mm(inp.contiguous(), cat_w).to(dt)
-                    ckv = kv_bg[:, :n_kv].contiguous()
-                    K_.norm(ckv[:, :R], h0._wb(sc + "kv_a_layernorm.weight"), c.rms_norm_eps, out=ckv[:, :R])
-                    K_.rot(ckv.view(B, 1, ckv.shape[1]), cs, ss, R)
-                    blk[:, slot] = ckv
+                    if use_dfly_cuda:
+                        NV.ckv_norm_rot_store(kv_bg[:, :n_kv], h0._wb(sc + "kv_a_layernorm.weight"),
+                                              cs, ss, blk[:, slot], R, a.rope, c.rms_norm_eps)
+                    else:
+                        ckv = kv_bg[:, :n_kv].contiguous()
+                        K_.norm(ckv[:, :R], h0._wb(sc + "kv_a_layernorm.weight"), c.rms_norm_eps, out=ckv[:, :R])
+                        K_.rot(ckv.view(B, 1, ckv.shape[1]), cs, ss, R)
+                        blk[:, slot] = ckv
                     gate_lin = kv_bg[:, n_kv:n_kv + n_bg].contiguous()
                 else:
-                    blk[:, slot] = h0._key_rows(inp, sc + "kv_in.weight", sc + "kv_a_layernorm.weight", cs, ss)
+                    h0._key_rows(inp, sc + "kv_in.weight", sc + "kv_a_layernorm.weight", cs, ss, out=blk[:, slot])
                     gate_lin = h0._lin(inp, sc + "block_gate.weight")
                 if use_hc_exl3:
                     q_in, hc_g, hc_u = h0._lin_group(inp, ("hc_exl3",))
@@ -632,35 +743,52 @@ class DFlyHead:
                 qres = h0._norm(q_in, sc + "q_a_layernorm.weight")
                 qb = h0._lin(qres, sc + "q_b_proj.weight").contiguous().view(B, a.heads, a.qk)
                 K_.rot(qb, cs, ss, a.nope)
-                if fast_hm:
-                    qa = K_OPT.heads_mm_bf16(qb[..., :a.nope], h0.hc_wk, bi=16)
+                if hc_flash_ok:
+                    qa = NV.heads_qa_bf16(qb[..., :a.nope], h0.hc_wk)
+                    vpk_hc = h0.hc_vpk
+                    mix = NV.dfly_hc_flash_mla(qa, qb[..., a.nope:],
+                                               lat_p_hc, pq_p_hc, pok_p_hc, Lt, caps_hc, h0.hc_sink,
+                                               blk, rel_all, sink_b, gate_lin, gbias,
+                                               vpk_hc.suh if vpk_hc is not None else None,
+                                               B, n_ctx_hc, slot, depth, a.qk ** -0.5)
+                    if vpk_hc is not None:
+                        ao_hc = NV.vdense_xh(mix, vpk_hc, a.heads, a.nope + a.v, a.nope, a.v).reshape(B, -1)
+                    else:
+                        ao_hc = NV.heads_qa_bf16(mix, h0.hc_wv).reshape(B, -1)
+                    attn_out = h0._lin(ao_hc, sc + "o_proj.weight")
                 else:
-                    qa = fn.mm(qb[..., :a.nope].transpose(0, 1), h0.hc_wk).to(dt).transpose(0, 1).contiguous()
-                ctx_read = fn.attend_lanes(qb, ctx_hc, ok_hc, h0.hc_wk, None, h0.hc_sink, a, B, 1, latent=True, qa=qa)
-                if opt_dfly:
-                    mix = K_OPT.dfly_blk_mix(qa, qb[..., a.nope:], ctx_read, blk, rel_all, sink_b,
-                                             gate_lin, gbias, slot, depth, a.qk ** -0.5)
+                    if fast_hm:
+                        qa = K_OPT.heads_mm_bf16(qb[..., :a.nope], h0.hc_wk)
+                    else:
+                        qa = fn.mm(qb[..., :a.nope].transpose(0, 1), h0.hc_wk).to(dt).transpose(0, 1).contiguous()
+                    ctx_read = fn.attend_lanes(qb, ctx_hc, ok_hc, h0.hc_wk, None, h0.hc_sink, a, B, 1, latent=True, qa=qa)
+                    if opt_dfly:
+                        mix = K_OPT.dfly_blk_mix(qa, qb[..., a.nope:], ctx_read, blk, rel_all, sink_b,
+                                                 gate_lin, gbias, slot, depth, a.qk ** -0.5)
+                    else:
+                        kb = blk[:, :slot + 1]
+                        back = h0._hc_back_full[depth - slot:]
+                        lg = ((fn.mm(qa, kb[..., :R].transpose(1, 2)) + fn.mm(qb[..., a.nope:], kb[..., R:].transpose(1, 2))) * (a.qk ** -0.5)
+                              + rel_all[:, back].unsqueeze(0))                                                            # [B, heads, slot + 1]
+                        # log(sum exp) over the block's keys and the sink, element-wise a key (no reduction kernel)
+                        mx = lg[..., 0]
+                        for k in range(1, slot + 1):
+                            mx = torch.maximum(mx, lg[..., k])
+                        se = torch.exp(lg[..., 0] - mx)
+                        for k in range(1, slot + 1):
+                            se = se + torch.exp(lg[..., k] - mx)
+                        tot = torch.logaddexp(mx + torch.log(se), sink_b[None, :])
+                        blk_read = fn.mm(torch.exp(lg - tot.unsqueeze(-1)), kb[..., :R].float())                         # [B, heads, R]
+                        gate_b = torch.tanh(gate_lin.float() + gbias[:, slot][None, :])
+                        mix = (ctx_read + blk_read * gate_b.unsqueeze(-1)).to(dt)
+                    if fast_hm:
+                        attn_out = h0._lin(K_OPT.heads_mm_bf16(mix, h0.hc_wv).reshape(B, -1), sc + "o_proj.weight")
+                    else:
+                        attn_out = h0._lin(fn.mm(mix.transpose(0, 1), h0.hc_wv).transpose(0, 1).to(dt).reshape(B, -1), sc + "o_proj.weight")
+                if can_hc_fr and w_hd.K == hc_g.shape[-1]:
+                    mlp_out = NV.dense_rows_wide_xh(NV.silu_mul_rot_in(hc_g, hc_u, w_hd.suh), w_hd)
                 else:
-                    kb = blk[:, :slot + 1]
-                    back = h0._hc_back_full[depth - slot:]
-                    lg = ((fn.mm(qa, kb[..., :R].transpose(1, 2)) + fn.mm(qb[..., a.nope:], kb[..., R:].transpose(1, 2))) * (a.qk ** -0.5)
-                          + rel_all[:, back].unsqueeze(0))                                                            # [B, heads, slot + 1]
-                    # log(sum exp) over the block's keys and the sink, element-wise a key (no reduction kernel)
-                    mx = lg[..., 0]
-                    for k in range(1, slot + 1):
-                        mx = torch.maximum(mx, lg[..., k])
-                    se = torch.exp(lg[..., 0] - mx)
-                    for k in range(1, slot + 1):
-                        se = se + torch.exp(lg[..., k] - mx)
-                    tot = torch.logaddexp(mx + torch.log(se), sink_b[None, :])
-                    blk_read = fn.mm(torch.exp(lg - tot.unsqueeze(-1)), kb[..., :R].float())                         # [B, heads, R]
-                    gate_b = torch.tanh(gate_lin.float() + gbias[:, slot][None, :])
-                    mix = (ctx_read + blk_read * gate_b.unsqueeze(-1)).to(dt)
-                if fast_hm:
-                    attn_out = h0._lin(K_OPT.heads_mm_bf16(mix, h0.hc_wv, bi=16).reshape(B, -1), sc + "o_proj.weight")
-                else:
-                    attn_out = h0._lin(fn.mm(mix.transpose(0, 1), h0.hc_wv).transpose(0, 1).to(dt).reshape(B, -1), sc + "o_proj.weight")
-                mlp_out = h0._lin(F.silu(hc_g) * hc_u, "hidden_correction.down_proj.weight")
+                    mlp_out = h0._lin(F.silu(hc_g) * hc_u, "hidden_correction.down_proj.weight")
                 cc = hN[:, slot] + attn_out + mlp_out
                 if opt_dfly:
                     lg_j = h0._head_f(cc)

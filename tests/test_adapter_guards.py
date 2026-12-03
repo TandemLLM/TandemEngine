@@ -245,8 +245,13 @@ GOLDEN_FP4 = {
     # router_tiled, group_keys_fused, HY4_HC_FUSED_MIN=1, heads_mm_bf16, mm_big, _mla_win_q3_exact, gather_1slot),
     # layer-major prefill windowing (layer_major.py), DFly2 EXL3Block.group + heads_mm_bf16/mm_big + dfly_blk_mix +
     # lse_top2, 4 KiB coalesced Engram AIO + 4-slot ping-pong ring, finer JOINT_ROWS, mtp_look_backoff, host_blocks,
-    # fused SM121a sparse indexer logits (hy4_idx_logits_prefill / hy4_idx_logits_decode with 0-bit parity)
-    "hy_v4_flash": "ee5e2f20bf1bc368662431b20f6ccdec277253c9c66889c7bc60fe41dc2f1322",
+    # fused SM121a sparse indexer logits (hy4_idx_logits_prefill / hy4_idx_logits_decode with 0-bit parity),
+    # Phase 3 SM121a lossless decode/verify & DFly2 kernels (hy4_dense_rows_wide physical cluster folding & WN=4,
+    # hy4_moe_sort_groups_wide & 4-CTA/SM kb35 MoE, hy4_argmax_fp32, hy4_idx_logits_decode_full, hy4_commit_multi,
+    # hy4_gemv_exact TN=2, hy4_idx_tk_hw_gemv, hy4_router_topk, hy4_grp_key_fused, hy4_idx_topk_select,
+    # hy4_ckv_norm_rot_store, hy4_add_rms_norm, hy4_zmat_pv_xh, hy4_vdense_xh, hy4_heads_qa_bf16, division-free
+    # hc_fast, DFly2 split-K Flash-MLA & packed 3.5-bit kv_b_proj; 0-bit parity on target)
+    "hy_v4_flash": "a1fad912786f397b53acdc9eb4b6bfa35498dbe7e2e1ea80f5df264840dc5679",
     # LingSante (ENG-599): a new family, its first golden (its description, the ops and passes that run it, the shared
     # loader, LFM2.5's reader and Hy4-flash's kernels; engine/models/lingsante/describe.py MODULES); ENG-605 round 4 P1:
     # a prompt chunk's experts in one grouped call (describe.py, ops/mlp_moe.py's handed chunk for a clamp pair,
