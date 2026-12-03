@@ -1130,6 +1130,15 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#0182-hy4-356-with-dfly2-b6-exl3-35-k3-head-100-lossless-0-bit-diff" class="md-nav__link">
+    <span class="md-ellipsis">
+      0.18.2 (hy4-3.56 with DFly2-B6 EXL3 3.5 + K3 head, 100 % lossless 0-bit diff)
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#0172-hy4-356-with-dfly2-b6-exl3-35-k3-head-v1completions" class="md-nav__link">
     <span class="md-ellipsis">
       0.17.2 (hy4-3.56 with DFly2-B6 EXL3 3.5 + K3 head, /v1/completions)
@@ -1570,6 +1579,15 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#0182-hy4-356-with-dfly2-b6-exl3-35-k3-head-100-lossless-0-bit-diff" class="md-nav__link">
+    <span class="md-ellipsis">
+      0.18.2 (hy4-3.56 with DFly2-B6 EXL3 3.5 + K3 head, 100 % lossless 0-bit diff)
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#0172-hy4-356-with-dfly2-b6-exl3-35-k3-head-v1completions" class="md-nav__link">
     <span class="md-ellipsis">
       0.17.2 (hy4-3.56 with DFly2-B6 EXL3 3.5 + K3 head, /v1/completions)
@@ -1841,6 +1859,116 @@
 <p>Memory: each pack's profile sets the engine's ceiling and peak, as every family's does: 79 and 81 GiB on both packs (<code>ops/profiles/hy4-&lt;bpw&gt;.env</code>, ENG-609). The engine's CUDA allocator runs on expandable segments, as Flash-Next's does (<code>QSE_ENGINE_ALLOC_CONF</code> in <code>ops/profiles/_hy4.env</code>; captures switch to plain segments). Without them the reserve fragmented while what was allocated stayed flat: on 0.17.0 a cold 250,016-token prompt on a side slot took the reserve from 76.4 to 89.35 GiB by row 118,784, with 75.19 GiB allocated at most, and MemAvailable to 10.39 GiB, where with them, on the same release, a cold 129,951-token prompt on that slot held it at or under 77.80 GiB; on 2026-11-23 a conversation that grew to 149k tokens on a side slot took MemAvailable to 9.9 GiB. With them the 8-lane load reserves 71.84 GiB on <code>hy4-3.56</code> and 63.29 on <code>hy4-3.08</code> (72.50 on both before: on <code>hy4-3.08</code> about 9.4 GiB of it sat free in the allocator). The ceiling is the <code>hy4-3.56</code> load plus 6 GiB for the caches; the peak adds the prompt pass's workspace where it stops growing, 2.25 GiB (<code>CostModel.workspace_cap</code>; the memory policy read 1.48 GiB on a cold 130,020-token prompt and 1.81 on a cold 249,971-token one). Shorter prompts are charged the shared line, which is not measured on this family. With the pool and 8 lanes the policy takes slot 0's window off both figures (4.12 GiB) and adds what the side slots took (3.22): 78.10 and 80.10 GiB. The start's <code>[limits]</code> line names both: <code>MEM_CEILING_GIB_SET</code> and <code>MEM_PEAK_GIB_SET</code> are the profile's, <code>MEM_CEILING_GIB</code> and <code>MEM_PEAK_GIB</code> the policy's (<a href="../caches/#memory">caches.md</a>). Before ENG-609 the figures were 85 and 92: the one-lane reserve of hold 1b plus 12 GiB, and the 27B's workspace line at 262,144 tokens (7.3). At that peak the box had 18.3 GiB left, under the residency planner's floor and margin (19), so every Hy4-flash start refused the conductor's decision models and <code>/readyz</code> answered 503. Now the first one loads at the start: on <code>hy4-3.56</code> (2026-11-24, 35.65 GiB available with a 144,194-token conversation read back into slot 0) the planner left 24.51 GiB after the engine's growth and the claim. The other two load on demand. Asked for right after that start, both loaded (22.23 and 20.73 GiB after), each taking 2.0 to 2.5 GiB of MemAvailable; all three need about 35 GiB available at such a start. On a box in use the planner refuses them: after an 8-request burst it found 17.63 GiB with a peak of 82 GiB, about 18.6 at 81, under 19. With all three loaded, two cold 130k-token conversations on side slots and turns of about 4,000 tokens on one took MemAvailable to 17.15 GiB, with the engine's own reserve at 78.17 GiB (80.10 enforced; the decision models' pools held 4.34 GiB more) and 6.70 GiB in the KV pool; at the engine's full peak that is about 15.2, at the floor. In an earlier run with laya-english alone, at the same ceiling but a peak of 82 GiB and a 3 GiB workspace cap, a cold 249,971-token prompt on slot 0 and the same kind of conversation kept it at 22.82 GiB or more, the engine's own reserve at 78.09 GiB at most. At 79 and 81 no cold prompt of 64k tokens or more has run on slot 0, where the memory policy gates the prompt pass; the 130k-token prompts above ran on side slots. Until OPS-308 the model set its own limits from what its load held, and they moved three times in two days.</p>
 <p>The profiles ask for 97 GiB (<code>hy4-3.08</code>) and 101 GiB (<code>hy4-3.56</code>) of free memory before a start. Those two figures are the measured load plus the server's 7.3 GiB prefill estimate plus the 15 GiB floor, not a measured start.</p>
 <h2 id="speed">Speed<a class="headerlink" href="#speed" title="Permanent link">&para;</a></h2>
+<h3 id="0182-hy4-356-with-dfly2-b6-exl3-35-k3-head-100-lossless-0-bit-diff">0.18.2 (<code>hy4-3.56</code> with <code>DFly2-B6</code> EXL3 3.5 + K3 head, 100 % lossless 0-bit diff)<a class="headerlink" href="#0182-hy4-356-with-dfly2-b6-exl3-35-k3-head-100-lossless-0-bit-diff" title="Permanent link">&para;</a></h3>
+<p>Measured on one NVIDIA DGX Spark (GB10) on 2026-12-03 (<code>hy4-3.56</code>, <code>--max-len 262,144</code>, bare-engine speed matrix across <code>1k</code> to <code>256k</code> and 1 to 8 concurrent chats, plus direct price-table latency comparison against <code>v0.18.1</code>). Every default target-path kernel matches <code>v0.18.1</code> bit for bit (<code>self_check(graphs=True)</code> 48 of 48 bit-exact, <code>prompt_order</code> 430 of 430 weights exact).</p>
+<p><img alt="Hy4-flash prompt processing speed: Release v0.18.1 vs v0.18.2" src="../media/hy4-v0182-prefill.png" /></p>
+<p><img alt="Hy4-flash text generation speed: Release v0.18.1 vs v0.18.2" src="../media/hy4-v0182-decode.png" /></p>
+<p><img alt="Hy4-flash direct single-chat verify latency and overall speedups: Release v0.18.1 vs v0.18.2" src="../media/hy4-v0182-summary.png" /></p>
+<p>Bare-engine prompt reading (prefill) throughput in <code>v0.18.2</code> (<code>1k</code> and <code>8k</code> full joint prefill; <code>32k</code> to <code>256k</code> full <code>0 -&gt; ctx</code> for <code>C1</code> and joint 4,096-token chunks at full depth for <code>C2</code> to <code>C8</code>):</p>
+<table>
+<thead>
+<tr>
+<th>context</th>
+<th>1 chat (<code>C1</code>)</th>
+<th>2 chats (<code>C2</code>, total)</th>
+<th>4 chats (<code>C4</code>, total)</th>
+<th>8 chats (<code>C8</code>, total)</th>
+<th>vs <code>v0.18.1</code> (<code>C1</code>)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>1k</code></td>
+<td>946 tok/s</td>
+<td>1,087 tok/s</td>
+<td>1,176 tok/s</td>
+<td>1,214 tok/s</td>
+<td>—</td>
+</tr>
+<tr>
+<td><code>8k</code> cold / warm</td>
+<td>1,351 / 1,350 tok/s (<code>1,312</code> matrix)</td>
+<td>1,390 tok/s</td>
+<td>1,392 tok/s</td>
+<td>1,389 tok/s</td>
+<td>+50 % cold / +43 % warm (direct)</td>
+</tr>
+<tr>
+<td><code>32k</code></td>
+<td>1,354 tok/s</td>
+<td>1,336 tok/s</td>
+<td>1,335 tok/s</td>
+<td>1,330 tok/s</td>
+<td>~+42 %</td>
+</tr>
+<tr>
+<td><code>128k</code></td>
+<td>1,300 tok/s (1.7 min)</td>
+<td>1,255 tok/s</td>
+<td>1,251 tok/s</td>
+<td>1,245 tok/s</td>
+<td>~5.9x (~10 min -&gt; 1.7 min)</td>
+</tr>
+<tr>
+<td><code>256k</code></td>
+<td>1,233 tok/s (3.5 min)</td>
+<td>1,145 tok/s</td>
+<td>1,150 tok/s</td>
+<td>1,117 tok/s</td>
+<td>~6.0x (~21 min -&gt; 3.5 min)</td>
+</tr>
+</tbody>
+</table>
+<p>Bare-engine greedy speculative decode (<code>DFly2-B6</code> EXL3 3.5 + K3 head) across 8 simultaneous chats (<code>C8</code>) stays flat out to 256k tokens per chat (2M active tokens in memory, hitting 226.8 GB/s out of ~245 GB/s sustained GB10 LPDDR5X bandwidth, 92.6 %):</p>
+<table>
+<thead>
+<tr>
+<th>context per chat</th>
+<th><code>C8</code> verify round</th>
+<th><code>C8</code> draft round</th>
+<th><code>C8</code> total decode (per chat)</th>
+<th>vs <code>v0.18.1</code> (<code>C8</code>, A/B bridged)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>1k</code></td>
+<td>146.1 ms</td>
+<td>11.8 ms</td>
+<td>144.0 tok/s (18.0 / chat)</td>
+<td>~+36 %</td>
+</tr>
+<tr>
+<td><code>8k</code></td>
+<td>149.2 ms</td>
+<td>12.0 ms</td>
+<td>127.9 tok/s (16.0 / chat)</td>
+<td>~+24 %</td>
+</tr>
+<tr>
+<td><code>32k</code></td>
+<td>150.0 ms</td>
+<td>12.1 ms</td>
+<td>122.5 tok/s (15.3 / chat)</td>
+<td>~+39 %</td>
+</tr>
+<tr>
+<td><code>128k</code></td>
+<td>154.0 ms</td>
+<td>12.1 ms</td>
+<td>130.9 tok/s (16.4 / chat)</td>
+<td>~+68 %</td>
+</tr>
+<tr>
+<td><code>256k</code></td>
+<td>157.5 ms</td>
+<td>12.0 ms</td>
+<td>123.8 tok/s (15.5 / chat)</td>
+<td>~+93 % (~1.9x)</td>
+</tr>
+</tbody>
+</table>
+<p>Direct single-chat (<code>C1</code>) price-table latency (<code>v0.18.1</code> vs <code>v0.18.2</code>, same harness): 4k verify chain-6 drops from 80.8 to 61.9 ms (+31 %), chain-8 drops from 92.8 to 66.1 ms (+40 %), DFly2 draft drops from 8.58 to 7.12 ms (+21 %), <code>step_ms</code> drops from 7.11 to 5.01 ms (+42 %), and 40k plain 1-token decode drops from 45.3 to 38.8 ms (+17 %), raising single-chat speculative decode from 38.1 to 48.8 tok/s (+28 % at 3.37 accepted tokens/round).</p>
 <h3 id="0172-hy4-356-with-dfly2-b6-exl3-35-k3-head-v1completions">0.17.2 (<code>hy4-3.56</code> with <code>DFly2-B6</code> EXL3 3.5 + K3 head, <code>/v1/completions</code>)<a class="headerlink" href="#0172-hy4-356-with-dfly2-b6-exl3-35-k3-head-v1completions" title="Permanent link">&para;</a></h3>
 <p>Measured on one DGX Spark on 2026-11-27 (<code>hy4-3.56</code>, <code>--max-len 262,144</code>, 8 lanes, <code>QSE_RUNNER_PIPE=1</code>, <code>HY4_JOINT_PREFILL=1</code>, <code>HY4_JOINT_GRAPH=1</code>, <code>HY4_PACK_GRAPH=1</code>, <code>cache_prompt: false</code>, <code>X-Tandem: raw</code>, thinking off, greedy, 3 rounds per workload, 74 requests total, 0 errors).</p>
 <p>Single-request decode and prompt prefill (3-round median):</p>
