@@ -98,6 +98,38 @@ The profiles ask for 97 GiB (`hy4-3.08`) and 101 GiB (`hy4-3.56`) of free memory
 
 ## Speed
 
+### 0.18.2 (`hy4-3.56` with `DFly2-B6` EXL3 3.5 + K3 head, 100 % lossless 0-bit diff)
+
+Measured on one NVIDIA DGX Spark (GB10) on 2026-12-03 (`hy4-3.56`, `--max-len 262,144`, bare-engine speed matrix across `1k` to `256k` and 1 to 8 concurrent chats, plus direct price-table latency comparison against `v0.18.1`). Every default target-path kernel matches `v0.18.1` bit for bit (`self_check(graphs=True)` 48 of 48 bit-exact, `prompt_order` 430 of 430 weights exact).
+
+![Hy4-flash prompt processing speed: Release v0.18.1 vs v0.18.2](media/hy4-v0182-prefill.png)
+
+![Hy4-flash text generation speed: Release v0.18.1 vs v0.18.2](media/hy4-v0182-decode.png)
+
+![Hy4-flash direct single-chat verify latency and overall speedups: Release v0.18.1 vs v0.18.2](media/hy4-v0182-summary.png)
+
+Bare-engine prompt reading (prefill) throughput in `v0.18.2` (`1k` and `8k` full joint prefill; `32k` to `256k` full `0 -> ctx` for `C1` and joint 4,096-token chunks at full depth for `C2` to `C8`):
+
+| context | 1 chat (`C1`) | 2 chats (`C2`, total) | 4 chats (`C4`, total) | 8 chats (`C8`, total) | vs `v0.18.1` (`C1`) |
+|-|-|-|-|-|-|
+| `1k` | 946 tok/s | 1,087 tok/s | 1,176 tok/s | 1,214 tok/s | — |
+| `8k` cold / warm | 1,351 / 1,350 tok/s (`1,312` matrix) | 1,390 tok/s | 1,392 tok/s | 1,389 tok/s | +50 % cold / +43 % warm (direct) |
+| `32k` | 1,354 tok/s | 1,336 tok/s | 1,335 tok/s | 1,330 tok/s | ~+42 % |
+| `128k` | 1,300 tok/s (1.7 min) | 1,255 tok/s | 1,251 tok/s | 1,245 tok/s | ~5.9x (~10 min -> 1.7 min) |
+| `256k` | 1,233 tok/s (3.5 min) | 1,145 tok/s | 1,150 tok/s | 1,117 tok/s | ~6.0x (~21 min -> 3.5 min) |
+
+Bare-engine greedy speculative decode (`DFly2-B6` EXL3 3.5 + K3 head) across 8 simultaneous chats (`C8`) stays flat out to 256k tokens per chat (2M active tokens in memory, hitting 226.8 GB/s out of ~245 GB/s sustained GB10 LPDDR5X bandwidth, 92.6 %):
+
+| context per chat | `C8` verify round | `C8` draft round | `C8` total decode (per chat) | vs `v0.18.1` (`C8`, A/B bridged) |
+|-|-|-|-|-|
+| `1k` | 146.1 ms | 11.8 ms | 144.0 tok/s (18.0 / chat) | ~+36 % |
+| `8k` | 149.2 ms | 12.0 ms | 127.9 tok/s (16.0 / chat) | ~+24 % |
+| `32k` | 150.0 ms | 12.1 ms | 122.5 tok/s (15.3 / chat) | ~+39 % |
+| `128k` | 154.0 ms | 12.1 ms | 130.9 tok/s (16.4 / chat) | ~+68 % |
+| `256k` | 157.5 ms | 12.0 ms | 123.8 tok/s (15.5 / chat) | ~+93 % (~1.9x) |
+
+Direct single-chat (`C1`) price-table latency (`v0.18.1` vs `v0.18.2`, same harness): 4k verify chain-6 drops from 80.8 to 61.9 ms (+31 %), chain-8 drops from 92.8 to 66.1 ms (+40 %), DFly2 draft drops from 8.58 to 7.12 ms (+21 %), `step_ms` drops from 7.11 to 5.01 ms (+42 %), and 40k plain 1-token decode drops from 45.3 to 38.8 ms (+17 %), raising single-chat speculative decode from 38.1 to 48.8 tok/s (+28 % at 3.37 accepted tokens/round).
+
 ### 0.17.2 (`hy4-3.56` with `DFly2-B6` EXL3 3.5 + K3 head, `/v1/completions`)
 
 Measured on one DGX Spark on 2026-11-27 (`hy4-3.56`, `--max-len 262,144`, 8 lanes, `QSE_RUNNER_PIPE=1`, `HY4_JOINT_PREFILL=1`, `HY4_JOINT_GRAPH=1`, `HY4_PACK_GRAPH=1`, `cache_prompt: false`, `X-Tandem: raw`, thinking off, greedy, 3 rounds per workload, 74 requests total, 0 errors).

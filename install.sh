@@ -57,7 +57,10 @@ set -euo pipefail
 # Pinned versions
 # ---------------------------------------------------------------------------------------------
 
-# The engine release. v0.18.1 fixes card sampling normalization for HF top_k=-1 (Hy4-flash),
+# The engine release. v0.18.2 accelerates Hy4-flash prefill, decode, and multi-chat serving on
+# DGX Spark GB10 with 100% lossless (0-bit-diff) SM121a CUDA/Triton kernels, layer-major 8k prefill
+# windows, fused sparse indexer logits (rescuing 128k-256k prefill ~6x and 8-chat 256k decode ~2x),
+# side-slot vision with multimodal caching, and faster DFly2 drafting; v0.18.1 fixes card sampling normalization for HF top_k=-1 (Hy4-flash),
 # enforces ArgLoopGuard on bare-engine requests without an active supervisor, guards streaming when
 # no tool buffer is active (fixing an HTTP 500 on tool_choice="none" or tool-free streams), and adds
 # tools/calib_audit.py alongside the balanced 4-domain Hy4-flash EXL3 3.56 weights; v0.18.0 adds Thinking Machines Lab's Inkling-2-Mini (looped 26.4B MoE with
@@ -116,7 +119,7 @@ set -euo pipefail
 # engines. The raw path (X-Tandem: raw) decodes as in v0.3.0; v0.2.0-staircut is the StairCut paper's
 # version (merge c111fa7).
 # Any tag, branch or commit of the repository works here (TANDEM_REF=main for the newest code).
-TANDEM_REF="${TANDEM_REF:-v0.18.1}"
+TANDEM_REF="${TANDEM_REF:-v0.18.2}"
 TANDEM_REPO="${TANDEM_REPO:-https://github.com/TandemLLM/TandemEngine.git}"
 
 # The weights. The base checkpoint gives every tensor the NVFP4 overlays do not replace
