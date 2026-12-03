@@ -329,7 +329,9 @@ def test_every_pack_names_its_maker():
     kinds = {"0xBakeer": ("ours", "0xBakeer"), "nvidia": ("vendor", "NVIDIA"), "LiquidAI": ("vendor", "LiquidAI"),
              "turboderp": ("community", "turboderp"), "RecursiveSI": ("vendor", "Recursive"),
              "thinkingmachines": ("vendor", "Thinking Machines Lab"),
-             "Blackfrost-AI": ("vendor", "Blackfrost-AI")}
+             "Blackfrost-AI": ("vendor", "Blackfrost-AI"),
+             "openbmb": ("vendor", "OpenBMB"),
+             "tuevuong": ("community", "tuevuong")}
     seen = set()
     for m in registry.load_all()[0].values():
         for p in m["profiles"]:

@@ -256,11 +256,12 @@ def _value_regex(schema: dict, text: str, grammar) -> tuple[str, bool]:
 
 def forced_regex(tools: list[dict], allowed: list[str], many: bool = True, *,
                  grammar) -> tuple[str, dict[str, set[str]]]:
-    """Constrained-decoding regex for `tool_choice` required/named in `<function name="..."><param name="...">` form."""
-    text = grammar.avoiding(PARAM_CLOSE)
-    # Pure DFA regex (no lookahead) matching any text that does not contain `]]>`:
-    cdata_body = r"(?:[^\]]|\][^\]]|\]{2,}[^\]>])*\]?"
-    val_text = rf"(?:<!\[CDATA\[{cdata_body}\]\]>|{text})"
+    """Constrained-decoding regex for `tool_choice` required/named in `<function name="..."><param name="...">` form.
+
+    Uses compact `grammar.avoiding("</param>")` directly (which matches both plain values and `<![CDATA[...]]>`
+    payloads without blowing up DFA state count when joined with a `response_format` JSON schema constraint).
+    """
+    val_text = grammar.avoiding(PARAM_CLOSE)
     ws = grammar._S
     by_name = {}
     for t in tools:

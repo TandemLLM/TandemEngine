@@ -641,8 +641,8 @@ class MiniCPM5DSparkHead:
             from engine import kvpool as _kvp
             max_cap = int(srv.max_len)
             for i in range(L):
-                pk = _kvp.PagedBuffer((hk, max_cap, hd), 1, dt, dev, owner=pages.owner, name=f"dspark.k.{i}")
-                pv = _kvp.PagedBuffer((hk, max_cap, hd), 1, dt, dev, owner=pages.owner, name=f"dspark.v.{i}")
+                pk = _kvp.PagedBuffer((hk, max_cap, hd), 1, dt, dev, owner=pages.owner, name=f"draft.k.{i}")
+                pv = _kvp.PagedBuffer((hk, max_cap, hd), 1, dt, dev, owner=pages.owner, name=f"draft.v.{i}")
                 self._k_bufs.append(pages.add(pk).tensor)
                 self._v_bufs.append(pages.add(pv).tensor)
             self._kv_cap = max_cap
@@ -656,7 +656,8 @@ class MiniCPM5DSparkHead:
     def _ensure_kv_cap(self, need: int) -> None:
         pages = None if self.srv is None else getattr(self.srv.st, "pages", None)
         if self._paged and pages is not None:
-            pages.ensure(min(self._kv_cap, int(need)))
+            from engine.methods.side_slot import ensure_rows
+            ensure_rows(pages, int(need), self._kv_cap)
             return
         if need <= self._kv_cap:
             return
@@ -785,7 +786,17 @@ class MiniCPM5DSparkHead:
 
         toks, probs, conf = self.draft_step(anchor, p1, p1)
         self.last_conf = conf
-        use_p = conf if (self.use_conf and conf is not None) else probs
+        if self.use_conf and conf is not None:
+            # `confidence_head` predicts cumulative slot acceptance P(slot k accepted); convert to
+            # monotone conditional step probabilities so StairCut's product `reach *= p[k]` recovers conf[k].
+            prev_c = 1.0
+            use_p: list[float] = []
+            for c_val in conf[:self.depth]:
+                cv = min(prev_c, max(0.01, float(c_val)))
+                use_p.append(min(0.999, max(0.01, cv / max(prev_c, 1e-6))))
+                prev_c = cv
+        else:
+            use_p = probs[:self.depth]
         self._last_tokens = [[t] for t in toks[:self.depth]]
         self._last_probs = [[p] for p in use_p[:self.depth]]
 

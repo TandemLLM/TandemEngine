@@ -628,6 +628,7 @@ MODULES = (
     "engine/models/minicpm5_moe/knobs.py",
     "engine/models/minicpm5_moe/names.py",
     "engine/models/minicpm5_moe/spec.py",
+    "engine/models/minicpm5_moe/tokenizer.py",
     "engine/methods/formats/base.py",
     "engine/methods/formats/bf16.py",
     "engine/methods/formats/mxfp8.py",
@@ -682,6 +683,11 @@ def _profile_of(path: str) -> str:
     return f"minicpm5-15b-a2.5b-{low}"
 
 
+def _load_tokenizer(path: str):
+    from engine.models.minicpm5_moe.tokenizer import load_tokenizer
+    return load_tokenizer(path)
+
+
 FAMILY = build.Family(
     label="MiniCPM5-15B-A2.5B",
     model_id="minicpm5-15b-a2.5b",
@@ -690,11 +696,22 @@ FAMILY = build.Family(
     load=N.load,
     describe=describe,
     profile_of=_profile_of,
-    prefill_tok_s=6000.0,   # initial estimate; updated from Spark measured rows in Phase 4
+    prefill_tok_s=8500.0,   # measured served 8K prefill on DGX Spark GB10 (8,546 tok/s; 2K 10,069 tok/s)
     graphs=lambda: _S.get("MINICPM5_GRAPHS", "1") == "1",
     head=_head_hook,
+    tokenizer=_load_tokenizer,
     weights_info={"format": "nvfp4+mxfp8+bf16", "kv_cache": "bf16 (28 GQA 32Q/2KV layers, 28 KiB/tok)"},
 )
+
+
+def _minicpm5_fast_commit(st, path: list[int]) -> bool:
+    """Zero-launch fast commit for pure GQA prefix paths (`path == [0..n-1]`): KV rows are already in place."""
+    n = len(path)
+    if n == 0 or path == list(range(n)):
+        st.length += n
+        st.block = None
+        return True
+    return False
 
 
 def _minicpm5_precapture(srv, drafter) -> None:
@@ -729,8 +746,13 @@ def serve(a, ctx):
     out = build.serve(a, ctx, FAMILY)
     eng = out.get("engine")
     rt = getattr(eng, "fn", None)
+    if rt is not None:
+        rt._fast_commit_fn = _minicpm5_fast_commit
     if rt is not None and rt.device.type == "cuda" and FAMILY.graphs():
+        from engine.methods.passes.graphs import GraphCache
+        from engine.models.graph_set import GraphSet
         rt._joint_graphs = True
+        rt._joint_gc = rt.joint_graphs = GraphCache(GraphSet(), warmups=0)
         rt._joint_prefill = True
         rt._short_prompt_graphs = True
         rt._joint_policy = {

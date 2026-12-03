@@ -13,14 +13,14 @@ EFFORT = EffortSpec(
         ("xhigh", "xhigh"),
         ("max", "max"),
     ),
-    default="medium",
+    default=None,
 )
 
 SERVE_SPEC = ServeSpec(
     tool_format="xml_attr",
     side_slots=True,
     reasoning=ReasoningSpec(
-        opens_itself=True,
+        opens_itself=False,
         close="\n</think>\n\n",
         effort=EFFORT,
     ),

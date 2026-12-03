@@ -402,3 +402,124 @@ def test_dspark_markov_cs_exact_and_head_integration():
         assert all(0.0 < c < 1.0 for c in head.last_conf)
         srv.reset()
         assert head.st.length == 0
+
+
+def test_minicpm5_tokenizer_preserves_xml_tool_tags():
+    """`MiniCPM5Tokenizer` must keep `<function`/`<param`/`</param>`/`</function>` under `skip_special_tokens=True`."""
+    from engine.models.minicpm5_moe.tokenizer import MiniCPM5Tokenizer
+
+    vocab = {
+        0: "<s>", 1: "</s>", 18: "<function", 19: "</function>",
+        20: "<param", 21: "</param>", 100: ' name="write_file">',
+        101: ' name="path">/tmp/a.py', 130073: "<|im_end|>",
+    }
+
+    class _FakeTok:
+        all_special_tokens = ["<s>", "</s>", "<function", "</function>", "<param", "</param>", "<|im_end|>"]
+        all_special_ids = [0, 1, 18, 19, 20, 21, 130073]
+
+        def decode(self, ids, skip_special_tokens=False, **kw):
+            sids = set(self.all_special_ids) if skip_special_tokens else set()
+            return "".join(vocab[i] for i in ids if i not in sids)
+
+        def apply_chat_template(self, messages, *args, **kwargs):
+            return messages
+
+    wtok = MiniCPM5Tokenizer(_FakeTok())
+    seq = [0, 18, 100, 20, 101, 21, 19, 130073]
+    out = wtok.decode(seq, skip_special_tokens=True)
+    assert out == '<function name="write_file"><param name="path">/tmp/a.py</param></function>'
+    det = wtok.make_detokenizer(skip_special_tokens=True)
+    streamed = "".join(det.push(seq[:i]) for i in range(1, len(seq) + 1)) + det.flush(seq)
+    assert streamed == out
+
+    # String JSON arguments in assistant tool_calls are normalized to dicts for chat_template.jinja
+    norm = wtok.apply_chat_template([{
+        "role": "assistant",
+        "tool_calls": [{"function": {"name": "write_file", "arguments": '{"path": "/tmp/a.py"}'}}],
+    }])
+    assert norm[0]["tool_calls"][0]["function"]["arguments"] == {"path": "/tmp/a.py"}
+
+
+def test_minicpm5_mtp_drafter_pipe_and_fast_commit():
+    """Verify full `MTPTreeDrafter` + `QSE_RUNNER_PIPE` (`pre_commit_tree` + `fast_commit`) + `StairCut` prices."""
+    from engine.methods import walk as walk_mod
+    from engine.methods.mtp_drafter import MTPTreeDrafter
+    from engine.methods.staircut import PriceModel, StairCut
+    from engine.models.minicpm5_moe import dspark_head as DH
+
+    cfg = config_from_dict(_tiny_cfg_dict(n_layers=3))
+    raw = _make_raw_hf_weights(cfg, seed=53, dtype=torch.bfloat16)
+    loaded = N.host_loaded(cfg, raw)
+    model = D.describe(cfg, loaded, device="cpu", max_len=128, dtype=torch.bfloat16, tap_layers=(0, 1))
+    rt = Runtime(model, "cpu", 128)
+    rt._fast_commit_fn = D._minicpm5_fast_commit
+    srv = JointServing(rt, 128, D.FAMILY, cfg)
+    srv.loaded = loaded
+
+    H, I, nh, nkv, Dd = cfg.hidden_size, cfg.intermediate_size, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim
+    dcfg = DH.MiniCPM5DSparkConfig({
+        "hidden_size": H, "intermediate_size": I, "num_hidden_layers": 2,
+        "num_attention_heads": nh, "num_key_value_heads": nkv, "head_dim": Dd, "rms_norm_eps": 1e-6,
+        "vocab_size": cfg.vocab_size, "block_size": 7, "mask_token_id": 5, "target_layer_ids": [0, 1],
+        "markov_rank": 16, "enable_confidence_head": True, "confidence_head_with_markov": True,
+    })
+    g = torch.Generator().manual_seed(29)
+    r = lambda *s: (torch.randn(s, generator=g) * 0.05).to(torch.bfloat16)
+    dW = {
+        "fc.weight": r(H, 2 * H), "hidden_norm.weight": torch.ones(H, dtype=torch.bfloat16),
+        "norm.weight": torch.ones(H, dtype=torch.bfloat16),
+        "markov_head.markov_w1.weight": r(cfg.vocab_size, 16),
+        "markov_head.markov_w2.weight": r(cfg.vocab_size, 16),
+        "confidence_head.proj.weight": r(1, H + 16), "confidence_head.proj.bias": torch.zeros(1, dtype=torch.bfloat16),
+    }
+    for i in range(2):
+        p = f"layers.{i}."
+        dW[p + "input_layernorm.weight"] = torch.ones(H, dtype=torch.bfloat16)
+        dW[p + "post_attention_layernorm.weight"] = torch.ones(H, dtype=torch.bfloat16)
+        dW[p + "self_attn.q_norm.weight"] = torch.ones(Dd, dtype=torch.bfloat16)
+        dW[p + "self_attn.k_norm.weight"] = torch.ones(Dd, dtype=torch.bfloat16)
+        dW[p + "self_attn.q_proj.weight"] = r(nh * Dd, H)
+        dW[p + "self_attn.k_proj.weight"] = r(nkv * Dd, H)
+        dW[p + "self_attn.v_proj.weight"] = r(nkv * Dd, H)
+        dW[p + "self_attn.o_proj.weight"] = r(H, nh * Dd)
+        dW[p + "mlp.gate_proj.weight"] = r(I, H)
+        dW[p + "mlp.up_proj.weight"] = r(I, H)
+        dW[p + "mlp.down_proj.weight"] = r(H, I)
+
+    dmodel = DH.MiniCPM5DSparkModel(
+        dcfg, dW, loaded.W["embed_tokens.weight"], loaded.W["lm_head.weight"], proj_mode="bf16", head_mode="bf16",
+    )
+    DH._attach_taps(srv, dcfg.target_layer_ids, H, torch.device("cpu"), torch.bfloat16)
+    head = DH.MiniCPM5DSparkHead(srv, dmodel, dcfg.target_layer_ids, markov_mode="cs", use_conf=True)
+    srv.heads["dspark"] = head
+    assert not hasattr(head, "fixed_width")
+
+    pm = PriceModel.load(os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "ops", "prices", "minicpm5-15b-a2.5b", "minicpm5-15b-a2.5b-nvfp4.dgx-spark.json",
+    ))
+    assert pm.prior(1, "spec", 4) is not None and pm.prior(1, "prime", 4) is not None
+    drafter = MTPTreeDrafter(srv, head, StairCut(pm, siblings=False), None)
+    drafter.wants_rows = True
+    drafter.hidden_free = True
+
+    prompt = [3, 9, 15, 22, 31, 40, 5, 11, 17, 25]
+    srv.reset()
+    drafter.reset()
+    lg = srv.forward(prompt, 0, prompt=True)
+    drafter.sync(prompt, srv.hidden_post_norm[0], 0)
+    ctx = list(prompt) + [int(lg[0, -1].argmax())]
+    pos = len(prompt)
+    for _ in range(4):
+        tree = drafter.propose_tree(ctx, 7)
+        assert tree is not None and len(tree.tokens) >= 2
+        vlg = srv.forward_tree(torch.tensor(tree.tokens), tree.parents, pos)
+        path, new = walk_mod.accept_tree(tree, vlg.argmax(-1).tolist())
+        drafter.sync([int(tree.tokens[i]) for i in path], srv.hidden_post_norm[0, :len(path)], pos, rows=path)
+        srv.commit_tree(path)
+        drafter.observe(new)
+        pos += len(path)
+        ctx.extend(new)
+    assert srv.st.length == pos
+    assert head.st.length == pos - len(path) + 1 or head._primed_to <= pos
