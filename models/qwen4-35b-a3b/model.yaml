@@ -89,7 +89,7 @@ assets:
   source: Public on Hugging Face; downloads the three classifiers when Laya is on.
 profiles:
 - id: qwen4-35b-a3b-nvfp4
-  label: ModelOpt NVFP4 + FP8 dense + FP8 PLE (DFlash2)
+  label: NVFP4 (DFlash2)
   format: nvfp4
   bpw: 4.5
   disk_gb: 46.92
@@ -206,6 +206,11 @@ parallel:
         rounds: 3
 memory:
   parts:
+  - id: drafter
+    label: Causal DFlash2 drafter + KV slab
+    gib: 1.57
+    kind: fixed
+    source: 'Measured on DGX Spark GB10 live 8-lane server (2026-12-04): RadixArk/Qwen4-35B-A3B-Dflash2 weights + KV slab (1.57 GiB).'
   - id: engine
     label: Engine state, CUDA graphs, and DFlash2 ring TapSink (slot 0)
     gib: 4.2
@@ -303,8 +308,8 @@ components:
   what: Lets the model read images sent in messages.
   default: true
   required: false
-  memory_gib: 1.79
-  memory_max_gib: 2.3
+  memory_gib: 4.78
+  memory_max_gib: 5.28
   elastic: false
   disk_gb: 0.0
   depends_on: []
@@ -315,7 +320,7 @@ components:
       'off': 'off'
   assets: []
   docs: docs/server.md
-  note: Bundled 27-layer ViT run in FP32 with TF32 off (1.79 GB weights) + encoded image cache (--image-cache-mb 512).
+  note: Bundled 27-layer ViT run in FP32 with TF32 off (4.78 GiB on GPU) + encoded image cache (--image-cache-mb 512).
 - id: prompt_cache
   label: Conversation cache
   group: caches
