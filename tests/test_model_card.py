@@ -127,6 +127,19 @@ def test_the_minicpm5_card_covers_its_packs():
     return "all three MiniCPM5-15B-A2.5B packs: thinking, tools, structured, text-only"
 
 
+def test_the_qwen4_card_reads_images_with_the_tower_loaded():
+    """Qwen4-35B-A3B bundles the 27-layer `model.visual.*` tower; `/v1/models` reports `vision: true`
+    when `--vision on` loaded the tower and `false` when `--vision off` skipped it."""
+    for pack in ("qwen4-35b-a3b-nvfp4",):
+        c = model_card.card(_facts(pack=pack))
+        assert c["model"] == "qwen4-35b-a3b" and c["label"] == "Qwen4-35B-A3B", c
+        caps = c["capabilities"]
+        assert caps["thinking"] is True and caps["tools"] is True and caps["vision"] is True, caps
+        assert caps["parallel_tool_calls"] is True and caps["structured"] is True, caps
+        assert model_card.card(_facts(pack=pack, vision=False))["capabilities"]["vision"] is False
+    return "Qwen4-35B-A3B pack: thinking, tools, structured, vision with tower"
+
+
 def test_every_weight_profile_has_its_card():
     """OPS-224: the Flint profiles served without a card.json, so `/v1/models` said no thinking and
     the identity note named the default model. Every weight profile (ops/profiles/<name>.env) is

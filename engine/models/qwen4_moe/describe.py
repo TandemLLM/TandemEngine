@@ -35,6 +35,7 @@ from engine.methods.manifest import Manifest
 from engine.methods.ops.base import ROWS, Op, Props, Residual, Section, StateDecl, Step, View, check_regime, composite
 from engine.methods.ops.embed import Embed
 from engine.methods.ops.head import Head
+from engine.methods.ops.image_rows import ImageRows
 from engine.methods.ops.linear import Linear
 from engine.methods.ops.mix_gdn import MixGDN
 from engine.methods.ops.pick import Pick
@@ -297,6 +298,68 @@ def _build_rope_tables(max_len: int, rotary_dim: int, theta: float, device, dtyp
 
 
 # ------------------------------------------------------------------ 4-stream Hyper-Connections Residual
+try:
+    import triton as _triton
+    import triton.language as _tl
+    _HAVE_TRITON = True
+except Exception:  # noqa: BLE001
+    _HAVE_TRITON = False
+
+if _HAVE_TRITON:
+
+    @_triton.jit
+    def _qwen4_hc_mix_up_kernel(
+        A, N_ptr, W, OUT,
+        M, H, R,
+        s_am, s_nm, s_wn, s_om,
+        BM: _tl.constexpr, BN: _tl.constexpr, BK: _tl.constexpr,
+    ):
+        """Fused chunk HC up-projection + sigmoid*n + 4-stream mean (zero `[M, 4H]` intermediate)."""
+        pm = _tl.program_id(0)
+        pn = _tl.program_id(1)
+        rm = pm * BM + _tl.arange(0, BM)
+        rn = pn * BN + _tl.arange(0, BN)
+        mm = rm < M
+        mn = rn < H
+        acc_x = _tl.zeros((BM, BN), dtype=_tl.float32)
+        for s in _tl.static_range(4):
+            row_w = s * H + rn
+            u = _tl.zeros((BM, BN), dtype=_tl.float32)
+            for k0 in range(0, R, BK):
+                rk = k0 + _tl.arange(0, BK)
+                mk = rk < R
+                a_blk = _tl.load(A + rm[:, None] * s_am + rk[None, :], mask=mm[:, None] & mk[None, :], other=0.0).to(_tl.bfloat16)
+                w_blk = _tl.load(W + row_w[:, None] * s_wn + rk[None, :], mask=mn[:, None] & mk[None, :], other=0.0).to(_tl.bfloat16)
+                u = _tl.dot(a_blk, _tl.trans(w_blk), u)
+            sig_u = _tl.sigmoid(u.to(_tl.bfloat16).to(_tl.float32)).to(_tl.bfloat16).to(_tl.float32)
+            n_blk = _tl.load(N_ptr + rm[:, None] * s_nm + (s * H + rn)[None, :], mask=mm[:, None] & mn[None, :], other=0.0).to(_tl.float32)
+            acc_x += sig_u * n_blk
+        out_blk = (acc_x * 0.25).to(_tl.bfloat16)
+        _tl.store(OUT + rm[:, None] * s_om + rn[None, :], out_blk, mask=mm[:, None] & mn[None, :])
+
+
+def _hc_mix_up_chunk(a: torch.Tensor, n: torch.Tensor, wu: torch.Tensor, hc: int) -> torch.Tensor:
+    """Fast chunk HC up-mix: Triton fused TC kernel on CUDA bf16 (`hc == 4`), else torch."""
+    M = int(a.shape[0])
+    H = int(n.shape[1]) // hc
+    R = int(a.shape[1])
+    if _HAVE_TRITON and a.is_cuda and a.dtype == torch.bfloat16 and n.dtype == torch.bfloat16 and hc == 4 and R >= 16:
+        ac = a.contiguous()
+        nc = n.contiguous()
+        wc = wu.contiguous()
+        out = torch.empty((M, H), dtype=torch.bfloat16, device=a.device)
+        BM, BN, BK = 64, 64, 64
+        grid = ((M + BM - 1) // BM, (H + BN - 1) // BN)
+        _qwen4_hc_mix_up_kernel[grid](
+            ac, nc, wc, out, M, H, R,
+            ac.stride(0), nc.stride(0), wc.stride(0), out.stride(0),
+            BM=BM, BN=BN, BK=BK, num_warps=4, num_stages=2,
+        )
+        return out
+    u = F.linear(a, wu.to(a.dtype))
+    return (torch.sigmoid(u.float()) * n.float()).view(M, hc, H).mean(1).to(a.dtype)
+
+
 def _hc_w_f32(w) -> torch.Tensor:
     return w.dequant(torch.float32) if hasattr(w, "dequant") else w.float()
 
@@ -371,13 +434,11 @@ class Qwen4MixerHC(Residual):
         R = int(up.q.shape[1]) if hasattr(up, "q") else int(up.shape[1])
 
         def _chunk_mix(n: torch.Tensor):
-            wd = down.dequant().to(n.dtype) if hasattr(down, "dequant") else down.to(n.dtype)
-            wu = up.dequant().to(n.dtype) if hasattr(up, "dequant") else up.to(n.dtype)
+            wd = down.dequant(n.dtype) if hasattr(down, "dequant") else down.to(n.dtype)
             di = F.linear(n, wd).float()
             a = F.silu(di[:, :R].to(n.dtype).float() / hc).to(n.dtype)
-            u = F.linear(a, wu)
-            x = (torch.sigmoid(u.float()) * n.float()).view(n.shape[0], hc, -1).mean(1).to(n.dtype)
-            return x, di
+            wu = up.dequant(n.dtype) if hasattr(up, "dequant") else up
+            return _hc_mix_up_chunk(a, n, wu, hc), di
 
         if self.fused_mix and int8:
             def mix(n):
@@ -484,12 +545,13 @@ class Qwen4MixerHC(Residual):
 
 
 # ------------------------------------------------------------------ Multimodal ImageRows for 4-stream HC
-class Qwen4ImageRows(Op):
+class Qwen4ImageRows(ImageRows):
     """Inject vision embeddings repeated across `hc_count` streams + stage 3D M-RoPE on chunk prefill."""
 
     name = "qwen4.image_rows"
 
     def __init__(self, hc_count: int, rope_cos: torch.Tensor, rope_sin: torch.Tensor, inv_freq: torch.Tensor):
+        super().__init__(rope=None)
         self.hc = int(hc_count)
         self.cos = rope_cos
         self.sin = rope_sin
@@ -909,21 +971,28 @@ class _Qwen4GDNKernels:
         from tools import fn_seq_kernels as SK
         M = int(y.shape[0])
         if M > BLOCK_ROWS and write:
-            # Prompt chunk: fold any parked rows first, then run fast WY chunked gated delta rule.
+            # Prompt chunk: fold any parked rows first, then run fused Triton WY prefill (2 kernels vs ~2k PyTorch).
             if pre is not None:
                 _Qwen4GDNKernels.flush(S, pre, key_dim, rep)
-            from engine import gdn as GDN
             H, Dk, Dv = S.shape[-3:]
             q = y[:, :key_dim].view(1, M, -1, Dk)
             k = y[:, key_dim:2 * key_dim].view(1, M, -1, Dk)
-            if rep > 1:
-                q = q.repeat_interleave(rep, dim=2)
-                k = k.repeat_interleave(rep, dim=2)
             v = y[:, 2 * key_dim:2 * key_dim + H * Dv].view(1, M, H, Dv)
-            out, s_new = GDN.chunk_gated_delta_rule(
-                q, k, v, g.unsqueeze(0), beta.unsqueeze(0),
-                state=S, output_final_state=True,
-            )
+            from tools.gdn_prefill_kernels import CHUNK as GDN_CHUNK, fused_chunk_prefill, fused_prefill_refusal
+            if M > GDN_CHUNK and not fused_prefill_refusal(GDN_CHUNK):
+                out, s_new = fused_chunk_prefill(
+                    q, k, v, g.unsqueeze(0), beta.unsqueeze(0),
+                    state=S, chunk_size=GDN_CHUNK, bv=16, view=True,
+                )
+            else:
+                from engine import gdn as GDN
+                if rep > 1:
+                    q = q.repeat_interleave(rep, dim=2)
+                    k = k.repeat_interleave(rep, dim=2)
+                out, s_new = GDN.chunk_gated_delta_rule(
+                    q, k, v, g.unsqueeze(0), beta.unsqueeze(0),
+                    state=S, output_final_state=True,
+                )
             S.copy_(s_new)
             return out.squeeze(0).to(y.dtype).contiguous()
         out = SK.gdn_rows(y, key_dim, g, beta, S, tiles, ctl, rep, write, pre=pre)
@@ -1062,8 +1131,8 @@ class Qwen4QSAAttnOp(Op):
     name = "qwen4.attn_qsa"
     stateful = True
     cls_key = "qsa"
-    # Commit updates variable-length completed QSA blocks (`[L//4, (L+n)//4)`), so run commit eagerly.
-    commit_graph = False
+    # Graph-safe commit: computes fixed `ceil(n / ratio)` pool slots purely on GPU tensors with zero host reads.
+    commit_graph = True
 
     def __init__(
         self,
@@ -1115,6 +1184,9 @@ class Qwen4QSAAttnOp(Op):
         self.iq_sc = f"qsa.iq.{li}"
         self.sel_sc = f"qsa.sel.{li}"
         self._own_cols = _qsa_own_cols(self.ratio)
+        max_nb = (BLOCK_ROWS + self.ratio - 1) // self.ratio + 1
+        self._commit_j = torch.arange(max_nb, device=self.cos.device, dtype=torch.int64)
+        self._commit_u = torch.arange(self.ratio, device=self.cos.device, dtype=torch.int64)
 
     def weights(self) -> dict:
         out = {"qw": self.qw, "kw": self.kw, "qln": self.qln, "kln": self.kln}
@@ -1343,7 +1415,7 @@ class Qwen4QSAAttnOp(Op):
                     od = F.scaled_dot_product_attention(q_d, k_d, v_d, attn_mask=(k_pos <= q_pos))
                 o_parts.append(od.squeeze(0).transpose(0, 1).contiguous())
             if dense_end < M:
-                # Sparse suffix: score against pooled blocks, select top_blocks + tail, run `attn_rows` in tiles.
+                # Sparse suffix: tiled BF16-TC scoring + QSA selection + `attn_rows` (bounded temp VRAM at 128k/262k).
                 n_sp = M - dense_end
                 iq_raw = iqk_p[dense_end:, :nhi * ihd].view(n_sp, nhi, ihd)
                 iq_sp = _apply_partial_rope(
@@ -1351,30 +1423,33 @@ class Qwen4QSAAttnOp(Op):
                     cos_r[dense_end:].unsqueeze(1),
                     sin_r[dense_end:].unsqueeze(1),
                 )
-                pool_all = st[self.pool_key][:b_new]  # [b_new, ihd]
-                # [n_sp, nhi, b_new] -> relu -> sum over nhi -> / sqrt(ihd)
-                sc = torch.einsum("mhd,bd->mhb", iq_sp.float(), pool_all.float()).relu().sum(dim=1) * (ihd ** -0.5)
+                pool_t = st[self.pool_key][:b_new].T.contiguous()  # [ihd, b_new]
                 q_vis = torch.arange(L + dense_end + 1, L + M + 1, device=q.device, dtype=torch.int32)
                 comp_blk = q_vis // ratio
                 b_idx = torch.arange(b_new, device=q.device, dtype=torch.int32)[None, :]
-                sc = sc.masked_fill(b_idx >= comp_blk[:, None], float("-inf")).contiguous()
-                tail_pos = (
-                    comp_blk[:, None] * ratio + torch.arange(ratio - 1, device=q.device, dtype=torch.int32)[None, :]
-                ).contiguous()
+                tail_u = torch.arange(ratio - 1, device=q.device, dtype=torch.int32)[None, :]
                 nsel = max(self.budget + ratio + 12, 2064)
-                sel = torch.zeros((n_sp, nsel), dtype=torch.int32, device=q.device)
-                SK.qsa_select(sc, tail_pos, sel)
-                ctl_sp = torch.zeros((n_sp, 4), dtype=torch.int32, device=q.device)
-                ctl_sp[:, 0] = self.budget + (q_vis - comp_blk * ratio)
-                ctl_sp[:, 1] = L + M  # every position < L+M is already in cache
-                ctl_sp[:, 2] = 0
                 tile = 512
+                sel_tile = torch.zeros((min(n_sp, tile), nsel), dtype=torch.int32, device=q.device)
+                ctl_tile = torch.zeros((min(n_sp, tile), 4), dtype=torch.int32, device=q.device)
                 anc_tile = torch.zeros((min(n_sp, tile), SK.ANC), dtype=torch.int32, device=q.device)
                 q_sp = q[dense_end:]
+                scale_i = ihd ** -0.5
                 for s0 in range(0, n_sp, tile):
                     s1 = min(s0 + tile, n_sp)
+                    nt = s1 - s0
+                    sc_t = torch.matmul(iq_sp[s0:s1], pool_t).float().relu_().sum(dim=1).mul_(scale_i)
+                    cb_t = comp_blk[s0:s1]
+                    sc_t.masked_fill_(b_idx >= cb_t[:, None], float("-inf"))
+                    tail_t = (cb_t[:, None] * ratio + tail_u).contiguous()
+                    sel_cur = sel_tile[:nt]
+                    SK.qsa_select(sc_t.contiguous(), tail_t, sel_cur)
+                    ctl_cur = ctl_tile[:nt]
+                    ctl_cur[:, 0] = self.budget + (q_vis[s0:s1] - cb_t * ratio)
+                    ctl_cur[:, 1] = L + M  # every position < L+M is already in cache
+                    ctl_cur[:, 2] = 0
                     o_parts.append(
-                        SK.attn_rows(q_sp[s0:s1], kc, vc, ctl_sp[s0:s1], anc_tile[:s1 - s0], sel[s0:s1], ks=ks, vs=vs)
+                        SK.attn_rows(q_sp[s0:s1], kc, vc, ctl_cur, anc_tile[:nt], sel_cur, ks=ks, vs=vs)
                     )
             o_full = o_parts[0] if len(o_parts) == 1 else torch.cat(o_parts, dim=0)
             return (o_full.reshape(M, Hq * D) * torch.sigmoid(gate)).to(self.dtype)
@@ -1480,22 +1555,41 @@ class Qwen4QSAAttnOp(Op):
                     st[vs_k].index_copy_(1, dst, st[vs_k].index_select(1, src))
                 st[ik_k].index_copy_(0, dst, st[ik_k].index_select(0, src))
             # Pool any newly completed 4-token blocks in [L, L + n)
-            L = int(st.length)
-            b0 = L // ratio
-            b1 = (L + int(cctx.n)) // ratio
-            if b1 > b0:
-                ik = st[ik_k]
-                delta = int(getattr(st, "delta", 0))
-                nb = b1 - b0
-                if ik.is_cuda and ik.dtype == torch.bfloat16 and ratio == 4 and ihd == 128:
-                    from tools import fn_seq_kernels as SK
-                    slots = torch.arange(b0 * 4, b1 * 4, device=ik.device, dtype=torch.int32).view(nb, 4)
-                    posb = torch.arange(b0, b1, device=ik.device, dtype=torch.int32) * 4 + delta
-                    SK.qsa_pool(ik, slots, posb, self.kln, self.cos, self.sin, eps, out=st[pool_k][b0:b1])
-                else:
-                    raw = ik[b0 * ratio:b1 * ratio].view(nb, ratio, ihd)
-                    starts = torch.arange(b0, b1, device=ik.device, dtype=torch.long) * ratio + delta
-                    st[pool_k][b0:b1].copy_(_pool_blocks_torch(raw, self.kln, self.cos, self.sin, ratio, eps, starts))
+            ik = st[ik_k]
+            n_tok = int(cctx.n)
+            if ik.is_cuda and ik.dtype == torch.bfloat16 and ratio == 4 and ihd == 128 and n_tok <= BLOCK_ROWS:
+                # 100% CUDA-graph-capturable: fixed `nb_max = ceil(n/4)`, zero host reads, invalid rows write to
+                # `b1 + j` (strictly distinct, strictly `< cap`, never touching completed blocks `[0, b1 - 1]`).
+                from tools import fn_seq_kernels as SK
+                nb_max = (n_tok + ratio - 1) // ratio
+                L_t = dst[0]
+                delta_t = cctx.rb["d"]["pos"][0] - L_t
+                b0 = torch.div(L_t, ratio, rounding_mode="floor")
+                b1 = torch.div(L_t + n_tok, ratio, rounding_mode="floor")
+                j = self._commit_j[:nb_max]
+                valid = j < (b1 - b0)
+                blk = b0 + j
+                slots = torch.where(valid[:, None], blk[:, None] * ratio + self._commit_u[None, :], 0).to(torch.int32)
+                posb = torch.where(valid, (blk * ratio + delta_t).clamp_min(0), 0).to(torch.int32)
+                dst_row = torch.where(valid, blk, b1 + j)
+                own = SK.qsa_pool(ik, slots, posb, self.kln, self.cos, self.sin, eps)
+                st[pool_k].index_copy_(0, dst_row, own)
+            else:
+                L = int(st.length)
+                b0 = L // ratio
+                b1 = (L + n_tok) // ratio
+                if b1 > b0:
+                    delta = int(getattr(st, "delta", 0))
+                    nb = b1 - b0
+                    if ik.is_cuda and ik.dtype == torch.bfloat16 and ratio == 4 and ihd == 128:
+                        from tools import fn_seq_kernels as SK
+                        slots = torch.arange(b0 * 4, b1 * 4, device=ik.device, dtype=torch.int32).view(nb, 4)
+                        posb = (torch.arange(b0, b1, device=ik.device, dtype=torch.int32) * 4 + delta).clamp_min(0)
+                        SK.qsa_pool(ik, slots, posb, self.kln, self.cos, self.sin, eps, out=st[pool_k][b0:b1])
+                    else:
+                        raw = ik[b0 * ratio:b1 * ratio].view(nb, ratio, ihd)
+                        starts = (torch.arange(b0, b1, device=ik.device, dtype=torch.long) * ratio + delta).clamp_min(0)
+                        st[pool_k][b0:b1].copy_(_pool_blocks_torch(raw, self.kln, self.cos, self.sin, ratio, eps, starts))
 
         return Step(self.name, f"{self.name}.commit", run, _R, stateful=True, lanes="each",
                     launches=("index_copy", "qsa_pool"), scalars={"layer": self.layer})
@@ -1945,6 +2039,7 @@ MODULES = (
     "engine/methods/ops/base.py",
     "engine/methods/ops/embed.py",
     "engine/methods/ops/head.py",
+    "engine/methods/ops/image_rows.py",
     "engine/methods/ops/linear.py",
     "engine/methods/ops/mix_gdn.py",
     "engine/methods/ops/norm_gated.py",
@@ -1960,6 +2055,7 @@ MODULES = (
     "engine/vision.py",
     "tools/fn_kernels.py",
     "tools/fn_seq_kernels.py",
+    "tools/gdn_prefill_kernels.py",
     "tools/k_mxfp8_moe.py",
     "tools/k_nvfp4_moe.py",
     "tools/k_sm121_mma.py",
@@ -1990,13 +2086,16 @@ def _head_hook(srv):
 
 
 def _vision_hook(path: str, cfg: Qwen4MoeConfig, device):
-    from engine.vision import load_tower, load_vision_config
+    from engine.vision import VisionTower, load_vision_config
 
-    def _tower_of(snap: str, dev):
-        tower = load_tower(snap, dev)
-        if tower is not None and torch.device(dev).type == "cuda":
-            # Keep vision tower in FP32 with TF32 disabled to avoid SM121a BF16 Conv3d/GELU NaN drift.
-            tower.t = {k: (v.float() if torch.is_tensor(v) and v.is_floating_point() else v) for k, v in tower.t.items()}
+    def _tower_of(vcfg):
+        if vcfg is None:
+            return None
+        dev = torch.device(device)
+        # Keep vision tower in FP32 with TF32 disabled on CUDA to avoid SM121a BF16 Conv3d/GELU NaN drift.
+        dt = torch.float32 if dev.type == "cuda" else torch.bfloat16
+        tower = VisionTower.from_checkpoint(path, vcfg, device=device, dtype=dt)
+        if dev.type == "cuda":
             orig_enc = tower.encode
 
             def _fp32_encode(pv, grid):
@@ -2040,14 +2139,14 @@ FAMILY = build.Family(
     load=N.load,
     describe=describe,
     profile_of=_profile_of,
-    prefill_tok_s=4500.0,
+    prefill_tok_s=4000.0,
     graphs=lambda: _S.get("QWEN4_GRAPHS", "1") == "1",
     head=_head_hook,
     vision=_vision_hook,
     tokenizer=_load_tokenizer,
     weights_info={
-        "format": "nvfp4+fp8-ple+bf16",
-        "kv_cache": "bf16 (10 QSA 16Q/2KV D=256 layers, 20 KiB/tok + 30 GDN states 60 MiB)",
+        "format": "nvfp4+fp8-ple+fp8-dense",
+        "kv_cache": "bf16 (10 QSA 16Q/2KV D=256 layers, 25 KiB/tok + 30 GDN states 60 MiB)",
     },
 )
 

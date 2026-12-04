@@ -43,7 +43,7 @@ except Exception:  # noqa: BLE001
     _HAVE_TRITON = False
 
 _RING_TAP_CAP = 8448
-_PACK_GRAPHS = 12
+_PACK_GRAPHS = 24
 _SHARED_DFLASH2: dict = {}
 
 
@@ -552,7 +552,9 @@ class Qwen4DFlash2Model:
 
 class _PackedDraftGraph:
     def __init__(self, heads: tuple):
+        from engine import capture_lock
         self.heads = heads
+        self.stream = capture_lock.lease_stream()
         self.graph: torch.cuda.CUDAGraph | None = None
         self.out: torch.Tensor | None = None
         dev = heads[0].m.device
@@ -572,21 +574,22 @@ class _PackedDraftGraph:
         from engine import capture_lock
         m = self.heads[0].m
         self.stage()
-        s = torch.cuda.Stream()
-        s.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(s):
+        self.stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(self.stream):
             for _ in range(2):
                 m.draft_batch(self._anchors, self._starts, m._k_slab, m._v_slab, self._ok, self._slots)
-        torch.cuda.current_stream().wait_stream(s)
+        torch.cuda.current_stream().wait_stream(self.stream)
         self.graph = torch.cuda.CUDAGraph()
-        with capture_lock.LOCK, torch.cuda.graph(self.graph):
+        with capture_lock.LOCK, torch.cuda.graph(self.graph, stream=self.stream):
             self.out = m.draft_batch(self._anchors, self._starts, m._k_slab, m._v_slab, self._ok, self._slots)
         torch.cuda.synchronize()
 
     def release(self) -> None:
+        from engine import capture_lock
         if self.graph is not None:
             self.graph.reset()
             self.graph = None
+            capture_lock.give_back(self.stream)
 
 
 class Qwen4DFlash2Head:
@@ -604,8 +607,11 @@ class Qwen4DFlash2Head:
         self.depth = c.slots
         self.max_width = c.block_size
         self.W = c.window
+        dev = model.device
+        pin = dev.type == "cuda"
         self._kv_slot, self.k, self.v = model.alloc_kv_slot()
-        self.tag = torch.full((self.W,), -1, dtype=torch.long)
+        self.tag = torch.full((self.W,), -1, dtype=torch.long, device=dev)
+        self._blk_ar = torch.arange(c.block_size, dtype=torch.long, device=dev)[:, None]
         self.fed = 0
         self.gen = None
         self.st = type("Qwen4DFlash2State", (), {"length": 0})()
@@ -615,17 +621,17 @@ class Qwen4DFlash2Head:
         self._pend: tuple[int, int] | None = None
         self.stats = {"drafts": 0, "context_rows": 0}
 
-        dev = model.device
-        pin = dev.type == "cuda"
         self._slot_t = (
             torch.tensor([self._kv_slot], dtype=torch.int64, device=dev)
             if self._kv_slot is not None else None
         )
         self._h = {
             "i": torch.zeros(2, dtype=torch.long, pin_memory=pin),
-            "ok": torch.zeros((c.block_size, self.W), dtype=torch.bool, pin_memory=pin),
         }
-        self._d = {k: torch.zeros_like(v, device=dev) for k, v in self._h.items()}
+        self._d = {
+            "i": torch.zeros(2, dtype=torch.long, device=dev),
+            "ok": torch.zeros((c.block_size, self.W), dtype=torch.bool, device=dev),
+        }
         self._copied = torch.cuda.Event() if pin else None
         self.graph = None if not (graph and pin) else False
         self._gout: torch.Tensor | None = None
@@ -683,21 +689,20 @@ class Qwen4DFlash2Head:
         slots = pos % self.W
         self.k.index_copy_(2, slots, keys)
         self.v.index_copy_(2, slots, vals)
-        self.tag[slots.cpu()] = torch.arange(lo, n, dtype=torch.long)
+        self.tag.index_copy_(0, slots, pos)
         self.fed = n
         self.stats["context_rows"] += int(n - lo)
 
     def _stage(self, anchor: int, n: int) -> None:
         tag = self.tag
         ok = (tag >= max(n - self.W + 1, 0)) & (tag < n)
-        pos = torch.arange(self.m.cfg.block_size)[:, None] + n
+        pos = self._blk_ar + int(n)
+        self._d["ok"].copy_(ok[None, :] & ((pos - tag[None, :]) < self.W))
         if self._copied is not None:
             self._copied.synchronize()
-        self._h["ok"].copy_(ok[None, :] & (pos - tag[None, :] < self.W))
         self._h["i"][0] = int(anchor)
         self._h["i"][1] = int(n)
-        for k, t in self._h.items():
-            self._d[k].copy_(t, non_blocking=True)
+        self._d["i"].copy_(self._h["i"], non_blocking=True)
         if self._copied is not None:
             self._copied.record()
         self.stats["drafts"] += 1
@@ -714,14 +719,15 @@ class Qwen4DFlash2Head:
 
     def _capture(self) -> None:
         from engine import capture_lock
-        s = torch.cuda.Stream()
+        # SPD-223: lease a dedicated capture stream so evicting another graph's pool never frees this stream's cuBLAS workspace.
+        s = self._stream = getattr(self, "_stream", None) or capture_lock.lease_stream()
         s.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(s):
             for _ in range(2):
                 self._draft_once()
         torch.cuda.current_stream().wait_stream(s)
         g = torch.cuda.CUDAGraph()
-        with capture_lock.LOCK, torch.cuda.graph(g):
+        with capture_lock.LOCK, torch.cuda.graph(g, stream=s):
             self._gout = self._draft_once()
         torch.cuda.synchronize()
         self.graph = g
@@ -785,6 +791,10 @@ class Qwen4DFlash2Head:
 
 def _attach_taps(srv, tap_keys: tuple[int, ...], hidden: int, device, dtype: torch.dtype) -> None:
     srv.st.taps = TapSink(tap_keys, cap=_RING_TAP_CAP, hidden=hidden, device=device, dtype=dtype, ring=True)
+    # Drop any graphs captured before `st.taps` was attached (e.g. load-time self_check) so replays write taps.
+    gc = getattr(srv, "gc", None)
+    if gc is not None and hasattr(gc, "drop"):
+        gc.drop()
 
 
 def build_dflash2_head(srv, cfg, loaded, path: str, log=print) -> tuple[str, Qwen4DFlash2Head]:

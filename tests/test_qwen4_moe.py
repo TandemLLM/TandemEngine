@@ -940,6 +940,29 @@ def test_tokenizer_effort_and_xml_tools():
     wrap.apply_chat_template([{"role": "user", "content": "hi"}], enable_thinking=True, reasoning_effort="medium")
     assert raw_tok.last_call[1]["reasoning_effort"] == "high"
 
+    # Strict `Qwen4Tokenizer` raises on unknown kwargs like `tool_choice`; wrapper must strip them cleanly.
+    class Qwen4Tokenizer(_FakeTok):
+        def apply_chat_template(
+            self, conversation, tools=None, add_generation_prompt=True, tokenize=False,
+            enable_thinking=None, reasoning_effort=None, **kw,
+        ):
+            if kw:
+                raise TypeError(f"unsupported apply_chat_template arguments: {', '.join(sorted(kw))}")
+            self.last_call = (conversation, {"tools": tools, "enable_thinking": enable_thinking, "reasoning_effort": reasoning_effort})
+            return "strict-rendered"
+
+    strict_tok = Qwen4Tokenizer()
+    strict_wrap = Qwen4TokenizerWrapper(strict_tok)
+    out_strict = strict_wrap.apply_chat_template(
+        [{"role": "user", "content": "hi"}],
+        tools=[{"type": "function", "function": {"name": "ping"}}],
+        tool_choice="auto",
+        enable_thinking=False,
+        reasoning_effort="medium",
+    )
+    assert out_strict == "strict-rendered" and strict_tok.last_call[1]["reasoning_effort"] == "off"
+    assert strict_tok.last_call[1]["enable_thinking"] is False and strict_tok.last_call[1]["tools"] is not None
+
     # 3. Verify real `xml` toolformat parser on Qwen4 tool-call output
     from server.api import toolcall
     sample = "<tool_call>\n<function=get_weather>\n<parameter=city>\nBerlin\n</parameter>\n<parameter=units>\ncelsius\n</parameter>\n</function>\n</tool_call>"
@@ -973,9 +996,12 @@ def test_qsa_pool_view_power2_buckets_and_dtype_norm():
     assert loaded.W["layers.3.self_attn.q_norm.weight"].dtype == torch.bfloat16
     assert loaded.W["hyper_connection_mixer.hc_norm.weight"].dtype == torch.bfloat16
 
-    # 2. QSA pool is declared as a View (not held), so GenericState.views() includes it
+    # 2. QSA pool is declared as a View (not held), commit_graph is True, and Qwen4ImageRows subclasses ImageRows
+    from engine.methods.ops.image_rows import ImageRows
     model = D.describe(cfg, loaded, device="cpu", max_len=128, dtype=torch.bfloat16)
+    assert any(isinstance(op, ImageRows) for op in model.ops()), "Qwen4ImageRows must subclass ImageRows"
     qsa_op = next(s.op for s in model.sites if isinstance(s.op, D.Qwen4QSAAttnOp))
+    assert qsa_op.commit_graph is True, "Qwen4QSAAttnOp must have commit_graph=True"
     decl = qsa_op.state(128)
     view_names = [v.name for v in decl.views]
     assert qsa_op.pool_key in view_names and len(decl.held) == 0, (view_names, decl.held)

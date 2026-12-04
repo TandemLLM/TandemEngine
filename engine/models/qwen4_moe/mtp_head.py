@@ -119,6 +119,9 @@ class Qwen4MTPHead:
 
         if srv is not None and getattr(srv, "st", None) is not None:
             srv.st.hc_sink = _HCSink(min(max(self.cap, 4096), 8448), cfg.hc_hidden_size, self.device, self.dtype)
+            gc = getattr(srv, "gc", None)
+            if gc is not None and hasattr(gc, "drop"):
+                gc.drop()
 
     def reset(self) -> None:
         self.st.length = 0

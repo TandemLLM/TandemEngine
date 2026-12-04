@@ -19,6 +19,7 @@ This wrapper:
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 
@@ -102,6 +103,18 @@ class Qwen4TokenizerWrapper:
                 if kid is not None:
                     drop_ids.discard(int(kid))
         self._drop_special_ids = frozenset(drop_ids)
+        # Native `Qwen4Tokenizer.apply_chat_template` rejects any unknown kwarg (such as `tool_choice`
+        # forwarded by the server). Inspect its named parameters once so extra kwargs are dropped cleanly.
+        self._strict_template_params: frozenset[str] | None = None
+        if type(tok).__name__ == "Qwen4Tokenizer":
+            try:
+                sig = inspect.signature(tok.apply_chat_template)
+                self._strict_template_params = frozenset(
+                    name for name, p in sig.parameters.items()
+                    if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+                )
+            except (TypeError, ValueError):
+                self._strict_template_params = None
 
     def __getattr__(self, name: str):
         return getattr(self._tok, name)
@@ -177,6 +190,8 @@ class Qwen4TokenizerWrapper:
     def apply_chat_template(self, messages, *args, **kwargs):
         norm_msgs = self._normalize_messages(messages)
         norm_kw = self._normalize_template_kwargs(kwargs)
+        if self._strict_template_params is not None:
+            norm_kw = {k: v for k, v in norm_kw.items() if k in self._strict_template_params}
         return self._tok.apply_chat_template(norm_msgs, *args, **norm_kw)
 
     def encode(self, *args, **kwargs):
