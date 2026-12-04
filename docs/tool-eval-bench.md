@@ -139,3 +139,41 @@ Hard mode, 28 scenarios:
 - `chat` took 30.1 min, the longest row. Its responsiveness was 24 against 56 for `tools`.
 - TC-68 fails in every row, as on the 27B. TC-14, TC-50 and TC-57 are partial in most rows.
 - In hard mode the conductor scored 84 against 80 for raw. Both rows failed TC-85, TC-89 and TC-92, and raw also failed TC-74.
+
+## Structured per-model measurement files
+
+Models with structured `tool-eval-bench` JSON files under `models/<id>/measurements/`:
+
+| model | profile | row | scenarios | effort | score | points | date | raw file |
+|-|-|-|-|-|-|-|-|-|
+| Flint | `flint-exl3-4.0` | `raw-xhigh` | 69 | `xhigh` | 85 | 117 / 138 | 2026-10-22 | [`2026-10-22-tool-eval-bench.json`](../models/flint/measurements/2026-10-22-tool-eval-bench.json) |
+| Flint | `flint-exl3-6.0` | `raw-xhigh` | 69 | `xhigh` | 86 | 118 / 138 | 2026-10-22 | [`2026-10-22-tool-eval-bench.json`](../models/flint/measurements/2026-10-22-tool-eval-bench.json) |
+| Flint | `flint-bf16` | `raw-xhigh` | 69 | `xhigh` | 86 | 119 / 138 | 2026-10-22 | [`2026-10-22-tool-eval-bench.json`](../models/flint/measurements/2026-10-22-tool-eval-bench.json) |
+| MiniCPM5-15B-A2.5B | `minicpm5-15b-a2.5b-nvfp4` | `raw-medium` | 69 | `medium` | 89 | 121 / 136 | 2026-12-03 | [`2026-12-04-tool-eval-bench.json`](../models/minicpm5-15b-a2.5b/measurements/2026-12-04-tool-eval-bench.json) |
+| MiniCPM5-15B-A2.5B | `minicpm5-15b-a2.5b-nvfp4` | `raw-medium-stress-33` | 33 (subset) | `medium` | 97 | 64 / 66 | 2026-12-04 | [`2026-12-04-tool-eval-bench.json`](../models/minicpm5-15b-a2.5b/measurements/2026-12-04-tool-eval-bench.json) |
+| Qwen4-35B-A3B | `qwen4-35b-a3b-nvfp4` | `raw-low-stress-37` | 37 (subset, A-O) | `low` | 96 | 71 / 74 | 2026-12-04 | [`2026-12-04-tool-eval-bench.json`](../models/qwen4-35b-a3b/measurements/2026-12-04-tool-eval-bench.json) |
+
+### Flint on 0.14.1, 2026-10-22
+
+Raw data: [`models/flint/measurements/2026-10-22-tool-eval-bench.json`](../models/flint/measurements/2026-10-22-tool-eval-bench.json) (bench 2.8.1.dev13, commit `f2e368b`, `--seed 42 --temperature 0 --parallel 1`, 24 rows across `flint-exl3-4.0`, `flint-exl3-6.0`, and `flint-bf16`).
+
+![Score and time a row for Flint on tool-eval-bench](media/flint-tool-eval-bench.png)
+
+### MiniCPM5-15B-A2.5B on 0.19.0, 2026-12-03 to 2026-12-04
+
+Raw data: [`models/minicpm5-15b-a2.5b/measurements/2026-12-04-tool-eval-bench.json`](../models/minicpm5-15b-a2.5b/measurements/2026-12-04-tool-eval-bench.json) (bench 2.8.0, `--backend strata`, `--header X-Tandem=raw --seed 42 --temperature 0 --parallel 1`, 8 lanes, 262,144 window, DSpark MTP drafter).
+
+| row | commit | scenarios | score | points | deployability | responsiveness | median turn | not passed |
+|-|-|-|-|-|-|-|-|-|
+| `raw-medium` | `55b44b75` (pre-DFA compaction) | 69 | 89 | 121 / 136 | 87 | 82 | 1,094.0 ms | TC-16, TC-39, TC-50, TC-61, TC-62, TC-65, TC-66, TC-67, TC-69 partial; TC-43, TC-45 (excluded), TC-57, TC-68 failed |
+| `raw-medium-dfa-retest-6` | `55b44b75` (post-DFA compaction) | 6 (targeted) | 83 | 10 / 12 | 82 | 78 | 1,294.8 ms | TC-68 failed; TC-45, TC-65, TC-66, TC-67, TC-69 passed 2/2 |
+| `raw-medium-stress-33` | `5b29c7ba` | 33 (subset) | 97 | 64 / 66 | 92 | 80 | - | TC-57 failed |
+
+### Qwen4-35B-A3B on 0.19.0 (`fb6c5b1f`), 2026-12-04
+
+Raw data: [`models/qwen4-35b-a3b/measurements/2026-12-04-tool-eval-bench.json`](../models/qwen4-35b-a3b/measurements/2026-12-04-tool-eval-bench.json) (bench 2.8.0, `--header X-Tandem=raw --backend-kwargs '{"reasoning_effort":"low"}' --seed 42 --temperature 0`, 8 lanes, 262,144 window, DFlash2 MTP drafter). A full 69-scenario `--parallel 1` run has not been executed yet.
+
+| row | commit | scenarios | parallel | score | points | deployability | responsiveness | median turn | not passed |
+|-|-|-|-|-|-|-|-|-|-|
+| `raw-low-stress-37` | `fb6c5b1f` | 37 (subset, A-O) | 4 | 96 | 71 / 74 | 79 | 41 | 3,817.7 ms | TC-22 partial; TC-51 failed |
+| `raw-low-tc45-p1` | `fb6c5b1f` | 1 (targeted) | 1 | 100 | 2 / 2 | 93 | 78 | 1,276.6 ms | none |

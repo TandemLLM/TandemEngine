@@ -100,6 +100,16 @@ profiles:
     128k context, prefill 5,375 tok/s at 4,096 tokens.'
   hf_revision: a04d4b957e27f490c1f940b3126c0e4b3e47ddb7
   max_window: 262144
+  tool_eval:
+    score: 85
+    points: 117
+    max_points: 138
+    scenarios: 69
+    effort: xhigh
+    date: '2026-10-22'
+    build: 0.14.1
+    row: raw-xhigh
+    raw: models/flint/measurements/2026-10-22-tool-eval-bench.json
 - id: flint-exl3-6.0
   label: EXL3 6.0 bpw
   format: exl3
@@ -128,6 +138,16 @@ profiles:
     prefill 5,045 tok/s at 4,096 tokens.'
   hf_revision: 17e16040a25bd253ec96f7954feb57cbb996d6b7
   max_window: 262144
+  tool_eval:
+    score: 86
+    points: 118
+    max_points: 138
+    scenarios: 69
+    effort: xhigh
+    date: '2026-10-22'
+    build: 0.14.1
+    row: raw-xhigh
+    raw: models/flint/measurements/2026-10-22-tool-eval-bench.json
 - id: flint-bf16
   label: BF16 (Recursive)
   format: bf16
@@ -155,6 +175,16 @@ profiles:
     sandbox keeps room beside it.'
   max_window: 131072
   hf_revision: 2a247be0c0aec895ccb0ac7ca92229ec6df37288
+  tool_eval:
+    score: 86
+    points: 119
+    max_points: 138
+    scenarios: 69
+    effort: xhigh
+    date: '2026-10-22'
+    build: 0.14.1
+    row: raw-xhigh
+    raw: models/flint/measurements/2026-10-22-tool-eval-bench.json
 measurements:
   build: 0.14.0
   date: '2026-10-22'

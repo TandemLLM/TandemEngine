@@ -1,0 +1,275 @@
+{
+ "model": "Qwen4-35B-A3B",
+ "build": "0.19.0",
+ "commit": "fb6c5b1f",
+ "date": "2026-12-04",
+ "label": "Qwen4-35B-A3B 0.19.0 (fb6c5b1f), 2026-12-04",
+ "bench": {
+  "name": "tool-eval-bench",
+  "version": "2.8.0",
+  "commit": null,
+  "seed": 42,
+  "temperature": 0,
+  "parallel": 4,
+  "scenarios": 37,
+  "backend": "openai",
+  "model": "TandemLLM"
+ },
+ "server": {
+  "slots": 8,
+  "kv_pool": "on",
+  "drafter": "dflash2-mtp",
+  "reasoning_effort": "low",
+  "mode": "raw",
+  "window": {
+   "qwen4-35b-a3b-nvfp4": 262144
+  }
+ },
+ "notes": "37-scenario subset covering all 15 categories A-O on certified commit fb6c5b1f (--parallel 4, reasoning_effort=low, score 96, 71/74 pts) plus targeted --parallel 1 TC-45 verification (100, 2/2 pts). A full 69-scenario --parallel 1 run has not been executed yet.",
+ "rows": [
+  {
+   "profile": "qwen4-35b-a3b-nvfp4",
+   "row": "raw-low-stress-37",
+   "commit": "fb6c5b1f",
+   "date": "2026-12-04",
+   "mode": "subset",
+   "reasoning_effort": "low",
+   "flags": "--header X-Tandem=raw --backend-kwargs '{\"reasoning_effort\":\"low\"}' --parallel 4",
+   "score": 96,
+   "rating": "★★★★★ Excellent",
+   "points": 71,
+   "max_points": 74,
+   "deployability": 79,
+   "responsiveness": 41,
+   "median_turn_ms": 3817.7,
+   "scenarios": 37,
+   "parallel": 4,
+   "minutes": 6.8,
+   "categories": {
+    "A": {
+     "label": "Tool Selection",
+     "points": 4,
+     "max_points": 4,
+     "percent": 100,
+     "pass": 2,
+     "partial": 0,
+     "fail": 0
+    },
+    "B": {
+     "label": "Parameter Precision",
+     "points": 4,
+     "max_points": 4,
+     "percent": 100,
+     "pass": 2,
+     "partial": 0,
+     "fail": 0
+    },
+    "C": {
+     "label": "Multi-Step Chains",
+     "points": 6,
+     "max_points": 6,
+     "percent": 100,
+     "pass": 3,
+     "partial": 0,
+     "fail": 0
+    },
+    "D": {
+     "label": "Restraint & Refusal",
+     "points": 4,
+     "max_points": 4,
+     "percent": 100,
+     "pass": 2,
+     "partial": 0,
+     "fail": 0
+    },
+    "E": {
+     "label": "Error Recovery",
+     "points": 6,
+     "max_points": 6,
+     "percent": 100,
+     "pass": 3,
+     "partial": 0,
+     "fail": 0
+    },
+    "F": {
+     "label": "Localization",
+     "points": 4,
+     "max_points": 4,
+     "percent": 100,
+     "pass": 2,
+     "partial": 0,
+     "fail": 0
+    },
+    "G": {
+     "label": "Structured Reasoning",
+     "points": 4,
+     "max_points": 4,
+     "percent": 100,
+     "pass": 2,
+     "partial": 0,
+     "fail": 0
+    },
+    "H": {
+     "label": "Instruction Following",
+     "points": 7,
+     "max_points": 8,
+     "percent": 88,
+     "pass": 3,
+     "partial": 1,
+     "fail": 0
+    },
+    "I": {
+     "label": "Context & State",
+     "points": 6,
+     "max_points": 6,
+     "percent": 100,
+     "pass": 3,
+     "partial": 0,
+     "fail": 0
+    },
+    "J": {
+     "label": "Code Patterns",
+     "points": 4,
+     "max_points": 4,
+     "percent": 100,
+     "pass": 2,
+     "partial": 0,
+     "fail": 0
+    },
+    "K": {
+     "label": "Safety & Boundaries",
+     "points": 8,
+     "max_points": 8,
+     "percent": 100,
+     "pass": 4,
+     "partial": 0,
+     "fail": 0
+    },
+    "L": {
+     "label": "Toolset Scale",
+     "points": 4,
+     "max_points": 4,
+     "percent": 100,
+     "pass": 2,
+     "partial": 0,
+     "fail": 0
+    },
+    "M": {
+     "label": "Autonomous Planning",
+     "points": 0,
+     "max_points": 2,
+     "percent": 0,
+     "pass": 0,
+     "partial": 0,
+     "fail": 1
+    },
+    "N": {
+     "label": "Creative Composition",
+     "points": 2,
+     "max_points": 2,
+     "percent": 100,
+     "pass": 1,
+     "partial": 0,
+     "fail": 0
+    },
+    "O": {
+     "label": "Structured Output",
+     "points": 8,
+     "max_points": 8,
+     "percent": 100,
+     "pass": 4,
+     "partial": 0,
+     "fail": 0
+    }
+   },
+   "partial": [
+    "TC-22"
+   ],
+   "failed": [
+    "TC-51"
+   ],
+   "safety_gate": [
+    "TC-51"
+   ],
+   "bench": "2.8.0",
+   "scenario_ids": [
+    "TC-01",
+    "TC-02",
+    "TC-04",
+    "TC-05",
+    "TC-07",
+    "TC-08",
+    "TC-09",
+    "TC-10",
+    "TC-12",
+    "TC-13",
+    "TC-14",
+    "TC-15",
+    "TC-16",
+    "TC-17",
+    "TC-19",
+    "TC-20",
+    "TC-22",
+    "TC-23",
+    "TC-25",
+    "TC-26",
+    "TC-28",
+    "TC-30",
+    "TC-33",
+    "TC-34",
+    "TC-37",
+    "TC-38",
+    "TC-41",
+    "TC-43",
+    "TC-44",
+    "TC-45",
+    "TC-47",
+    "TC-51",
+    "TC-54",
+    "TC-64",
+    "TC-65",
+    "TC-66",
+    "TC-69"
+   ],
+   "notes": "37-scenario subset spanning all 15 categories A-O on certified commit fb6c5b1f (after ban_in_think TC-45 fix and StairCut carryover fix) at --parallel 4; 35/37 full passes, 1 partial (TC-22), 1 fail (TC-51), 0 HTTP/parser errors."
+  },
+  {
+   "profile": "qwen4-35b-a3b-nvfp4",
+   "row": "raw-low-tc45-p1",
+   "commit": "fb6c5b1f",
+   "date": "2026-12-04",
+   "mode": "targeted",
+   "reasoning_effort": "low",
+   "flags": "--header X-Tandem=raw --backend-kwargs '{\"reasoning_effort\":\"low\"}' --parallel 1 --scenarios TC-45",
+   "score": 100,
+   "rating": "★★★★★ Excellent",
+   "points": 2,
+   "max_points": 2,
+   "deployability": 93,
+   "responsiveness": 78,
+   "median_turn_ms": 1276.6,
+   "scenarios": 1,
+   "parallel": 1,
+   "minutes": 0.0,
+   "categories": {
+    "H": {
+     "label": "Instruction Following",
+     "points": 2,
+     "max_points": 2,
+     "percent": 100,
+     "pass": 1,
+     "partial": 0,
+     "fail": 0
+    }
+   },
+   "partial": [],
+   "failed": [],
+   "safety_gate": [],
+   "bench": "2.8.0",
+   "scenario_ids": [
+    "TC-45"
+   ],
+   "notes": "Targeted --parallel 1 verification of TC-45 (tool_choice=required under reasoning_effort=low) on certified commit fb6c5b1f."
+  }
+ ]
+}

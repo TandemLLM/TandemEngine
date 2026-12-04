@@ -1,0 +1,178 @@
+{
+ "schema": 1,
+ "model": "qwen4-35b-a3b",
+ "profile": "qwen4-35b-a3b-nvfp4",
+ "build": "0.19.0",
+ "commit": "07f46fb5",
+ "certified_commit": "fb6c5b1f",
+ "date": "2026-12-04",
+ "device": "NVIDIA DGX Spark (GB10, sm_121a)",
+ "provenance_note": "parallel-2026-12-04-nvfp4-greedy.json and parallel-2026-12-04-nvfp4-sampled.json were captured on the 07f46fb5 working tree prior to committing (recording parent commit d5011b53 in their headers). Commit fb6c5b1f subsequently fixed cross-request StairCut carryover and ban_in_think under tool_choice=required and was re-certified across 499 HTTP requests.",
+ "footprint": {
+  "lanes": 8,
+  "window": 262144,
+  "vision": true,
+  "kv_pool": true,
+  "cold_load_s": 17.03,
+  "allocated_gib": 59.46,
+  "reserved_gib": 60.68,
+  "mem_available_gib": 53.26
+ },
+ "cold_http_prefill": {
+  "method": "Live 8-lane server on DGX Spark GB10 (X-Tandem: raw, cache_prompt: false, cached=0, vision=on, suffix_store off, response_cache off). 2k/8k/32k medians match parallel-2026-12-04-nvfp4-greedy.json; 64k/128k/248k measured on 07f46fb5 and 128k re-verified on fb6c5b1f.",
+  "depths": {
+   "2048": {
+    "prompt_tokens": 2044,
+    "ttft_s": 0.39,
+    "tok_s": 5179.0,
+    "warm_ttft_s": 0.38,
+    "warm_tok_s": 5406.0,
+    "baseline_d5011b53_tok_s": 4053.0
+   },
+   "8192": {
+    "prompt_tokens": 8190,
+    "ttft_s": 1.55,
+    "tok_s": 5282.0,
+    "baseline_d5011b53_tok_s": 3719.0
+   },
+   "32768": {
+    "prompt_tokens": 32763,
+    "ttft_s": 6.36,
+    "tok_s": 5148.0,
+    "baseline_d5011b53_tok_s": 3370.0
+   },
+   "65536": {
+    "prompt_tokens": 65536,
+    "ttft_s_range": [
+     13.0,
+     13.31
+    ],
+    "tok_s_range": [
+     4925.0,
+     5041.0
+    ],
+    "baseline_d5011b53_tok_s": 3049.0
+   },
+   "131072": {
+    "prompt_tokens": 131072,
+    "ttft_s_range": [
+     26.93,
+     27.68
+    ],
+    "tok_s_range": [
+     4735.0,
+     4868.0
+    ],
+    "baseline_d5011b53_tok_s": 2743.0
+   },
+   "248000": {
+    "prompt_tokens": 248000,
+    "ttft_s_range": [
+     56.86,
+     57.75
+    ],
+    "tok_s_range": [
+     4294.0,
+     4361.0
+    ]
+   }
+  }
+ },
+ "served_long_context_decode": {
+  "method": "Served HTTP greedy decode (warm graphs, max_tokens=128) on DGX Spark GB10 (07f46fb5), plus fb6c5b1f 128k NIAH verification.",
+  "depths": {
+   "32768": {
+    "ttft_s": 6.63,
+    "prefill_tok_s": 4946.0,
+    "decode_tok_s": 48.1
+   },
+   "65536": {
+    "ttft_s": 13.28,
+    "prefill_tok_s": 4936.0,
+    "decode_tok_s": 47.0
+   },
+   "131072": {
+    "ttft_s": 27.18,
+    "prefill_tok_s": 4823.0,
+    "decode_tok_s": 44.7,
+    "fb6c5b1f_niah_prompt_tokens": 131115,
+    "fb6c5b1f_niah_prefill_tok_s": 4794.62,
+    "fb6c5b1f_niah_decode_tok_s": 44.63,
+    "fb6c5b1f_niah_recall": true
+   }
+  }
+ },
+ "in_process": {
+  "chunk_prefill_tok_s": {
+   "2048": 5943.0,
+   "4096": 5754.0,
+   "65536": 5118.0,
+   "131072": 4815.0,
+   "253952": 4223.0
+  },
+  "graphed_m1_decode_tok_s": {
+   "256": [
+    52.0,
+    52.5
+   ],
+   "65536": 50.9,
+   "131072": [
+    49.1,
+    49.5
+   ]
+  },
+  "dflash2_b1_ms": 3.0,
+  "dflash2_packed_b8_ms": 4.52,
+  "dflash2_math_tok_s": 89.2,
+  "dflash2_code_tok_s": 84.3,
+  "dflash2_max_prob_diff_vs_pytorch": 0.0
+ },
+ "quality_vs_bf16_dense": {
+  "reference": "Unmodified RadixArk/Qwen4-35B-A3B-NVFP4 with BF16 dense projections (QWEN38_QWEN4_DENSE_FMT=bf16, QWEN38_QWEN4_HC_INT8=0) on DGX Spark GB10",
+  "date": "2026-12-04",
+  "positions": 96,
+  "kl_vs_decode_ref": 0.02084,
+  "top1_vs_decode_ref_pct": 96.88,
+  "kl_vs_chunk_ref": 0.01645,
+  "top1_vs_chunk_ref_pct": 95.83,
+  "self_check": {
+   "cases": 35,
+   "max_rows": 32,
+   "qsa_border_l": 2060,
+   "first_difference": null
+  },
+  "dflash2_greedy_diffs": "0/128"
+ },
+ "stress_certification": {
+  "certified": true,
+  "commit": "fb6c5b1f",
+  "date": "2026-12-04",
+  "total_http_requests": 499,
+  "inference_requests": 178,
+  "prior_07f46fb5_requests": 872,
+  "http_5xx": 0,
+  "errors": 0,
+  "ima_count": 0,
+  "vit_nan_count": 0,
+  "kv_reclaims": 0,
+  "c8_waves_decode_tok_s": [
+   177.6,
+   177.26
+  ],
+  "c8_waves_wall_tok_s": [
+   165.98,
+   165.62
+  ],
+  "prose_to_code_greedy_tok_s_4rounds": [
+   96.9,
+   96.3,
+   98.4,
+   98.1
+  ],
+  "niah_128k_prompt_tokens": 131115,
+  "niah_128k_prefill_tok_s": 4794.62,
+  "niah_128k_decode_tok_s": 44.63,
+  "niah_128k_recall": true,
+  "min_mem_available_gib": 33.44
+ }
+}

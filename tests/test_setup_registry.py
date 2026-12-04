@@ -331,7 +331,8 @@ def test_every_pack_names_its_maker():
              "thinkingmachines": ("vendor", "Thinking Machines Lab"),
              "Blackfrost-AI": ("vendor", "Blackfrost-AI"),
              "openbmb": ("vendor", "OpenBMB"),
-             "tuevuong": ("community", "tuevuong")}
+             "tuevuong": ("community", "tuevuong"),
+             "RadixArk": ("community", "RadixArk")}
     seen = set()
     for m in registry.load_all()[0].values():
         for p in m["profiles"]:
@@ -615,7 +616,41 @@ def test_the_mock_copy():
 
 # the 27B and, for the models step's second tile and a pack's largest window, Flash-Next (OPS-97); the
 # NemotronH tables for the measured table's unit tests (not served by the mock)
-MOCKED = ("qwen3.8-27b", "qwen3.8-flash-next", "lfm2.5-24b-a2b") + NEMOTRON_TABLES + ("inkling-2-mini", "minicpm5-15b-a2.5b")
+MOCKED = ("qwen3.8-27b", "qwen3.8-flash-next", "lfm2.5-24b-a2b") + NEMOTRON_TABLES + ("inkling-2-mini", "minicpm5-15b-a2.5b", "qwen4-35b-a3b")
+
+
+def test_tool_eval_validation():
+    """Optional profile/model tool_eval entries match their raw measurements JSON and refuse drift."""
+    for mid, pid, score, scen in (
+        ("flint", "flint-exl3-4.0", 85, 69),
+        ("minicpm5-15b-a2.5b", "minicpm5-15b-a2.5b-nvfp4", 89, 69),
+        ("qwen4-35b-a3b", "qwen4-35b-a3b-nvfp4", 96, 37),
+    ):
+        m = registry.get(mid)
+        p = registry.profile(m, pid)
+        te = p.get("tool_eval")
+        assert te and te["score"] == score and te["scenarios"] == scen, (mid, te)
+        assert os.path.isfile(os.path.join(ROOT, te["raw"])), te["raw"]
+    with open(os.path.join(ROOT, "models", "qwen4-35b-a3b", "model.yaml")) as fh:
+        raw_doc = yaml.safe_load(fh)
+    # drifted score is refused
+    bad_score = copy.deepcopy(raw_doc)
+    bad_score["profiles"][0]["tool_eval"]["score"] = 99
+    try:
+        registry.parse(bad_score)
+    except registry.RegistryError as exc:
+        assert "$.profiles[0].tool_eval" in str(exc), exc
+    else:
+        raise AssertionError("drifted tool_eval score was accepted")
+    # missing raw file is refused
+    bad_path = copy.deepcopy(raw_doc)
+    bad_path["profiles"][0]["tool_eval"]["raw"] = "models/qwen4-35b-a3b/measurements/does-not-exist.json"
+    try:
+        registry.parse(bad_path)
+    except registry.RegistryError as exc:
+        assert "$.profiles[0].tool_eval.raw" in str(exc), exc
+    else:
+        raise AssertionError("missing tool_eval raw file was accepted")
 
 
 def _mock_copy(mid: str) -> str:

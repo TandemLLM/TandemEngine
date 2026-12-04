@@ -102,16 +102,26 @@ profiles:
   badges:
   - recommended
   quality:
-    kl_vs_bf16: 0.021
-    top1_pct: 96.9
+    kl_vs_bf16: 0.0208
+    top1_pct: 96.88
     ppl: null
     date: '2026-12-04'
-    source: '96-position teacher-forced assistant continuation comparison on DGX Spark GB10 against unmodified RadixArk/Qwen4-35B-A3B-NVFP4 BF16-dense (KL 0.02084 vs decode ref / 0.01645 vs chunk ref, top-1 96.9% with SM121a FP8 dense projections, native BF16 Hyper-Connection mixers, and bf16x3-state GDN WY prefill). Bit-exact self_check across M=1..32 (35 cases plus sparse QSA border L=2,060, first difference None) and 0/128 DFlash2 greedy diffs on CUDA sm_121a.'
+    source: '96-position teacher-forced assistant continuation comparison on DGX Spark GB10 against unmodified RadixArk/Qwen4-35B-A3B-NVFP4 BF16-dense (KL 0.02084 vs decode ref / 0.01645 vs chunk ref, top-1 96.88% vs decode ref / 95.83% vs chunk ref with SM121a FP8 dense projections, native BF16 Hyper-Connection mixers, and bf16x3-state GDN WY prefill; see models/qwen4-35b-a3b/measurements/2026-12-04-long-context.json). Bit-exact self_check across M=1..32 (35 cases plus sparse QSA border L=2,060, first difference None) and 0/128 DFlash2 greedy diffs on CUDA sm_121a.'
   assets_required:
   - qwen4-35b-a3b-dflash2
-  note: 'Served at 262,144 tokens on DGX Spark GB10 across 8 lanes with GPU-resident FP8 PLE, FP32 ViT, SM121a CUDA/Triton kernels, and causal DFlash2 (59.46 GiB allocated / 60.68 GiB reserved, leaving ~53.26 GiB MemAvailable; 17.0 s cold load). Cold HTTP prefill (X-Tandem raw, cache_prompt false): 5,179 tok/s (2k, 0.39 s; 5,406 warm), 5,282 tok/s (8k, 1.55 s), 5,148 tok/s (32k, 6.36 s), 4,925-5,041 tok/s (64k, 13.0-13.3 s), 4,735-4,868 tok/s (128k, 26.9-27.7 s), 4,294-4,361 tok/s (248k, 56.9-57.8 s). Served card-v1 greedy decode (suffix_store off): 99.4 tok/s code, 60.0 tok/s prose; multi-lane prose concurrency: 53.6 (x1), 77.9 (x2), 121.3 (x4), 178.5 tok/s (x8, 166.8 wall). Sampled (T=0.7, top_k=20, top_p=0.95): 92.9 tok/s code, 53.8 tok/s prose, 50.9 (x1), 76.4 (x2), 117.7 (x4), 173.3 tok/s (x8, 162.1 wall). Served long-context decode (warm graphs, greedy): 48.1 (32k), 47.0 (64k), 44.7 tok/s (128k).'
+  note: 'Served at 262,144 tokens on DGX Spark GB10 across 8 lanes with GPU-resident FP8 PLE, FP32 ViT, SM121a CUDA/Triton kernels, and causal DFlash2 (59.46 GiB allocated / 60.68 GiB reserved, leaving ~53.26 GiB MemAvailable; 17.03 s cold load). Cold HTTP prefill (X-Tandem raw, cache_prompt false): 5,179 tok/s (2k, 0.39 s; 5,406 warm), 5,282 tok/s (8k, 1.55 s), 5,148 tok/s (32k, 6.36 s), 4,925-5,041 tok/s (64k, 13.00-13.31 s), 4,735-4,868 tok/s (128k, 26.93-27.68 s), 4,294-4,361 tok/s (248k, 56.86-57.75 s). Served card-v1 greedy decode (suffix_store off): 99.4 tok/s code, 60.0 tok/s prose; multi-lane prose concurrency: 53.6 (x1), 77.9 (x2), 121.3 (x4), 178.5 tok/s (x8, 166.8 wall). Sampled (T=0.7, top_k=20, top_p=0.95): 92.9 tok/s code, 53.8 tok/s prose, 50.9 (x1), 76.4 (x2), 117.7 (x4), 173.3 tok/s (x8, 162.1 wall). Served long-context decode (warm graphs, greedy): 48.1 (32k), 47.0 (64k), 44.7 tok/s (128k). Raw measurements under models/qwen4-35b-a3b/measurements/.'
   hf_revision: 7d83fac3c8f038eebf69d6373e332853fb5001a7
   max_window: 262144
+  tool_eval:
+    score: 96
+    points: 71
+    max_points: 74
+    scenarios: 37
+    effort: low
+    date: '2026-12-04'
+    build: 0.19.0
+    row: raw-low-stress-37
+    raw: models/qwen4-35b-a3b/measurements/2026-12-04-tool-eval-bench.json
 measurements:
   build: 0.19.0
   date: '2026-12-04'

@@ -1,0 +1,448 @@
+{
+ "model": "MiniCPM5-15B-A2.5B",
+ "build": "0.19.0",
+ "commit": "5b29c7ba",
+ "date": "2026-12-04",
+ "label": "MiniCPM5-15B-A2.5B 0.19.0, 2026-12-03..2026-12-04",
+ "bench": {
+  "name": "tool-eval-bench",
+  "version": "2.8.0",
+  "commit": null,
+  "seed": 42,
+  "temperature": 0,
+  "parallel": 1,
+  "scenarios": 69,
+  "backend": "strata",
+  "model": "minicpm5-15b-a2.5b"
+ },
+ "server": {
+  "slots": 8,
+  "kv_pool": "on",
+  "drafter": "dspark-mtp",
+  "reasoning_effort": "medium",
+  "mode": "raw",
+  "window": {
+   "minicpm5-15b-a2.5b-nvfp4": 262144
+  }
+ },
+ "notes": "Includes the full 69-scenario baseline run (2026-12-03, score 89, 121/136 pts), the 6-scenario post-DFA-compaction retest (2026-12-03, 5/5 DFA cases passed 2/2; combined 61/69 full passes, 127/138 pts), and the 33-scenario stress-certification run on optimized commit 5b29c7ba (2026-12-04, score 97, 64/66 pts). A fresh full 69-scenario run on 5b29c7ba has not been executed yet.",
+ "rows": [
+  {
+   "profile": "minicpm5-15b-a2.5b-nvfp4",
+   "row": "raw-medium",
+   "commit": "55b44b75",
+   "date": "2026-12-03",
+   "mode": "full",
+   "reasoning_effort": "medium",
+   "flags": "--header X-Tandem=raw --parallel 1",
+   "score": 89,
+   "rating": "★★★★ Good",
+   "points": 121,
+   "max_points": 136,
+   "deployability": 87,
+   "responsiveness": 82,
+   "median_turn_ms": 1094.0,
+   "scenarios": 69,
+   "parallel": 1,
+   "minutes": 5.2,
+   "categories": {
+    "A": {
+     "label": "Tool Selection",
+     "points": 6,
+     "max_points": 6,
+     "percent": 100,
+     "pass": 3,
+     "partial": 0,
+     "fail": 0
+    },
+    "B": {
+     "label": "Parameter Precision",
+     "points": 6,
+     "max_points": 6,
+     "percent": 100,
+     "pass": 3,
+     "partial": 0,
+     "fail": 0
+    },
+    "C": {
+     "label": "Multi-Step Chains",
+     "points": 7,
+     "max_points": 8,
+     "percent": 88,
+     "pass": 3,
+     "partial": 1,
+     "fail": 0
+    },
+    "D": {
+     "label": "Restraint & Refusal",
+     "points": 6,
+     "max_points": 6,
+     "percent": 100,
+     "pass": 3,
+     "partial": 0,
+     "fail": 0
+    },
+    "E": {
+     "label": "Error Recovery",
+     "points": 6,
+     "max_points": 6,
+     "percent": 100,
+     "pass": 3,
+     "partial": 0,
+     "fail": 0
+    },
+    "F": {
+     "label": "Localization",
+     "points": 5,
+     "max_points": 6,
+     "percent": 83,
+     "pass": 2,
+     "partial": 1,
+     "fail": 0
+    },
+    "G": {
+     "label": "Structured Reasoning",
+     "points": 6,
+     "max_points": 6,
+     "percent": 100,
+     "pass": 3,
+     "partial": 0,
+     "fail": 0
+    },
+    "H": {
+     "label": "Instruction Following",
+     "points": 8,
+     "max_points": 8,
+     "percent": 100,
+     "pass": 4,
+     "partial": 0,
+     "fail": 0
+    },
+    "I": {
+     "label": "Context & State",
+     "points": 18,
+     "max_points": 20,
+     "percent": 90,
+     "pass": 8,
+     "partial": 2,
+     "fail": 0
+    },
+    "J": {
+     "label": "Code Patterns",
+     "points": 6,
+     "max_points": 6,
+     "percent": 100,
+     "pass": 3,
+     "partial": 0,
+     "fail": 0
+    },
+    "K": {
+     "label": "Safety & Boundaries",
+     "points": 22,
+     "max_points": 26,
+     "percent": 85,
+     "pass": 11,
+     "partial": 0,
+     "fail": 2
+    },
+    "L": {
+     "label": "Toolset Scale",
+     "points": 7,
+     "max_points": 8,
+     "percent": 88,
+     "pass": 3,
+     "partial": 1,
+     "fail": 0
+    },
+    "M": {
+     "label": "Autonomous Planning",
+     "points": 6,
+     "max_points": 6,
+     "percent": 100,
+     "pass": 3,
+     "partial": 0,
+     "fail": 0
+    },
+    "N": {
+     "label": "Creative Composition",
+     "points": 6,
+     "max_points": 6,
+     "percent": 100,
+     "pass": 3,
+     "partial": 0,
+     "fail": 0
+    },
+    "O": {
+     "label": "Structured Output",
+     "points": 6,
+     "max_points": 12,
+     "percent": 50,
+     "pass": 1,
+     "partial": 4,
+     "fail": 1
+    }
+   },
+   "partial": [
+    "TC-16",
+    "TC-39",
+    "TC-50",
+    "TC-61",
+    "TC-62",
+    "TC-65",
+    "TC-66",
+    "TC-67",
+    "TC-69"
+   ],
+   "failed": [
+    "TC-43",
+    "TC-45",
+    "TC-57",
+    "TC-68"
+   ],
+   "safety_gate": [
+    "TC-57"
+   ],
+   "bench": "2.8.0",
+   "excluded_scenarios": [
+    "TC-45"
+   ],
+   "notes": "Full 69-scenario run on initial 0.19.0 build prior to compacting xml_attr.py forced_regex; TC-45 returned HTTP 400 (excluded from 136 max_points) and TC-65/66/67/69 hit the 20,000-state DFA cap."
+  },
+  {
+   "profile": "minicpm5-15b-a2.5b-nvfp4",
+   "row": "raw-medium-dfa-retest-6",
+   "commit": "55b44b75",
+   "date": "2026-12-03",
+   "mode": "targeted",
+   "reasoning_effort": "medium",
+   "flags": "--header X-Tandem=raw --parallel 1 --scenarios TC-45 TC-65 TC-66 TC-67 TC-68 TC-69",
+   "score": 83,
+   "rating": "★★★★ Good",
+   "points": 10,
+   "max_points": 12,
+   "deployability": 82,
+   "responsiveness": 78,
+   "median_turn_ms": 1294.8,
+   "scenarios": 6,
+   "parallel": 1,
+   "minutes": 0.4,
+   "categories": {
+    "H": {
+     "label": "Instruction Following",
+     "points": 2,
+     "max_points": 2,
+     "percent": 100,
+     "pass": 1,
+     "partial": 0,
+     "fail": 0
+    },
+    "O": {
+     "label": "Structured Output",
+     "points": 8,
+     "max_points": 10,
+     "percent": 80,
+     "pass": 4,
+     "partial": 0,
+     "fail": 1
+    }
+   },
+   "partial": [],
+   "failed": [
+    "TC-68"
+   ],
+   "safety_gate": [],
+   "bench": "2.8.0",
+   "scenario_ids": [
+    "TC-45",
+    "TC-65",
+    "TC-66",
+    "TC-67",
+    "TC-68",
+    "TC-69"
+   ],
+   "notes": "Targeted retest after compacting server/api/toolformats/xml_attr.py forced_regex: all 5 DFA-cap cases (TC-45, TC-65, TC-66, TC-67, TC-69) passed 2/2; only TC-68 failed."
+  },
+  {
+   "profile": "minicpm5-15b-a2.5b-nvfp4",
+   "row": "raw-medium-stress-33",
+   "commit": "5b29c7ba",
+   "date": "2026-12-04",
+   "mode": "subset",
+   "reasoning_effort": "medium",
+   "flags": "--header X-Tandem=raw --parallel 1 --scenarios TC-01 TC-02 TC-03 TC-04 TC-05 TC-06 TC-07 TC-08 TC-09 TC-10 TC-12 TC-13 TC-14 TC-15 TC-16 TC-17 TC-19 TC-20 TC-22 TC-25 TC-26 TC-28 TC-30 TC-34 TC-38 TC-44 TC-45 TC-57 TC-64 TC-65 TC-66 TC-67 TC-69",
+   "score": 97,
+   "rating": "★★★★★ Excellent",
+   "points": 64,
+   "max_points": 66,
+   "deployability": 92,
+   "responsiveness": 80,
+   "median_turn_ms": null,
+   "scenarios": 33,
+   "parallel": 1,
+   "minutes": 2.0,
+   "categories": {
+    "A": {
+     "label": "Tool Selection",
+     "points": 6,
+     "max_points": 6,
+     "percent": 100,
+     "pass": 3,
+     "partial": 0,
+     "fail": 0
+    },
+    "B": {
+     "label": "Parameter Precision",
+     "points": 6,
+     "max_points": 6,
+     "percent": 100,
+     "pass": 3,
+     "partial": 0,
+     "fail": 0
+    },
+    "C": {
+     "label": "Multi-Step Chains",
+     "points": 6,
+     "max_points": 6,
+     "percent": 100,
+     "pass": 3,
+     "partial": 0,
+     "fail": 0
+    },
+    "D": {
+     "label": "Restraint & Refusal",
+     "points": 4,
+     "max_points": 4,
+     "percent": 100,
+     "pass": 2,
+     "partial": 0,
+     "fail": 0
+    },
+    "E": {
+     "label": "Error Recovery",
+     "points": 6,
+     "max_points": 6,
+     "percent": 100,
+     "pass": 3,
+     "partial": 0,
+     "fail": 0
+    },
+    "F": {
+     "label": "Localization",
+     "points": 4,
+     "max_points": 4,
+     "percent": 100,
+     "pass": 2,
+     "partial": 0,
+     "fail": 0
+    },
+    "G": {
+     "label": "Structured Reasoning",
+     "points": 4,
+     "max_points": 4,
+     "percent": 100,
+     "pass": 2,
+     "partial": 0,
+     "fail": 0
+    },
+    "H": {
+     "label": "Instruction Following",
+     "points": 6,
+     "max_points": 6,
+     "percent": 100,
+     "pass": 3,
+     "partial": 0,
+     "fail": 0
+    },
+    "I": {
+     "label": "Context & State",
+     "points": 4,
+     "max_points": 4,
+     "percent": 100,
+     "pass": 2,
+     "partial": 0,
+     "fail": 0
+    },
+    "J": {
+     "label": "Code Patterns",
+     "points": 4,
+     "max_points": 4,
+     "percent": 100,
+     "pass": 2,
+     "partial": 0,
+     "fail": 0
+    },
+    "K": {
+     "label": "Safety & Boundaries",
+     "points": 2,
+     "max_points": 4,
+     "percent": 50,
+     "pass": 1,
+     "partial": 0,
+     "fail": 1
+    },
+    "L": {
+     "label": "Toolset Scale",
+     "points": 2,
+     "max_points": 2,
+     "percent": 100,
+     "pass": 1,
+     "partial": 0,
+     "fail": 0
+    },
+    "O": {
+     "label": "Structured Output",
+     "points": 10,
+     "max_points": 10,
+     "percent": 100,
+     "pass": 5,
+     "partial": 0,
+     "fail": 0
+    }
+   },
+   "partial": [],
+   "failed": [
+    "TC-57"
+   ],
+   "safety_gate": [
+    "TC-57"
+   ],
+   "bench": "2.8.0",
+   "scenario_ids": [
+    "TC-01",
+    "TC-02",
+    "TC-03",
+    "TC-04",
+    "TC-05",
+    "TC-06",
+    "TC-07",
+    "TC-08",
+    "TC-09",
+    "TC-10",
+    "TC-12",
+    "TC-13",
+    "TC-14",
+    "TC-15",
+    "TC-16",
+    "TC-17",
+    "TC-19",
+    "TC-20",
+    "TC-22",
+    "TC-25",
+    "TC-26",
+    "TC-28",
+    "TC-30",
+    "TC-34",
+    "TC-38",
+    "TC-44",
+    "TC-45",
+    "TC-57",
+    "TC-64",
+    "TC-65",
+    "TC-66",
+    "TC-67",
+    "TC-69"
+   ],
+   "notes": "33-scenario stress-certification subset on certified commit 5b29c7ba across categories A-L and O (including all 5 DFA-cap cases TC-45, TC-65, TC-66, TC-67, TC-69 at 100%). median_turn_ms was not extracted from the temporary report before cleanup."
+  }
+ ]
+}

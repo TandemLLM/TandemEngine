@@ -29,7 +29,7 @@ One verified public profile ships with TandemEngine and fetches `RadixArk/Qwen4-
 |-|-|-|-|-|-|
 | `qwen4-35b-a3b-nvfp4` (default) | [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | 46.92 GB + 0.79 GB | 42.81 GiB + 1.57 GiB | 0.0208 | 96.9 % |
 
-Quality numbers compare 96 teacher-forced assistant continuation positions across math, code, and prose on DGX Spark GB10 against the unmodified `RadixArk/Qwen4-35B-A3B-NVFP4` checkpoint with BF16 dense projections (`QWEN38_QWEN4_DENSE_FMT=bf16`, `QWEN38_QWEN4_HC_INT8=0`). Quantizing trunk dense projections and `lm_head` to per-channel FP8 (`QWEN38_QWEN4_DENSE_FMT=fp8`) while keeping the 81 Hyper-Connection mixers in native 16-bit floating point (`QWEN38_QWEN4_HC_INT8=0`) scores KL 0.02084 vs decode reference / 0.01645 vs chunk reference (96.9 % top-1) while lifting plain decode from 33.8 tok/s to 52.5 tok/s (+55 %). Quantizing HC mixers to int8 (`QWEN38_QWEN4_HC_INT8=1`) degraded KL by 3.5x (0.0777) and halved code DFlash2 acceptance length, so the shipped profile keeps HC mixers in 16-bit FP.
+Quality numbers compare 96 teacher-forced assistant continuation positions across math, code, and prose on DGX Spark GB10 against the unmodified `RadixArk/Qwen4-35B-A3B-NVFP4` checkpoint with BF16 dense projections (`QWEN38_QWEN4_DENSE_FMT=bf16`, `QWEN38_QWEN4_HC_INT8=0`). Quantizing trunk dense projections and `lm_head` to per-channel FP8 (`QWEN38_QWEN4_DENSE_FMT=fp8`) while keeping the 81 Hyper-Connection mixers in native 16-bit floating point (`QWEN38_QWEN4_HC_INT8=0`) scores KL 0.02084 vs decode reference (96.88 % top-1) / 0.01645 vs chunk reference (95.83 % top-1) while lifting plain decode from 33.8 tok/s to 52.5 tok/s (+55 %). Quantizing HC mixers to int8 (`QWEN38_QWEN4_HC_INT8=1`) degraded KL by 3.5x (0.0777) and halved code DFlash2 acceptance length, so the shipped profile keeps HC mixers in 16-bit FP. Structured fidelity and long-context records sit in [`2026-12-04-long-context.json`](../models/qwen4-35b-a3b/measurements/2026-12-04-long-context.json).
 
 ## How the engine runs it
 
@@ -45,7 +45,7 @@ Quality numbers compare 96 teacher-forced assistant continuation positions acros
 
 ### Served HTTP benchmarks (`qwen4-35b-a3b-nvfp4`)
 
-Measured on one NVIDIA DGX Spark with `tools/parallel_card.py` against the live 8-lane server (`--max-len 262144`, `--vision on`, `--drafter mtp`, `QSE_KV_POOL=on`, `QSE_ROUND_RUNNER=1`, `QSE_RUNNER_PIPE=0`, `QSE_RUNNER_LANE_PLAIN=1`, `X-Tandem: raw`, `cache_prompt: false`, `suffix_store: off`, response cache off, thinking off, `bench/card-prompts-v1.json`, 256 output tokens, 3-run medians, 0 errors, 2026-12-04). Raw logs sit in `models/qwen4-35b-a3b/measurements/`.
+Measured on one NVIDIA DGX Spark with `tools/parallel_card.py` against the live 8-lane server (`--max-len 262144`, `--vision on`, `--drafter mtp`, `QSE_KV_POOL=on`, `QSE_ROUND_RUNNER=1`, `QSE_RUNNER_PIPE=0`, `QSE_RUNNER_LANE_PLAIN=1`, `X-Tandem: raw`, `cache_prompt: false`, `suffix_store: off`, response cache off, thinking off, `bench/card-prompts-v1.json`, 256 output tokens, 3-run medians, 0 errors, 2026-12-04; captured on the `07f46fb5` working tree with parent commit `d5011b53` recorded in the raw JSON headers, and C8 / 128k / prose-to-code re-verified on certified commit `fb6c5b1f`). Raw JSON files: [`parallel-2026-12-04-nvfp4-greedy.json`](../models/qwen4-35b-a3b/measurements/parallel-2026-12-04-nvfp4-greedy.json), [`parallel-2026-12-04-nvfp4-sampled.json`](../models/qwen4-35b-a3b/measurements/parallel-2026-12-04-nvfp4-sampled.json), and [`2026-12-04-long-context.json`](../models/qwen4-35b-a3b/measurements/2026-12-04-long-context.json).
 
 Cold HTTP prompt prefill (`cached=0`):
 
@@ -83,17 +83,24 @@ Standalone benchmarks on DGX Spark GB10 (`dense_fmt=fp8`, `hc_int8=0`, DFlash2 `
 - **Chunk prefill:** `5,943 tok/s` (`2k`), `5,754 tok/s` (`4k`), `5,118 tok/s` (`64k`), `4,815 tok/s` (`128k`), `4,223 tok/s` (`248k`).
 - **Graphed decode:** `19.03-19.24 ms` (`52.0-52.5 tok/s`) at `L=256`, `19.64 ms` (`50.9 tok/s`) at `64k`, `20.19-20.36 ms` (`49.1-49.5 tok/s`) at `128k`; DFlash2 `89.2 tok/s` math (`AL 3.10`), `84.3 tok/s` code (`AL 2.82`); `B=1` graphed DFlash2 `3.00 ms`, `B=8` packed `4.52 ms`.
 
+### Tool calling (`tool-eval-bench`)
+
+Measured against live `qwen4-35b-a3b-nvfp4` on certified commit `fb6c5b1f` (`X-Tandem: raw`, `reasoning_effort: low`, seed 42, temperature 0, 2026-12-04; structured raw log in [`2026-12-04-tool-eval-bench.json`](../models/qwen4-35b-a3b/measurements/2026-12-04-tool-eval-bench.json)):
+
+- **37-scenario subset across all 15 categories A to O (`--parallel 4`):** scored 96 / 100 (71 of 74 points, deployability 79, responsiveness 41, median turn latency 3,817.7 ms, 13 of 15 categories at 100 %, 35 full passes, 1 partial `TC-22`, 1 fail `TC-51`, 0 HTTP or parser errors).
+- **Targeted `TC-45` (`tool_choice="required"` under `reasoning_effort="low"`, `--parallel 1`):** passed 2/2 (100 / 100) after adding `Constraint(ban_in_think=...)`.
+
 ## Functional verification
 
-Verified live on the 8-lane 262k server (`0.19.0+qwen4-35b-a3b-nvfp4`, 2026-12-04):
+Verified live on the 8-lane 262k server (`0.19.0+qwen4-35b-a3b-nvfp4`, commit `fb6c5b1f`, 2026-12-04, 499 HTTP requests with 0 errors):
 
 - **Reasoning efforts:** `none` (0 reasoning chars), `low` (14 reasoning chars), and `medium` (60 reasoning chars) all returned exact answers cleanly.
-- **XML tool calling:** `/v1/chat/completions` with `tools` and `tool_choice="auto"` returned structured OpenAI `tool_calls` (`get_weather`, `{"city": "Munich"}`).
-- **Multi-turn prefix cache past QSA boundary:** 2,594-token system prompt turn 1 (`cached=0`) resumed from the resident cache on turn 2 (`cached=2,596/2,621`) with exact codeword recall (`COBALT-7741`).
-- **Multimodal vision:** 256x256 PNG image prompt (64 merged image tokens through the 27-layer FP32 ViT + 3D M-RoPE) produced exact visual description with zero NaNs.
+- **XML tool calling:** `/v1/chat/completions` with `tools` and `tool_choice="auto"` / `"required"` returned structured OpenAI `tool_calls` cleanly under both batch and streaming responses.
+- **Multi-turn prefix cache past QSA boundary:** 2,594-token system prompt turn 1 (`cached=0`) resumed from the resident cache on turn 2 (`cached=2,596/2,621`) with exact codeword recall (`COBALT-7741`), and 128k NIAH (`131,115` tokens, `cached=0`) prefilled at 4,794.6 tok/s and decoded at 44.6 tok/s with exact recall.
+- **Multimodal vision:** bundled 27-layer FP32 ViT + 3D M-RoPE verified across single-image, multi-image, and multi-turn cached vision requests with zero NaNs.
 
 ## What is not measured yet
 
 - **BF16 and FP8 official checkpoints:** `names.py` supports streaming `Qwen/Qwen4-35B-A3B` (BF16) and `Qwen/Qwen4-35B-A3B-FP8` (block-128 FP8), and CPU unit tests cover all formats, but only `RadixArk/Qwen4-35B-A3B-NVFP4` has been downloaded and benchmarked on DGX Spark so far.
-- **`tool-eval-bench` full 69-scenario run:** Single-scenario XML tool calling is verified live; the full 69-scenario `tool-eval-bench` score has not been measured yet.
+- **`tool-eval-bench` full 69-scenario `--parallel 1` run:** 37 scenarios covering all 15 categories A to O (`96 / 100`) and targeted `TC-45` (`2/2`) are recorded in [`2026-12-04-tool-eval-bench.json`](../models/qwen4-35b-a3b/measurements/2026-12-04-tool-eval-bench.json); the remaining 32 scenarios at `--parallel 1` have not been run yet.
 - **KV FP8 (`QWEN38_QWEN4_KV_FP8=1`) and embedded MTP (`QWEN38_QWEN4_MTP_DEPTH>0`):** Both paths are implemented and unit-tested, while the shipped profile uses BF16 QSA KV (25 KiB/tok) and standalone causal DFlash2.

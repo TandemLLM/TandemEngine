@@ -1,0 +1,235 @@
+{
+ "schema": 1,
+ "model": "minicpm5-15b-a2.5b",
+ "profile": "minicpm5-15b-a2.5b-nvfp4",
+ "build": "0.19.0",
+ "commit": "a8906296",
+ "certified_commit": "5b29c7ba",
+ "date": "2026-12-04",
+ "device": "NVIDIA DGX Spark (GB10, sm_121a)",
+ "footprint": {
+  "lanes": 8,
+  "window": 262144,
+  "kv_pool": true,
+  "cold_load_s": 3.42,
+  "allocated_gib": 14.54,
+  "reserved_gib": 15.59,
+  "mem_available_gib": 99.6
+ },
+ "cold_http_prefill": {
+  "method": "Live 8-lane server on DGX Spark GB10 (X-Tandem: raw, cache_prompt: false, cached=0, suffix_store off, response_cache off). 2k/8k/32k medians match parallel-2026-12-04-nvfp4-greedy.json; 64k/128k/248k measured on the same build.",
+  "depths": {
+   "2048": {
+    "prompt_tokens": 2053,
+    "ttft_s": 0.21,
+    "tok_s": 9768.0,
+    "peak_tok_s": 10069.0,
+    "baseline_v0190_tok_s": 10123.0
+   },
+   "8192": {
+    "prompt_tokens": 8201,
+    "ttft_s": 0.87,
+    "tok_s": 9468.0,
+    "peak_tok_s": 9950.0,
+    "baseline_v0190_tok_s": 8491.0
+   },
+   "32768": {
+    "prompt_tokens": 32776,
+    "ttft_s": 4.41,
+    "tok_s": 7432.0,
+    "peak_tok_s": 7527.0,
+    "baseline_v0190_tok_s": 5784.0
+   },
+   "65536": {
+    "prompt_tokens": 65530,
+    "ttft_s": 12.1,
+    "tok_s": 5418.0,
+    "baseline_v0190_tok_s": 3772.0
+   },
+   "131072": {
+    "prompt_tokens": 131066,
+    "ttft_s": 38.74,
+    "tok_s": 3383.0,
+    "baseline_v0190_tok_s": 2258.0
+   },
+   "253946": {
+    "prompt_tokens": 253946,
+    "ttft_s": 128.7,
+    "tok_s": 1973.0,
+    "mem_available_gib": 88.7
+   }
+  }
+ },
+ "served_long_context_decode": {
+  "method": "Steady-state served HTTP greedy decode (max_tokens=128) on DGX Spark GB10, paired with standalone M=1 plain latency and 5b29c7ba stress-QA observations.",
+  "depths": {
+   "32768": {
+    "served_tok_s": 76.1,
+    "dspark_tok_per_block": 3.43,
+    "standalone_plain_ms": 14.2,
+    "standalone_plain_tok_s": 70.2
+   },
+   "65536": {
+    "served_tok_s": 49.1,
+    "stress_qa_tok_s": 52.9,
+    "standalone_plain_ms": 18.8,
+    "standalone_plain_tok_s": 53.3
+   },
+   "131072": {
+    "served_tok_s": 35.6,
+    "stress_qa_steady_tok_s": 35.47,
+    "stress_qa_wall_tok_s": 32.64,
+    "standalone_plain_ms": 27.5,
+    "standalone_plain_tok_s": 36.4
+   }
+  }
+ },
+ "dspark_draft_ms": {
+  "b1_1k": 3.0,
+  "b1_48k": 4.36,
+  "b1_96k": 5.37,
+  "b1_196k": 7.89,
+  "packed_b2_2k": 3.42,
+  "packed_b4_2k": 4.14,
+  "packed_b8_2k": 6.29
+ },
+ "in_process_profiles": {
+  "dspark_greedy_diffs_of_128": 0,
+  "minicpm5-15b-a2.5b-nvfp4": {
+   "plain_tok_s_range": [
+    97.4,
+    100.8
+   ],
+   "dspark_math_tok_s_range": [
+    203.0,
+    266.5
+   ],
+   "dspark_code_tok_s_range": [
+    184.0,
+    230.8
+   ],
+   "dspark_prose_tok_s_range": [
+    101.2,
+    106.1
+   ]
+  },
+  "minicpm5-15b-a2.5b-mxfp8": {
+   "plain_tok_s": 73.4,
+   "prefill_2k_tok_s": 10079.0,
+   "dspark_math_tok_s": 192.3,
+   "dspark_code_tok_s": 175.6,
+   "dspark_prose_tok_s": 64.1
+  },
+  "minicpm5-15b-a2.5b-bf16": {
+   "plain_tok_s": 40.2,
+   "prefill_2k_tok_s": 3679.0,
+   "dspark_math_tok_s": 99.6,
+   "dspark_code_tok_s": 106.9,
+   "dspark_prose_tok_s": 40.3
+  }
+ },
+ "quality_vs_bf16": {
+  "reference": "openbmb/MiniCPM5-15B-A2.5B (BF16) on DGX Spark GB10",
+  "self_check": {
+   "cases": 67,
+   "max_rows": 64,
+   "first_difference": null
+  },
+  "dspark_greedy_diffs": "0/128",
+  "release_v0190_96pos": {
+   "date": "2026-12-03",
+   "positions": 96,
+   "profiles": {
+    "minicpm5-15b-a2.5b-nvfp4": {
+     "kl_vs_bf16": 0.0353,
+     "top1_pct": 96.9,
+     "domains": {
+      "math": {
+       "kl": 0.0076,
+       "top1_pct": 100.0
+      },
+      "code": {
+       "kl": 0.0189,
+       "top1_pct": 96.9
+      },
+      "prose": {
+       "kl": 0.0794,
+       "top1_pct": 93.8
+      }
+     }
+    },
+    "minicpm5-15b-a2.5b-mxfp8": {
+     "kl_vs_bf16": 0.011,
+     "top1_pct": 98.4
+    },
+    "minicpm5-15b-a2.5b-bf16": {
+     "kl_vs_bf16": 0.0,
+     "top1_pct": 100.0
+    }
+   }
+  },
+  "optimized_a8906296_apples_to_apples_96pos": {
+   "date": "2026-12-04",
+   "commit": "a8906296",
+   "positions": 96,
+   "a8906296": {
+    "kl_vs_bf16": 0.06295,
+    "top1_pct": 95.8,
+    "domains": {
+     "math": {
+      "kl": 0.02206,
+      "top1_pct": 96.9
+     },
+     "code": {
+      "kl": 0.05174,
+      "top1_pct": 93.8
+     },
+     "prose": {
+      "kl": 0.11504,
+      "top1_pct": 96.9
+     }
+    }
+   },
+   "baseline_v0190_same_harness": {
+    "kl_vs_bf16": 0.06666,
+    "top1_pct": 95.8,
+    "domains": {
+     "math": {
+      "kl": 0.03173,
+      "top1_pct": 96.9
+     },
+     "code": {
+      "kl": 0.05222,
+      "top1_pct": 96.9
+     },
+     "prose": {
+      "kl": 0.11603,
+      "top1_pct": 93.8
+     }
+    }
+   }
+  }
+ },
+ "stress_certification": {
+  "certified": true,
+  "commit": "5b29c7ba",
+  "date": "2026-12-04",
+  "served_requests": 270,
+  "http_200": 448,
+  "http_400_expected": 51,
+  "http_404": 1,
+  "http_5xx": 0,
+  "errors": 0,
+  "kv_reclaims": 0,
+  "min_mem_available_gib": 76.84,
+  "max_context_tested_tokens": 205000,
+  "c8_prose_decode_tok_s_range": [
+   328.1,
+   328.7
+  ],
+  "c8_prose_wall_tok_s_range": [
+   300.3,
+   301.1
+  ]
+ }
+}

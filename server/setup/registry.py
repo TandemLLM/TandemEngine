@@ -99,9 +99,19 @@ def _obj(props: dict, required=None) -> dict:
             "additionalProperties": False}
 
 
+_INT1 = {"type": "integer", "minimum": 1}
 _CELL = {"type": "array", "items": _NUM0}
 _QUALITY = _obj({"kl_vs_bf16": {"type": ["number", "null"]}, "top1_pct": {"type": ["number", "null"]},
                  "ppl": {"type": ["number", "null"]}, "date": _STR, "source": _STR})
+# Optional tool-eval-bench summary on a profile (or model), backed by a raw file under
+# models/<id>/measurements/ whose matching row carries the same score, points, max_points, scenarios.
+_TOOL_EVAL = _obj({"score": _NUM0, "points": {"type": "integer", "minimum": 0},
+                   "max_points": _INT1, "scenarios": _INT1, "effort": _STR,
+                   "date": {"type": "string", "pattern": r"^20[0-9]{2}-[01][0-9]-[0-3][0-9]$"},
+                   "build": _STR,
+                   "raw": {"type": "string", "pattern": r"^models/[a-z0-9.-]+/measurements/[A-Za-z0-9._-]+\.json$"},
+                   "row": _STR},
+                  required=("score", "points", "max_points", "scenarios", "effort", "date", "build", "raw"))
 # OPS-95: `fetch`, optional, what ops/fetch_weights.py --assets downloads when the asset is missing:
 # each entry's files (names or globs of the repo) into `to` (${HOME}, ${REPO} or ${HF_HUB}: the HF cache)
 # SPD-121: `revision`, optional: the commit the files are fetched at (default: the repo's default branch)
@@ -143,7 +153,8 @@ _PROFILE = _obj({"id": _ID, "label": _STR, "format": {"enum": ["exl3", "nvfp4", 
                            "properties": {"gib": _NUM0, "policy": {"enum": ["warm", "cold"]}, "cache_gib": _NUM0},
                            "required": ["gib", "policy", "cache_gib"], "additionalProperties": False},
                  "components_gib": {"type": "object", "additionalProperties": _NUM0},
-                 "made_by": _MADE_BY},
+                 "made_by": _MADE_BY,
+                 "tool_eval": _TOOL_EVAL},
                 required=_PROFILE_REQUIRED)
 _LOSSLESS = _obj({"identical": {"type": "integer", "minimum": 0},
                   "near_tie": {"type": "integer", "minimum": 0},
@@ -161,7 +172,6 @@ _ROW = _obj({"profile": _ID, "build": _STR, "date": _STR, "comparable": {"type":
 # SPD-245: the card's speed row of a weight set on one build (tools/parallel_card.py): decode alone, the
 # prefill's first token at fixed prompt lengths, and N requests at once with the proof that N decoded
 # together. Every number is the raw file's (`raw`, models/<id>/measurements/), which holds the row too.
-_INT1 = {"type": "integer", "minimum": 1}
 PAR_LEVELS = ("1", "2", "4", "8")                  # requests at once
 PAR_PREFILL = ("2048", "8192", "32768")             # prompt tokens
 _PAR_SETUP = _obj({"env": _STR, "lanes": _INT1, "window": _INT1, "max_tokens": _INT1,
@@ -245,6 +255,8 @@ SCHEMA = _obj({
                           "rows": {"type": "array", "items": _ROW}}),
     # SPD-245, optional: the speed rows of the weight cards (_PAR_ROW)
     "parallel": _obj({"method": _STR, "rows": {"type": "array", "items": _PAR_ROW}}),
+    # optional model-level tool-eval-bench summary (_TOOL_EVAL)
+    "tool_eval": _TOOL_EVAL,
     "memory": _obj({"parts": {"type": "array",
                               "items": _obj({"id": _ID, "label": _STR, "gib": _NUM0,
                                              "kind": {"enum": ["fixed", "reserve"]},
@@ -504,6 +516,7 @@ def _cross(m: dict, root: str) -> list[str]:
                 if len(c) not in (5, 6):
                     errs.append(f"$.measurements.rows[{i}].cells.{mode}.{task}: 5 or 6 numbers")
     errs += _parallel_errors(m, root)
+    errs += _tool_eval_errors(m, root)
     comps = {c["id"]: c for c in m["components"]}
     for i, c in enumerate(m["components"]):
         for d in c["depends_on"] + c["conflicts"]:
@@ -606,6 +619,47 @@ def _parallel_errors(m: dict, root: str) -> list[str]:
             continue
         if raw.get("row") != r:
             errs.append(f"{at}: not the raw file's row ({r['raw']}); write it from the file")
+    return errs
+
+
+def _tool_eval_errors(m: dict, root: str) -> list[str]:
+    """A profile or model `tool_eval` cites a raw measurements file whose matching row carries the same numbers."""
+    errs = []
+    checks = [(f"$.profiles[{i}].tool_eval", p["id"], p["tool_eval"])
+              for i, p in enumerate(m["profiles"]) if p.get("tool_eval") is not None]
+    if m.get("tool_eval") is not None:
+        checks.append(("$.tool_eval", None, m["tool_eval"]))
+    for at, pid, te in checks:
+        if te["points"] > te["max_points"]:
+            errs.append(f"{at}: points {te['points']} exceeds max_points {te['max_points']}")
+        if not te["raw"].startswith(f"models/{m['id']}/measurements/"):
+            errs.append(f"{at}.raw: not under models/{m['id']}/measurements/")
+            continue
+        path = os.path.join(root, te["raw"])
+        try:
+            with open(path) as fh:
+                raw = json.load(fh)
+        except (OSError, ValueError) as exc:
+            errs.append(f"{at}.raw: no raw file {te['raw']!r} ({type(exc).__name__})")
+            continue
+        rows = raw.get("rows")
+        if not isinstance(rows, list) or not rows:
+            errs.append(f"{at}.raw: {te['raw']!r} has no rows")
+            continue
+        cand = [r for r in rows if isinstance(r, dict) and (pid is None or r.get("profile") == pid)]
+        if te.get("row") is not None:
+            cand = [r for r in cand if r.get("row") == te["row"]]
+        if not cand:
+            want = f"profile={pid!r}" if pid else "any profile"
+            if te.get("row") is not None:
+                want += f", row={te['row']!r}"
+            errs.append(f"{at}: no matching row ({want}) in {te['raw']!r}")
+            continue
+        ok = any(r.get("score") == te["score"] and r.get("points") == te["points"]
+                 and r.get("max_points") == te["max_points"] and r.get("scenarios") == te["scenarios"]
+                 for r in cand)
+        if not ok:
+            errs.append(f"{at}: score/points/max_points/scenarios do not match {te['raw']!r}")
     return errs
 
 

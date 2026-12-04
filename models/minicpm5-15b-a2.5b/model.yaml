@@ -103,12 +103,22 @@ profiles:
     top1_pct: 96.9
     ppl: null
     date: '2026-12-03'
-    source: '96-position teacher-forced comparison against openbmb/MiniCPM5-15B-A2.5B BF16 on DGX Spark GB10 (math KL 0.0076 / top-1 100.0%, code KL 0.0189 / top-1 96.9%, prose KL 0.0794 / top-1 93.8%; average KL 0.0353, top-1 96.9%). Bit-exact self_check across M=1..64 (67 cases, first difference None) on CUDA sm_121a.'
+    source: '96-position teacher-forced comparison against openbmb/MiniCPM5-15B-A2.5B BF16 on DGX Spark GB10 (math KL 0.0076 / top-1 100.0%, code KL 0.0189 / top-1 96.9%, prose KL 0.0794 / top-1 93.8%; average KL 0.0353, top-1 96.9%; see models/minicpm5-15b-a2.5b/measurements/2026-12-04-long-context.json for both the 2026-12-03 baseline and the 2026-12-04 a8906296 apples-to-apples harness). Bit-exact self_check across M=1..64 (67 cases, first difference None) on CUDA sm_121a.'
   assets_required:
   - minicpm5-15b-a2.5b-dspark
-  note: 'Served at 262,144 tokens on DGX Spark GB10 across 8 lanes (14.54 GiB allocated / 15.59 GiB reserved, leaving ~99.6 GiB MemAvailable; 3.4 s cold load). Served HTTP prefill (X-Tandem raw, cache_prompt false): 9,768-10,069 tok/s (2k, 0.20-0.21 s), 9,468-9,950 tok/s (8k, 0.82-0.87 s), 7,432-7,527 tok/s (32k, 4.35-4.41 s), 5,418 tok/s (64k, 12.10 s), 3,383 tok/s (128k, 38.74 s), 1,973 tok/s (248k, 128.7 s). Served card-v1 greedy decode: 164.5 tok/s code, 105.8-110.0 tok/s prose; multi-lane concurrency (prose): 110.0 (x1), 157.6 (x2), 226.5 (x4), 336.8 tok/s (x8). Sampled (T=0.7, top_k=20, top_p=0.95): 163.6 tok/s code, 102.4 prose / 96.5 (x1), 155.3 (x2), 217.2 (x4), 319.9 tok/s (x8). Steady long-context greedy decode: 76.1 (32k), 49.1 (64k), 35.6 tok/s (128k). Bit-exact self_check (67 cases, first diff None) and 0/128 DSpark greedy diffs.'
+  note: 'Served at 262,144 tokens on DGX Spark GB10 across 8 lanes (14.54 GiB allocated / 15.59 GiB reserved, leaving ~99.6 GiB MemAvailable; 3.42 s cold load). Served HTTP prefill (X-Tandem raw, cache_prompt false): 9,768-10,069 tok/s (2k, 0.20-0.21 s), 9,468-9,950 tok/s (8k, 0.82-0.87 s), 7,432-7,527 tok/s (32k, 4.35-4.41 s), 5,418 tok/s (64k, 12.10 s), 3,383 tok/s (128k, 38.74 s), 1,973 tok/s (248k, 128.7 s). Served card-v1 greedy decode: 164.5 tok/s code, 105.8-110.0 tok/s prose; multi-lane concurrency (prose): 110.0 (x1), 157.6 (x2), 226.5 (x4), 336.8 tok/s (x8). Sampled (T=0.7, top_k=20, top_p=0.95): 163.6 tok/s code, 102.4 prose / 96.5 (x1), 155.3 (x2), 217.2 (x4), 319.9 tok/s (x8). Steady long-context greedy decode: 76.1 (32k), 49.1 (64k), 35.6 tok/s (128k). Raw measurements under models/minicpm5-15b-a2.5b/measurements/.'
   hf_revision: 5b9d93b42d64efdefbdc85e274fb1bf195f9b34b
   max_window: 262144
+  tool_eval:
+    score: 89
+    points: 121
+    max_points: 136
+    scenarios: 69
+    effort: medium
+    date: '2026-12-03'
+    build: 0.19.0
+    row: raw-medium
+    raw: models/minicpm5-15b-a2.5b/measurements/2026-12-04-tool-eval-bench.json
 - id: minicpm5-15b-a2.5b-mxfp8
   label: On-the-fly MXFP8 + FP8 dense (DSpark)
   format: bf16

@@ -28,7 +28,7 @@ Three public profiles ship with TandemEngine, and all three fetch `openbmb/MiniC
 | `minicpm5-15b-a2.5b-mxfp8` | [`openbmb/MiniCPM5-15B-A2.5B`](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B) | 30.02 GB + 0.86 GB | 16.6 GiB + 2.09 GiB | 0.011 | 98.4 % |
 | `minicpm5-15b-a2.5b-bf16` | [`openbmb/MiniCPM5-15B-A2.5B`](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B) | 30.02 GB + 0.86 GB | 29.8 GiB + 2.09 GiB | 0.0 | 100.0 % |
 
-Quality numbers compare 96 teacher-forced positions across 3 domains against `openbmb/MiniCPM5-15B-A2.5B` in BF16 on DGX Spark GB10. On the default imatrix NVFP4 pack, math scores KL 0.0076 (100.0 % top-1), code scores KL 0.0189 (96.9 % top-1), and prose scores KL 0.0794 (93.8 % top-1).
+Quality numbers compare 96 teacher-forced positions across 3 domains against `openbmb/MiniCPM5-15B-A2.5B` in BF16 on DGX Spark GB10. On the default imatrix NVFP4 pack, math scores KL 0.0076 (100.0 % top-1), code scores KL 0.0189 (96.9 % top-1), and prose scores KL 0.0794 (93.8 % top-1). On the apples-to-apples 3-domain 96-position harness comparing `a8906296` against `v0.19.0`, `a8906296` scores KL 0.06295 / 95.8 % top-1 against 0.06666 / 95.8 % on `v0.19.0` (strictly lower KL on math, code, and prose). Full fidelity and long-context logs sit in [`2026-12-04-long-context.json`](../models/minicpm5-15b-a2.5b/measurements/2026-12-04-long-context.json).
 
 `minicpm5-15b-a2.5b-nvfp4` reads the checkpoint's compressed-tensors NVFP4 experts directly and quantizes BF16 dense projections to per-channel FP8 during streaming per-layer load, finishing a cold load in 3.4 s. `minicpm5-15b-a2.5b-mxfp8` streams the official BF16 checkpoint and quantizes routed experts on the fly to MXFP8 with FP8 dense projections. `minicpm5-15b-a2.5b-bf16` serves the full BF16 checkpoint as the quality reference.
 
@@ -48,7 +48,7 @@ Up to 8 concurrent lanes share the paged KV pool (`QSE_KV_POOL=on`, `QSE_ROUND_R
 
 ### Served HTTP benchmarks (`minicpm5-15b-a2.5b-nvfp4`)
 
-Measured on one NVIDIA DGX Spark with `tools/parallel_card.py` against the live 8-lane server (`--max-len 262144`, `X-Tandem: raw`, `cache_prompt: false`, suffix store off, response cache off, thinking off, `bench/card-prompts-v1.json`, 256 output tokens, 3-run medians, 155 of 155 requests served with 0 errors, commit `a8906296`, 2026-12-04). Raw logs sit in `models/minicpm5-15b-a2.5b/measurements/`.
+Measured on one NVIDIA DGX Spark with `tools/parallel_card.py` against the live 8-lane server (`--max-len 262144`, `X-Tandem: raw`, `cache_prompt: false`, suffix store off, response cache off, thinking off, `bench/card-prompts-v1.json`, 256 output tokens, 3-run medians, 155 of 155 requests served with 0 errors, commit `a8906296`, 2026-12-04). Raw JSON files: [`parallel-2026-12-04-nvfp4-greedy.json`](../models/minicpm5-15b-a2.5b/measurements/parallel-2026-12-04-nvfp4-greedy.json), [`parallel-2026-12-04-nvfp4-sampled.json`](../models/minicpm5-15b-a2.5b/measurements/parallel-2026-12-04-nvfp4-sampled.json), and [`2026-12-04-long-context.json`](../models/minicpm5-15b-a2.5b/measurements/2026-12-04-long-context.json).
 
 Cold HTTP prompt prefill (`cached=0`):
 
@@ -91,11 +91,12 @@ Standalone single-stream benchmarks on DGX Spark GB10 (0 greedy token diffs out 
 
 ### Tool calling (`tool-eval-bench`)
 
-Measured against live `minicpm5-15b-a2.5b-nvfp4` (`--backend strata`, `X-Tandem: raw`, seed 42, temperature 0, parallel 1, 69 scenarios, 2026-12-03):
+Measured against live `minicpm5-15b-a2.5b-nvfp4` (`--backend strata`, `X-Tandem: raw`, seed 42, temperature 0, parallel 1; structured raw log in [`2026-12-04-tool-eval-bench.json`](../models/minicpm5-15b-a2.5b/measurements/2026-12-04-tool-eval-bench.json)):
 
-- Full 69-scenario run scored 89 / 100 (121 of 136 points, 10 of 15 categories at 90 to 100 %, median turn latency 1,094 ms).
-- The 5 scenarios that initially returned HTTP 400 on a 20,000-state DFA overflow (`TC-45`, `TC-65`, `TC-66`, `TC-67`, `TC-69`) all passed 2/2 after compacting `xml_attr.py:forced_regex`, lifting the combined pass count to 61 of 69 full passes (127 of 138 points, 92.0 %).
+- **Full 69-scenario run (2026-12-03, pre-DFA compaction):** scored 89 / 100 (121 of 136 points, deployability 87, responsiveness 82, 10 of 15 categories at 90 to 100 %, median turn latency 1,094 ms).
+- **Targeted 6-scenario DFA-cap retest (2026-12-03, `55b44b75`):** the 5 scenarios that initially returned HTTP 400 or partial on the 20,000-state DFA cap (`TC-45`, `TC-65`, `TC-66`, `TC-67`, `TC-69`) all passed 2/2 after compacting `xml_attr.py:forced_regex` (10 of 12 points; only `TC-68` failed; median turn latency 1,294.8 ms), lifting the combined pass count to 61 of 69 full passes (127 of 138 points, 92.0 %).
+- **33-scenario stress-certification subset (2026-12-04, certified commit `5b29c7ba`):** scored 97 / 100 (64 of 66 points, deployability 92, responsiveness 80, 12 of 13 tested categories at 100 %, including 5/5 on `TC-45`, `TC-65`, `TC-66`, `TC-67`, `TC-69`; 1 fail `TC-57`).
 
 ## What is not measured yet
 
-Served multi-lane `tools/parallel_card.py` tables for `minicpm5-15b-a2.5b-mxfp8` and `minicpm5-15b-a2.5b-bf16` are not populated yet; their numbers above come from standalone in-process runs. Full 524,288-token prefill and decode beyond 262,144 tokens are not tested on this release.
+Served multi-lane `tools/parallel_card.py` tables for `minicpm5-15b-a2.5b-mxfp8` and `minicpm5-15b-a2.5b-bf16` are not populated yet; their numbers above come from standalone in-process runs. A fresh full 69-scenario `tool-eval-bench` run on commit `5b29c7ba` (beyond the 33-scenario stress subset) and full 524,288-token prefill/decode beyond 262,144 tokens are not run yet.
