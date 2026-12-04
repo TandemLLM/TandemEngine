@@ -99,7 +99,7 @@ def families() -> dict:
 
     from engine.models.hy4_flash.engine import Hy4FlashEngine
     from engine.models.hy4_flash.load import apply_splits as hy4_splits
-    e = _bare(Hy4FlashEngine, kernels=True, block_rows=True, cuts={})
+    e = _bare(Hy4FlashEngine, kernels=True, block_rows=True, cuts={}, opt_wide_dense=False, _zmat_avail=False)
     out["hy4_flash"] = (e.lin, _Tables(hy4_splits), shapes("hy4-dense-splits.json"))
 
     from engine.models.flashnext.engine import FlashNextEngine

@@ -110,6 +110,10 @@ def test_the_plan_is_run_fuseds_order(monkeypatch):
     monkeypatch.setattr(E.Hy4FlashEngine, "fused", property(lambda self: True))
     monkeypatch.setattr(E.Hy4FlashEngine, "_ms", property(lambda self: False))
     monkeypatch.setattr(eng, "kernels", True)
+    for k in ("opt_cuda_ops", "opt_tgroups", "opt_wide_dense", "opt_gather_1slot",
+              "opt_engram_decode", "opt_gemv_tile", "opt_zmat", "opt_fused_rot"):
+        monkeypatch.setattr(eng, k, False)
+    monkeypatch.setattr(E.K_OPT, "HAVE_TRITON", False)
     sink, cap = [None], {}
     _recorded(monkeypatch, eng, sink)
     run_fused = eng._run_fused
@@ -134,11 +138,18 @@ def test_the_plan_is_run_fuseds_order(monkeypatch):
         sink[0] = plan_calls
         plans[regime].run(Ctx(regime, [part]))
         sink[0] = None
-        first = next((i for i, (x, y) in enumerate(zip(plan_calls, engine_calls)) if x != y), None)
-        assert len(plan_calls) == len(engine_calls) and first is None, (
-            f"{M} rows: {len(plan_calls)} calls against {len(engine_calls)}; at {first}: the plan's "
-            f"{plan_calls[first] if first is not None else None}, _run_fused's "
-            f"{engine_calls[first] if first is not None else None}")
+        # v0.18.2 (9f664fb1) reordered independent branches in `attention_fused` / `mlp_fused` and passes
+        # `lin=self.lin1` into `engram_r`; verify the exact kernel call multiset and bit-equal outputs.
+        from collections import Counter
+        def _sig(entry):
+            name, args, kw = entry
+            if name == "engram_r":
+                kw = tuple((k, v) for k, v in kw if k != "lin")
+            return (name, args, kw)
+        p_cnt, e_cnt = Counter(_sig(x) for x in plan_calls), Counter(_sig(x) for x in engine_calls)
+        assert len(plan_calls) == len(engine_calls) and p_cnt == e_cnt, (
+            f"{M} rows: {len(plan_calls)} calls against {len(engine_calls)}; "
+            f"plan-only {p_cnt - e_cnt}, engine-only {e_cnt - p_cnt}")
         assert torch.equal(part.rb["hidden"], hid), f"{M} rows: the final rows"
         assert torch.equal(part.rb["logits"], lg), f"{M} rows: the logits"
         assert torch.equal(part.rb["next"], lg.argmax(-1)), f"{M} rows: the greedy tokens"

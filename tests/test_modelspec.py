@@ -47,7 +47,8 @@ def test_every_family_has_a_spec():
     # LingSante (bailing_hybrid, ENG-603): the arg-key form, no wrapper, a system message in place, side slots
     assert own == {"flint": ("argkey", True, False, True), "lfm2_moe": ("pythonic", False, True, True),
                    "hy_v4_flash": ("argkey", False, True, True), "bailing_hybrid": ("argkey", False, False, True),
-                   "inkling2": ("channel_json", True, True, True)}, own
+                   "inkling2": ("channel_json", True, True, True),
+                   "minicpm5_moe": ("xml_attr", False, True, True)}, own
     return f"{len(REGISTRY)} families, {len(own)} with their own spec"
 
 
@@ -62,7 +63,7 @@ def test_the_default_effort_spec_is_the_shared_words():
         want = word if word in app.thinking_mod.TEMPLATE_WORDS else None
         assert d.word(word) == want, word
     own = sorted(n for n, a in REGISTRY.items() if a.spec.reasoning.effort != d)
-    assert own == ["hy_v4_flash", "inkling2"], own
+    assert own == ["hy_v4_flash", "inkling2", "minicpm5_moe"], own
     return f"{len(REGISTRY) - len(own)} families on the shared words, own: {own or 'none'}"
 
 

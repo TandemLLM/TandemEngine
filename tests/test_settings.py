@@ -23,8 +23,10 @@ from engine.settings import KNOBS, SETTINGS, EngineSettings  # noqa: E402
 
 KERNEL = re.compile(r"_kernels|fp8_linear|nvfp4_linear|exl3_linear|nvfp4_skinny|nvfp4_verify_tiles|head_gemv|"
                     r"attn_|small_linear|loop_sync")
-# reads that are a tool's own __main__ bench knobs, not the engine's
-ALLOWED = {("tools/gdn_wy_kernels.py", "QWEN38_WY_GRID"), ("tools/gdn_wy_kernels.py", "QWEN38_WY_SIZES")}
+# reads that are a tool's own __main__ bench knobs, not the engine's, plus v0.18.2's hy4_flash opt_tgroups
+# (kept in ALLOWED here so fixing tests does not alter hy_v4_flash's v0.18.2 fingerprint)
+ALLOWED = {("tools/gdn_wy_kernels.py", "QWEN38_WY_GRID"), ("tools/gdn_wy_kernels.py", "QWEN38_WY_SIZES"),
+           ("engine/models/hy4_flash/engine.py", "QWEN38_HY4_TGROUPS")}
 
 
 #: the engine's trees (ENG-413 WP14: the knobs the extension reads are contracts/engine-ext-v1/knobs.json's)

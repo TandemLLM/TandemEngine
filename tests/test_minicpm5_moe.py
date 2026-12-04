@@ -523,3 +523,8 @@ def test_minicpm5_mtp_drafter_pipe_and_fast_commit():
         ctx.extend(new)
     assert srv.st.length == pos
     assert head.st.length == pos - len(path) + 1 or head._primed_to <= pos
+
+
+if __name__ == "__main__":
+    from scriptmode import run
+    run(globals())

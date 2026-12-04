@@ -129,3 +129,8 @@ def test_toolcall_buffer_streaming_integration():
     emitted.append(end_text)
     assert "".join(emitted) == "Let me update that.\n"
     assert [c["function"]["name"] for c in buf.calls] == ["write_file", "get_time"]
+
+
+if __name__ == "__main__":
+    from scriptmode import run
+    run(globals())
