@@ -22,7 +22,9 @@ import os
 import torch
 import torch.nn.functional as F
 
+from engine.methods import draft_meet
 from engine.methods.ops.tap import TapSink
+from engine.models.minicpm5_moe import kernels as K
 from engine.settings import SETTINGS as _S
 
 try:
@@ -122,10 +124,14 @@ def _apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.
 
 
 class _DraftFP8Linear:
-    """Per-channel FP8 E4M3 linear for fast draft steps (`fp8_mma_linear_rows_cuda` + `_scaled_mm` for M > 64)."""
+    """Per-channel FP8 E4M3 linear for fast draft steps (SM121a MMA pre-quantized + `_scaled_mm` for M > 64)."""
 
-    def __init__(self, w_bf16: torch.Tensor):
+    def __init__(self, w_bf16: torch.Tensor, interleaved: bool = False):
         w = w_bf16.contiguous().to(torch.bfloat16)
+        self.interleaved = bool(interleaved)
+        if self.interleaved:
+            I = int(w.shape[0]) // 2
+            w = w.view(2, I, int(w.shape[1])).transpose(0, 1).reshape(2 * I, int(w.shape[1])).contiguous()
         self.N, self.K = int(w.shape[0]), int(w.shape[1])
         wf = w.float()
         sc = (wf.abs().amax(dim=1, keepdim=True).clamp(min=1e-12) / 448.0).contiguous()
@@ -134,21 +140,41 @@ class _DraftFP8Linear:
         self.w_fp8_t = q.t()
         self.scale = sc.view(-1).contiguous()
         self.scale_t = sc.view(1, -1).contiguous()
+        self._sm121 = w.is_cuda and K.is_sm12x_cuda(w.device) and (self.K % 64) == 0
 
-    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+    def call_prequant(
+        self, x_q: torch.Tensor, s_x: torch.Tensor,
+        add_in: torch.Tensor | None = None, f32: bool = False, silu_inter: bool = False,
+    ) -> torch.Tensor:
+        return K.fp8_mma_prequant(
+            x_q, s_x, self.w_u8, self.scale, add_in=add_in, f32=f32, silu_inter=silu_inter,
+        )
+
+    def __call__(self, x: torch.Tensor, f32: bool = False, silu_inter: bool = False) -> torch.Tensor:
         x2 = x.reshape(-1, self.K).contiguous().to(torch.bfloat16)
         M = int(x2.shape[0])
-        if x2.is_cuda and M <= 64 and (self.K % 64) == 0:
+        out_n = (self.N // 2) if silu_inter else self.N
+        if x2.is_cuda and M <= 64 and self._sm121:
+            y = K.fp8_mma_linear_fast(x2, self.w_u8, self.scale, f32=f32, silu_inter=silu_inter, slot=1)
+        elif x2.is_cuda and M <= 64 and (self.K % 64) == 0:
             from tools.k_sm121_mma import fp8_mma_linear_rows_cuda
-            y = fp8_mma_linear_rows_cuda(x2, self.w_u8, self.scale)
+            y = fp8_mma_linear_rows_cuda(x2, self.w_u8, self.scale, f32=f32)
         elif x2.is_cuda and (self.K & 7) == 0 and (self.N & 7) == 0:
-            from tools.k_sm121_mma import quant_fp8_rows_cuda
-            xf, sx = quant_fp8_rows_cuda(x2)
-            y = torch._scaled_mm(xf, self.w_fp8_t, scale_a=sx, scale_b=self.scale_t, out_dtype=torch.bfloat16)
+            if self._sm121:
+                xq, sx = K.quant_fp8_fast(x2)
+                y = K.fp8_scaled_mm(xq, sx, self.w_fp8_t, self.scale_t, f32=f32)
+            else:
+                from tools.k_sm121_mma import quant_fp8_rows_cuda
+                xf, sx = quant_fp8_rows_cuda(x2)
+                y = torch._scaled_mm(xf, self.w_fp8_t, scale_a=sx, scale_b=self.scale_t, out_dtype=torch.bfloat16)
+                if f32:
+                    y = y.float()
         else:
             wb = (self.w_u8.view(torch.float8_e4m3fn).float() * self.scale[:, None]).to(x2.dtype)
             y = F.linear(x2, wb)
-        return y.view(*x.shape[:-1], self.N)
+            if f32:
+                y = y.float()
+        return y.view(*x.shape[:-1], out_n)
 
 
 class _DraftNVFP4Linear:
@@ -163,20 +189,20 @@ class _DraftNVFP4Linear:
         if self.N <= 20000:  # keep lightweight FP8 fallback for context-projection layers (not lm_head)
             self._fp8_fb = _DraftFP8Linear(w)
 
-    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+    def __call__(self, x: torch.Tensor, f32: bool = False) -> torch.Tensor:
         x2 = x.reshape(-1, self.K).contiguous().to(torch.bfloat16)
         if x2.is_cuda and x2.shape[0] <= 64 and (self.K % 128) == 0:
             from tools.k_sm121_mma import nvfp4_linear_mma_rows_cuda
-            y = nvfp4_linear_mma_rows_cuda(x2, self.w_q, self.w_sf, self.w_rs)
+            y = nvfp4_linear_mma_rows_cuda(x2, self.w_q, self.w_sf, self.w_rs, f32=f32)
             return y.view(*x.shape[:-1], self.N)
         if self._fp8_fb is not None:
-            return self._fp8_fb(x)
+            return self._fp8_fb(x, f32=f32)
         raise RuntimeError(f"_DraftNVFP4Linear M={x2.shape[0]} > 64 without fallback")
 
 
-def _make_draft_lin(w: torch.Tensor, mode: str):
+def _make_draft_lin(w: torch.Tensor, mode: str, interleaved: bool = False):
     if not w.is_cuda or w.dtype != torch.bfloat16 or mode == "bf16":
-        return lambda x, _w=w: F.linear(x, _w)
+        return lambda x, f32=False, _w=w: (F.linear(x, _w).float() if f32 else F.linear(x, _w))
     if mode == "nvfp4" and (w.shape[1] % 128) == 0:
         from tools.k_sm121_mma import is_sm12x_cuda
         if is_sm12x_cuda(w.device):
@@ -184,8 +210,8 @@ def _make_draft_lin(w: torch.Tensor, mode: str):
     if mode in ("fp8", "nvfp4") and (w.shape[1] % 64) == 0:
         from tools.k_sm121_mma import is_sm12x_cuda
         if is_sm12x_cuda(w.device):
-            return _DraftFP8Linear(w)
-    return lambda x, _w=w: F.linear(x, _w)
+            return _DraftFP8Linear(w, interleaved=interleaved)
+    return lambda x, f32=False, _w=w: (F.linear(x, _w).float() if f32 else F.linear(x, _w))
 
 
 class MiniCPM5DSparkConfig:
@@ -233,6 +259,16 @@ class MiniCPM5DSparkModel:
         self.q_dim = dcfg.num_attention_heads * dcfg.head_dim
         self.kv_dim = dcfg.num_key_value_heads * dcfg.head_dim
         self.inter = dcfg.intermediate_size
+        self._use_sm121 = (
+            self.device.type == "cuda"
+            and self.dtype == torch.bfloat16
+            and K.is_sm12x_cuda(self.device)
+            and dcfg.hidden_size == 2048
+            and dcfg.num_attention_heads == 32
+            and dcfg.num_key_value_heads == 2
+            and dcfg.head_dim == 128
+            and dcfg.block_size == 7
+        )
         self.inv_freq = (
             1.0 / (float(dcfg.rope_theta) ** (
                 torch.arange(0, dcfg.head_dim, 2, dtype=torch.float32, device=self.device) / dcfg.head_dim
@@ -251,6 +287,7 @@ class MiniCPM5DSparkModel:
         self.kv_ctx_lin = _make_draft_lin(kv_cat, proj_mode)
         self.knorm_stack = torch.stack([W[f"layers.{i}.self_attn.k_norm.weight"] for i in range(L)], dim=0).contiguous()
 
+        inter_gu = self._use_sm121 and (proj_mode == "fp8")
         self.layers = []
         for i in range(L):
             p = f"layers.{i}."
@@ -270,7 +307,7 @@ class MiniCPM5DSparkModel:
                 "k_norm": W[p + "self_attn.k_norm.weight"].contiguous(),
                 "qkv": _make_draft_lin(qkv_w, proj_mode),
                 "o": _make_draft_lin(W[p + "self_attn.o_proj.weight"], proj_mode),
-                "gate_up": _make_draft_lin(gu_w, proj_mode),
+                "gate_up": _make_draft_lin(gu_w, proj_mode, interleaved=inter_gu),
                 "down": _make_draft_lin(W[p + "mlp.down_proj.weight"], proj_mode),
             })
 
@@ -278,16 +315,55 @@ class MiniCPM5DSparkModel:
 
         self.markov_w1 = W.get("markov_head.markov_w1.weight")
         self.markov_w2 = W.get("markov_head.markov_w2.weight")
+        if self.markov_w1 is not None:
+            self.markov_w1 = self.markov_w1.contiguous()
+        if self.markov_w2 is not None:
+            self.markov_w2 = self.markov_w2.contiguous()
+        self._use_sm121_cs = (
+            self._use_sm121
+            and self.markov_w1 is not None
+            and self.markov_w2 is not None
+            and self.markov_w1.dtype == torch.bfloat16
+            and self.markov_w2.dtype == torch.bfloat16
+            and int(self.markov_w1.shape[1]) == 256
+            and int(self.markov_w2.shape[1]) == 256
+        )
         self.markov_w2_f32: torch.Tensor | None = None
         self.markov_w2_norms: torch.Tensor | None = None
+        self.markov_w2_fp8_u8: torch.Tensor | None = None
+        self.markov_w2_fp8_sc: torch.Tensor | None = None
         if self.markov_w2 is not None:
-            self.markov_w2_f32 = self.markov_w2.float().contiguous()
-            self.markov_w2_norms = torch.linalg.vector_norm(self.markov_w2_f32, dim=-1).contiguous()
+            if self._use_sm121_cs:
+                # Per-row FP8 E4M3 quantization cuts Markov weight traffic 2x (31.4 MB vs 62.8 MB BF16)
+                # and enables batched B=1..8 single-pass CS scans; norms come from exact FP8 dequant!
+                V = int(self.markov_w2.shape[0])
+                w2_u8 = torch.empty((V, 256), dtype=torch.uint8, device=self.device)
+                w2_sc = torch.empty((V,), dtype=torch.float32, device=self.device)
+                norms = torch.empty((V,), dtype=torch.float32, device=self.device)
+                step = 16384
+                for v0 in range(0, V, step):
+                    v1 = min(V, v0 + step)
+                    blk_f = self.markov_w2[v0:v1].float()
+                    sc = blk_f.abs().amax(dim=-1).clamp(min=1e-12) / 448.0
+                    q = (blk_f / sc[:, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+                    w2_u8[v0:v1].copy_(q.view(torch.uint8))
+                    w2_sc[v0:v1].copy_(sc)
+                    dq = q.float() * sc[:, None]
+                    norms[v0:v1].copy_(torch.linalg.vector_norm(dq, dim=-1))
+                self.markov_w2_fp8_u8 = w2_u8.contiguous()
+                self.markov_w2_fp8_sc = w2_sc.contiguous()
+                self.markov_w2_norms = norms.contiguous()
+                # Free BF16 copy (saves ~63 MB VRAM); reconstruct from FP8 only if fixed mode is explicitly used.
+                self.markov_w2 = None
+            else:
+                self.markov_w2_f32 = self.markov_w2.float().contiguous()
+                self.markov_w2_norms = torch.linalg.vector_norm(self.markov_w2_f32, dim=-1).contiguous()
 
         self.conf_w = W.get("confidence_head.proj.weight")
         self.conf_b = W.get("confidence_head.proj.bias")
         self.conf_w_f32 = None if self.conf_w is None else self.conf_w.float().contiguous()
         self.conf_b_f32 = None if self.conf_b is None else self.conf_b.float().contiguous()
+        self._packed_graphs: dict[int, "_DSparkPackedGraph"] = {}
 
     def _rope(self, positions: torch.Tensor, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
         freqs = torch.outer(positions.float(), self.inv_freq)
@@ -300,8 +376,21 @@ class MiniCPM5DSparkModel:
         c = self.cfg
         N, L, eps = taps.shape[0], c.num_hidden_layers, c.rms_norm_eps
         flat = taps.reshape(N, -1).to(self.dtype)
-        g = _rms(self.fc_lin(flat), self.hidden_norm_w, eps)
-        kv = self.kv_ctx_lin(g).view(N, L, 2, c.num_key_value_heads, c.head_dim)
+        fc_out = self.fc_lin(flat)
+        if self._use_sm121 and isinstance(self.kv_ctx_lin, _DraftFP8Linear):
+            if N <= 64:
+                fp8_ws = K.get_fp8_ws(self.device, N, 2048, slot=0)
+                _, _ = K.add_rms_cuda(fc_out, None, self.hidden_norm_w, eps, out_fp8=fp8_ws)
+                kv = self.kv_ctx_lin.call_prequant(fp8_ws[0], fp8_ws[1])
+            else:
+                xq = torch.empty((N, 2048), dtype=torch.uint8, device=self.device)
+                sx = torch.empty((N,), dtype=torch.float32, device=self.device)
+                _, _ = K.add_rms_cuda(fc_out, None, self.hidden_norm_w, eps, out_fp8=(xq, sx))
+                kv = K.fp8_scaled_mm(xq, sx, self.kv_ctx_lin.w_fp8_t, self.kv_ctx_lin.scale_t)
+            kv = kv.view(N, L, 2, c.num_key_value_heads, c.head_dim)
+        else:
+            g = _rms(fc_out, self.hidden_norm_w, eps)
+            kv = self.kv_ctx_lin(g).view(N, L, 2, c.num_key_value_heads, c.head_dim)
         k_raw = kv[:, :, 0].transpose(0, 1)  # [L, N, nkv, D]
         kf = k_raw.float()
         k_norm = (kf * torch.rsqrt(kf.square().mean(dim=-1, keepdim=True) + eps)).to(k_raw.dtype)
@@ -312,9 +401,81 @@ class MiniCPM5DSparkModel:
         return keys.contiguous(), vals
 
     @torch.no_grad()
+    def forward_block_sm121(
+        self, d_ids: torch.Tensor, d_pos0: torch.Tensor, d_ctx_len: torch.Tensor, B: int,
+        *,
+        k_bufs: list[torch.Tensor] | None = None, v_bufs: list[torch.Tensor] | None = None,
+        kb_ptrs: torch.Tensor | None = None, vb_ptrs: torch.Tensor | None = None,
+        s_kh_ptrs: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """SM121a fused 5-layer draft block forward for single (`B=1`) OR packed (`B=2..8`) lanes."""
+        c = self.cfg
+        L, eps = c.num_hidden_layers, c.rms_norm_eps
+        M = B * 7
+        dev = self.device
+        ws = K.get_dspark_attn_ws(dev, B, ns=32)
+        fp8_h = K.get_fp8_ws(dev, M, 2048, slot=0)
+
+        h = F.embedding(d_ids, self.embed_w)  # [B*7, 2048]
+        qkv0_fp8 = isinstance(self.layers[0]["qkv"], _DraftFP8Linear)
+        _, x = K.add_rms_cuda(h, None, self.layers[0]["in_norm"], eps, out_fp8=(fp8_h if qkv0_fp8 else None))
+
+        for i, lay in enumerate(self.layers):
+            qkv_lin = lay["qkv"]
+            qkv = qkv_lin.call_prequant(fp8_h[0], fp8_h[1]) if isinstance(qkv_lin, _DraftFP8Linear) else qkv_lin(x)
+            if B == 1:
+                assert k_bufs is not None and v_bufs is not None
+                K.dspark_qk_norm_rope_scatter(
+                    qkv, lay["q_norm"], lay["k_norm"], self.inv_freq, d_pos0, d_ctx_len,
+                    ws["q"], B=1, blk=7, eps=eps, kb0=k_bufs[i], vb0=v_bufs[i],
+                )
+                o_is_fp8 = isinstance(lay["o"], _DraftFP8Linear)
+                a_out = K.dspark_gqa_attn_sm121(
+                    ws["q"], d_ctx_len, ws, B=1, ns=32, out_fp8=o_is_fp8, kb0=k_bufs[i], vb0=v_bufs[i],
+                )
+            else:
+                assert kb_ptrs is not None and vb_ptrs is not None and s_kh_ptrs is not None
+                K.dspark_qk_norm_rope_scatter(
+                    qkv, lay["q_norm"], lay["k_norm"], self.inv_freq, d_pos0, d_ctx_len,
+                    ws["q"], B=B, blk=7, eps=eps,
+                    kb_ptrs=kb_ptrs[i], vb_ptrs=vb_ptrs[i], s_kh_ptrs=s_kh_ptrs[i],
+                )
+                o_is_fp8 = isinstance(lay["o"], _DraftFP8Linear)
+                a_out = K.dspark_gqa_attn_sm121(
+                    ws["q"], d_ctx_len, ws, B=B, ns=32, out_fp8=o_is_fp8,
+                    kb_ptrs=kb_ptrs[i], vb_ptrs=vb_ptrs[i], s_kh_ptrs=s_kh_ptrs[i],
+                )
+            o_proj = lay["o"].call_prequant(a_out[0], a_out[1]) if o_is_fp8 else lay["o"](a_out)
+
+            gu_lin = lay["gate_up"]
+            gu_is_fp8 = isinstance(gu_lin, _DraftFP8Linear)
+            h, x = K.add_rms_cuda(h, o_proj, lay["post_norm"], eps, out_fp8=(fp8_h if gu_is_fp8 else None))
+            if gu_is_fp8 and gu_lin.interleaved:
+                act = gu_lin.call_prequant(fp8_h[0], fp8_h[1], silu_inter=True)
+            else:
+                gu = gu_lin(x)
+                gate, up = gu.split((self.inter, self.inter), dim=-1)
+                act = F.silu(gate) * up
+            d_out = lay["down"](act)
+
+            if i + 1 < L:
+                nxt_w = self.layers[i + 1]["in_norm"]
+                nxt_fp8 = fp8_h if isinstance(self.layers[i + 1]["qkv"], _DraftFP8Linear) else None
+            else:
+                nxt_w = self.final_norm_w
+                nxt_fp8 = None
+            h, x = K.add_rms_cuda(h, d_out, nxt_w, eps, out_fp8=nxt_fp8)
+
+        if c.sample_from_anchor:
+            return x
+        return x.view(B, 7, -1)[:, 1:].reshape(B * 6, -1).contiguous()
+
+    @torch.no_grad()
     def forward_block_device(self, d_ids: torch.Tensor, d_pos0: torch.Tensor, d_ctx_len: torch.Tensor,
                              k_bufs: list[torch.Tensor], v_bufs: list[torch.Tensor]) -> torch.Tensor:
         """Graph-safe, zero-copy 5-layer draft block forward reading `d_ids [blk]`, `d_pos0 [1]`, `d_ctx_len [1]`."""
+        if self._use_sm121:
+            return self.forward_block_sm121(d_ids, d_pos0, d_ctx_len, 1, k_bufs=k_bufs, v_bufs=v_bufs)
         c = self.cfg
         blk = c.block_size
         nh, nkv, D, eps = c.num_attention_heads, c.num_key_value_heads, c.head_dim, c.rms_norm_eps
@@ -420,6 +581,8 @@ class MiniCPM5DSparkModel:
                          k_seed: int = 128) -> tuple[torch.Tensor, torch.Tensor]:
         """Exact greedy argmax of `base_logits + markov_w2 @ latent` returning `(best_id_t, prob_t)` with zero sync."""
         w2 = self.markov_w2_f32
+        if w2 is None and self.markov_w2 is not None:
+            w2 = self.markov_w2.float().contiguous()
         norms = self.markov_w2_norms
         assert w2 is not None and norms is not None
         s0 = base_logits.float()
@@ -462,12 +625,55 @@ class MiniCPM5DSparkModel:
         return int(tid.item()), float(pt.item())
 
     @torch.no_grad()
+    def decode_proposals_sm121_cs(
+        self, pred_hidden: torch.Tensor, anchors_t: torch.Tensor, B: int,
+        out_toks: torch.Tensor, out_probs: torch.Tensor,
+        out_conf: torch.Tensor | None = None, u_buf: torch.Tensor | None = None,
+    ) -> None:
+        """Graph-safe SM121a batched FP8 Cauchy-Schwarz Markov unroll (1 shared w2 scan across all B=1..8 lanes!)."""
+        depth = self.cfg.depth
+        M = B * depth
+        assert (
+            self.markov_w1 is not None
+            and self.markov_w2_fp8_u8 is not None
+            and self.markov_w2_fp8_sc is not None
+            and self.markov_w2_norms is not None
+        )
+        base_logits = self.head_lin(pred_hidden, f32=True)  # [B*depth, V] fp32 directly!
+        if u_buf is None:
+            u_buf = torch.empty((M, 256), dtype=torch.float32, device=pred_hidden.device)
+        for j in range(depth):
+            prev_ids = anchors_t if j == 0 else out_toks[j - 1:]
+            prev_stride = 1 if j == 0 else depth
+            K.dspark_markov_cs_fp8_batch_step(
+                base_logits, self.markov_w1,
+                self.markov_w2_fp8_u8, self.markov_w2_fp8_sc, self.markov_w2_norms,
+                prev_ids, u_buf, out_toks, out_probs,
+                B=B, depth=depth, step_j=j, prev_stride=prev_stride,
+            )
+        if out_conf is not None and self.conf_w_f32 is not None:
+            feats = (
+                torch.cat((pred_hidden.float(), u_buf), dim=-1)
+                if self.cfg.confidence_head_with_markov else pred_hidden.float()
+            )
+            z = F.linear(feats, self.conf_w_f32, self.conf_b_f32)
+            out_conf.copy_(torch.sigmoid(z[:, 0]))
+
+    @torch.no_grad()
     def decode_proposals_device_cs(
         self, pred_hidden: torch.Tensor, anchor_t: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """Graph-safe exact Cauchy-Schwarz Markov unroll + confidence head returning device tensors `[depth]`."""
-        base_logits = self.head_lin(pred_hidden).float()
         depth = int(pred_hidden.shape[0])
+        if self._use_sm121_cs:
+            dev = pred_hidden.device
+            toks_t = torch.empty((depth,), dtype=torch.int64, device=dev)
+            probs_t = torch.empty((depth,), dtype=torch.float32, device=dev)
+            conf_t = torch.empty((depth,), dtype=torch.float32, device=dev) if self.conf_w_f32 is not None else None
+            u_buf = torch.empty((depth, 256), dtype=torch.float32, device=dev)
+            self.decode_proposals_sm121_cs(pred_hidden, anchor_t.view(1), 1, toks_t, probs_t, conf_t, u_buf)
+            return toks_t, probs_t, conf_t
+        base_logits = self.head_lin(pred_hidden, f32=True)
         tok_ts, prob_ts, latents = [], [], []
         prev_t = anchor_t.view(1)
         for j in range(depth):
@@ -479,7 +685,7 @@ class MiniCPM5DSparkModel:
             prev_t = tid.view(1)
         toks_t = torch.stack(tok_ts, dim=0)
         probs_t = torch.stack(prob_ts, dim=0)
-        conf_t: torch.Tensor | None = None
+        conf_t = None
         if self.conf_w_f32 is not None:
             lat_t = torch.stack(latents, dim=0)
             feats = torch.cat((pred_hidden.float(), lat_t.float()), dim=-1) if self.cfg.confidence_head_with_markov else pred_hidden.float()
@@ -491,7 +697,7 @@ class MiniCPM5DSparkModel:
     def decode_proposals(self, pred_hidden: torch.Tensor, anchor: int,
                          markov_mode: str = "cs") -> tuple[list[int], list[float], list[float] | None]:
         """Convert draft hidden states `[depth, H]` into `(tokens, softmax_probs, confidence_probs)`."""
-        if markov_mode == "cs" and self.markov_w1 is not None and self.markov_w2_f32 is not None:
+        if markov_mode == "cs" and self.markov_w1 is not None and (self.markov_w2_f32 is not None or self._use_sm121_cs):
             anchor_t = torch.tensor(int(anchor), dtype=torch.long, device=pred_hidden.device)
             toks_t, probs_t, conf_t = self.decode_proposals_device_cs(pred_hidden, anchor_t)
             return (
@@ -500,8 +706,9 @@ class MiniCPM5DSparkModel:
                 None if conf_t is None else [float(x) for x in conf_t.tolist()],
             )
 
-        base_logits = self.head_lin(pred_hidden).float()
-        if markov_mode == "off" or self.markov_w1 is None or self.markov_w2 is None:
+        base_logits = self.head_lin(pred_hidden, f32=True)
+        has_w2 = (self.markov_w2 is not None) or (self.markov_w2_fp8_u8 is not None)
+        if markov_mode == "off" or self.markov_w1 is None or not has_w2:
             probs_all = torch.softmax(base_logits, dim=-1)
             p_vals, tok_ids = probs_all.max(dim=-1)
             toks = [int(t) for t in tok_ids.tolist()]
@@ -518,7 +725,12 @@ class MiniCPM5DSparkModel:
                 unbiased[:-1],
             ))
             lat_t = F.embedding(prev_ids, self.markov_w1)
-            refined = base_logits + F.linear(lat_t, self.markov_w2).float()
+            w2_eff = (
+                self.markov_w2
+                if self.markov_w2 is not None
+                else (self.markov_w2_fp8_u8.view(torch.float8_e4m3fn).float() * self.markov_w2_fp8_sc[:, None]).to(lat_t.dtype)
+            )
+            refined = base_logits + F.linear(lat_t, w2_eff).float()
             probs_all = torch.softmax(refined, dim=-1)
             p_vals, tok_ids = probs_all.max(dim=-1)
             toks = [int(t) for t in tok_ids.tolist()]
@@ -533,6 +745,19 @@ class MiniCPM5DSparkModel:
             z = F.linear(feats, self.conf_w_f32, self.conf_b_f32)
             conf_list = [float(x) for x in torch.sigmoid(z[:, 0]).tolist()]
         return toks, probs, conf_list
+
+
+def _combine_conf_probs(probs: list[float], conf: list[float] | None, use_conf: bool, depth: int) -> list[float]:
+    """Use DSpark's per-position confidence head directly as calibrated step probabilities for StairCut.
+
+    OpenBMB's confidence head outputs per-position marginal match probability (decreasing with depth from ~0.83..0.57
+    on code and ~0.52..0.23 on prose). Treating it as cumulative and dividing `conf[k]/conf[k-1]` inverted low-confidence
+    prose tails (`0.31/0.33 -> 0.94`) into fake high-confidence deciles, preventing StairCut from trimming prose blocks.
+    """
+    p_raw = [float(p) for p in probs[:depth]]
+    if not use_conf or conf is None:
+        return p_raw
+    return [min(0.99, max(0.01, float(conf[k]))) for k in range(depth)]
 
 
 class _DSparkStepGraph:
@@ -550,9 +775,13 @@ class _DSparkStepGraph:
         self.d_ctx = torch.zeros((1,), dtype=torch.int32, device=dev)
         self.h_meta = torch.zeros((3,), dtype=torch.int64, pin_memory=True)
         self.d_meta = torch.zeros((3,), dtype=torch.int64, device=dev)
+        self.u_buf = torch.zeros((depth, 256), dtype=torch.float32, device=dev) if model._use_sm121_cs else None
         self.out_toks = torch.zeros((depth,), dtype=torch.int64, device=dev)
         self.out_probs = torch.zeros((depth,), dtype=torch.float32, device=dev)
         self.out_conf = torch.zeros((depth,), dtype=torch.float32, device=dev) if model.conf_w_f32 is not None else None
+        self.h_toks = torch.zeros((depth,), dtype=torch.int64, pin_memory=True)
+        self.h_probs = torch.zeros((depth,), dtype=torch.float32, pin_memory=True)
+        self.h_conf = torch.zeros((depth,), dtype=torch.float32, pin_memory=True) if self.out_conf is not None else None
         self.graph: torch.cuda.CUDAGraph | None = None
 
     def _body(self) -> None:
@@ -560,6 +789,11 @@ class _DSparkStepGraph:
         self.d_pos0.copy_(self.d_meta[1:2])
         self.d_ctx.copy_(self.d_meta[2:3].to(torch.int32))
         pred_h = self.model.forward_block_device(self.d_ids, self.d_pos0, self.d_ctx, self.k_bufs, self.v_bufs)
+        if self.model._use_sm121_cs:
+            self.model.decode_proposals_sm121_cs(
+                pred_h, self.d_ids[0:1], 1, self.out_toks, self.out_probs, self.out_conf, self.u_buf,
+            )
+            return
         toks_t, probs_t, conf_t = self.model.decode_proposals_device_cs(pred_h, self.d_ids[0])
         self.out_toks.copy_(toks_t)
         self.out_probs.copy_(probs_t)
@@ -589,13 +823,101 @@ class _DSparkStepGraph:
         self.d_meta.copy_(self.h_meta, non_blocking=True)
         assert self.graph is not None
         self.graph.replay()
-        toks = [int(t) for t in self.out_toks.tolist()]
-        probs = [float(p) for p in self.out_probs.tolist()]
-        conf = None if self.out_conf is None else [float(x) for x in self.out_conf.tolist()]
+        self.h_toks.copy_(self.out_toks, non_blocking=True)
+        self.h_probs.copy_(self.out_probs, non_blocking=True)
+        if self.h_conf is not None and self.out_conf is not None:
+            self.h_conf.copy_(self.out_conf, non_blocking=True)
+        torch.cuda.current_stream().synchronize()
+        toks = self.h_toks.tolist()
+        probs = self.h_probs.tolist()
+        conf = None if self.h_conf is None else self.h_conf.tolist()
         return toks, probs, conf
 
     def release(self) -> None:
         self.graph = None
+
+
+class _DSparkPackedGraph:
+    """Multi-lane (`B=2..8`) full-step CUDA graph for DSpark across any subset of active slots."""
+
+    def __init__(self, model: MiniCPM5DSparkModel, B: int):
+        self.model = model
+        self.B = int(B)
+        dev = model.device
+        L = model.cfg.num_hidden_layers
+        blk = model.cfg.block_size
+        depth = model.cfg.depth
+        M = self.B * depth
+        self.d_ids = torch.full((self.B, blk), model.cfg.mask_token_id, dtype=torch.int64, device=dev)
+        self.h_anchors = torch.zeros((self.B,), dtype=torch.int64, pin_memory=True)
+        self.d_anchors = torch.zeros((self.B,), dtype=torch.int64, device=dev)
+        self.h_pos0 = torch.zeros((self.B,), dtype=torch.int64, pin_memory=True)
+        self.d_pos0 = torch.zeros((self.B,), dtype=torch.int64, device=dev)
+        self.h_ctx = torch.zeros((self.B,), dtype=torch.int32, pin_memory=True)
+        self.d_ctx = torch.zeros((self.B,), dtype=torch.int32, device=dev)
+        self.h_ptrs = torch.zeros((3, L, self.B), dtype=torch.int64, pin_memory=True)
+        self.d_ptrs = torch.zeros((3, L, self.B), dtype=torch.int64, device=dev)
+        self.u_buf = torch.zeros((M, 256), dtype=torch.float32, device=dev)
+        self.out_toks = torch.zeros((M,), dtype=torch.int64, device=dev)
+        self.out_probs = torch.zeros((M,), dtype=torch.float32, device=dev)
+        self.out_conf = torch.zeros((M,), dtype=torch.float32, device=dev) if model.conf_w_f32 is not None else None
+        self.h_toks = torch.zeros((M,), dtype=torch.int64, pin_memory=True)
+        self.h_probs = torch.zeros((M,), dtype=torch.float32, pin_memory=True)
+        self.h_conf = torch.zeros((M,), dtype=torch.float32, pin_memory=True) if self.out_conf is not None else None
+        self.graph: torch.cuda.CUDAGraph | None = None
+
+    def _stage(self, heads: list["MiniCPM5DSparkHead"], anchors: list[int], pos0s: list[int], ctxs: list[int]) -> None:
+        L = self.model.cfg.num_hidden_layers
+        for b, h in enumerate(heads):
+            self.h_anchors[b] = int(anchors[b])
+            self.h_pos0[b] = int(pos0s[b])
+            self.h_ctx[b] = int(ctxs[b])
+            for li in range(L):
+                self.h_ptrs[0, li, b] = int(h._k_bufs[li].data_ptr())
+                self.h_ptrs[1, li, b] = int(h._v_bufs[li].data_ptr())
+                self.h_ptrs[2, li, b] = int(h._k_bufs[li].stride(0))
+        self.d_anchors.copy_(self.h_anchors, non_blocking=True)
+        self.d_pos0.copy_(self.h_pos0, non_blocking=True)
+        self.d_ctx.copy_(self.h_ctx, non_blocking=True)
+        self.d_ptrs.copy_(self.h_ptrs, non_blocking=True)
+
+    def _body(self) -> None:
+        self.d_ids[:, 0].copy_(self.d_anchors)
+        pred_h = self.model.forward_block_sm121(
+            self.d_ids.view(-1), self.d_pos0, self.d_ctx, self.B,
+            kb_ptrs=self.d_ptrs[0], vb_ptrs=self.d_ptrs[1], s_kh_ptrs=self.d_ptrs[2],
+        )
+        self.model.decode_proposals_sm121_cs(
+            pred_h, self.d_anchors, self.B, self.out_toks, self.out_probs, self.out_conf, self.u_buf,
+        )
+
+    def capture(self, heads: list["MiniCPM5DSparkHead"], safe_ctxs: list[int]) -> None:
+        from engine import capture_lock
+        self._stage(heads, [0] * self.B, safe_ctxs, safe_ctxs)
+        self._body()
+        torch.cuda.synchronize()
+        g = torch.cuda.CUDAGraph()
+        with capture_lock.LOCK, torch.cuda.graph(g):
+            self._body()
+        self.graph = g
+
+    def run(
+        self, heads: list["MiniCPM5DSparkHead"], anchors: list[int], pos0s: list[int], ctxs: list[int]
+    ) -> tuple[list[int], list[float], list[float] | None]:
+        if self.graph is None:
+            self.capture(heads, ctxs)
+        self._stage(heads, anchors, pos0s, ctxs)
+        assert self.graph is not None
+        self.graph.replay()
+        self.h_toks.copy_(self.out_toks, non_blocking=True)
+        self.h_probs.copy_(self.out_probs, non_blocking=True)
+        if self.h_conf is not None and self.out_conf is not None:
+            self.h_conf.copy_(self.out_conf, non_blocking=True)
+        torch.cuda.current_stream().synchronize()
+        toks = self.h_toks.tolist()
+        probs = self.h_probs.tolist()
+        conf = None if self.h_conf is None else self.h_conf.tolist()
+        return toks, probs, conf
 
 
 class MiniCPM5DSparkHead:
@@ -605,6 +927,7 @@ class MiniCPM5DSparkHead:
                  markov_mode: str = "cs", use_conf: bool = False):
         self.srv = srv
         self.model = model
+        self.fn = model
         self.cfg = model.cfg
         self.tap_keys = tap_keys
         self.markov_mode = markov_mode
@@ -617,11 +940,12 @@ class MiniCPM5DSparkHead:
         self.last_conf: list[float] | None = None
         self._last_tokens: list[list[int]] = []
         self._last_probs: list[list[float]] = []
+        self._pend: tuple[int, int, int] | None = None
         self._pos = 0
         self._primed_to = 0
         self._step_graph: _DSparkStepGraph | None = None
         self._use_graph = (
-            _HAVE_TRITON
+            (_HAVE_TRITON or model._use_sm121)
             and model.device.type == "cuda"
             and model.dtype == torch.bfloat16
             and self.cfg.head_dim in (64, 128)
@@ -682,12 +1006,28 @@ class MiniCPM5DSparkHead:
         self._pos = 0
         self._primed_to = 0
         self.st.length = 0
+        self._pend = None
         self._last_tokens = []
         self._last_probs = []
         self.last_conf = None
         sink = None if self.srv is None else getattr(self.srv.st, "taps", None)
         if sink is not None:
             sink.reset()
+        cut = getattr(self, "_cut_ref", None)
+        if cut is not None and not getattr(cut, "frozen", False):
+            # Do not let a prior low-acceptance prose turn leave short-context StairCut.skip()
+            # latched (PROBE up to 256) across a fresh request (e.g. code after sampled prose).
+            for cls in list(cut.spec.keys()):
+                if cls <= 72:
+                    plain = cut.plain_ms(cls)
+                    if plain is not None and cut.spec[cls] > plain:
+                        prior = cut.prices.prior(1, "spec", cls)
+                        m = cut.rounds.get(cls)
+                        if prior is not None and m is not None:
+                            m[0] = 0.5 * m[0] + 0.5 * prior * m[1]
+                            cut.spec[cls] = m[0] / m[1]
+                        cut.skipped.pop(cls, None)
+                        cut.probe.pop(cls, None)
 
     def release(self) -> None:
         if self._step_graph is not None:
@@ -761,7 +1101,7 @@ class MiniCPM5DSparkHead:
 
     @torch.no_grad()
     def draft_step(self, anchor: int, pos0: int, ctx_len: int) -> tuple[list[int], list[float], list[float] | None]:
-        """Run one draft step (CUDA-graphed in `cs` mode on GPU, else zero-copy Triton/eager)."""
+        """Run one draft step (CUDA-graphed in `cs` mode on GPU, else zero-copy SM121a/Triton/eager)."""
         self._ensure_kv_cap(ctx_len + self.cfg.block_size)
         if self._use_graph and self.markov_mode == "cs" and self.model.markov_w1 is not None:
             if self._step_graph is None:
@@ -772,6 +1112,24 @@ class MiniCPM5DSparkHead:
         pred_h = self.model.forward_block(anchor, pos0, self._k_bufs, self._v_bufs, ctx_len=ctx_len)
         return self.model.decode_proposals(pred_h, anchor, markov_mode=self.markov_mode)
 
+    def _store_result(self, toks: list[int], probs: list[float], conf: list[float] | None) -> None:
+        self.last_conf = conf
+        use_p = _combine_conf_probs(probs, conf, self.use_conf, self.depth)
+        self._last_tokens = [[int(t)] for t in toks[:self.depth]]
+        self._last_probs = [[float(p)] for p in use_p[:self.depth]]
+
+    @torch.no_grad()
+    def _run_pending(self) -> None:
+        pend = self._pend
+        self._pend = None
+        if pend is None:
+            return
+        anchor, p0, p1 = pend
+        if p1 > self._primed_to:
+            self.prime_range(max(p0, self._primed_to), p1)
+        toks, probs, conf = self.draft_step(anchor, p1, p1)
+        self._store_result(toks, probs, conf)
+
     @torch.no_grad()
     def launch(self, rows: torch.Tensor, nexts: list[int]) -> None:
         if not nexts:
@@ -779,26 +1137,94 @@ class MiniCPM5DSparkHead:
         anchor = int(nexts[-1])
         n = len(nexts)
         p0, p1 = self._pos, self._pos + n
-        if p1 > self._primed_to:
-            self.prime_range(max(p0, self._primed_to), p1)
         self._pos = p1
         self.st.length = p1
+        self._pend = (anchor, p0, p1)
+        if draft_meet.MEET is not None and draft_meet.MEET(self):
+            return
+        self._run_pending()
 
-        toks, probs, conf = self.draft_step(anchor, p1, p1)
-        self.last_conf = conf
-        if self.use_conf and conf is not None:
-            # `confidence_head` predicts cumulative slot acceptance P(slot k accepted); convert to
-            # monotone conditional step probabilities so StairCut's product `reach *= p[k]` recovers conf[k].
-            prev_c = 1.0
-            use_p: list[float] = []
-            for c_val in conf[:self.depth]:
-                cv = min(prev_c, max(0.01, float(c_val)))
-                use_p.append(min(0.999, max(0.01, cv / max(prev_c, 1e-6))))
-                prev_c = cv
-        else:
-            use_p = probs[:self.depth]
-        self._last_tokens = [[t] for t in toks[:self.depth]]
-        self._last_probs = [[p] for p in use_p[:self.depth]]
+    @staticmethod
+    @torch.no_grad()
+    def _prime_multi(heads: list["MiniCPM5DSparkHead"]) -> None:
+        """Batch all active lanes' unprojected context taps into ONE `project_context` call."""
+        jobs = []
+        for h in heads:
+            if h._pend is None:
+                continue
+            _, p0, p1 = h._pend
+            sink = None if h.srv is None else getattr(h.srv.st, "taps", None)
+            a = max(int(p0), h._primed_to)
+            b = int(p1)
+            if sink is None or b <= a:
+                continue
+            if sink.ring and (b - a) > sink.cap:
+                a = b - sink.cap
+            h._ensure_kv_cap(b + h.cfg.block_size)
+            jobs.append((h, sink, a, b))
+        if not jobs:
+            return
+        model = heads[0].model
+        dev = model.device
+        taps = torch.cat(
+            [torch.stack([sink.get_range(k, a, b) for k in h.tap_keys], dim=1) for h, sink, a, b in jobs],
+            dim=0,
+        ).to(dev)
+        pos = torch.cat([torch.arange(a, b, dtype=torch.long) for _, _, a, b in jobs]).to(dev)
+        keys, vals = model.project_context(taps, pos)
+        off = 0
+        L = model.cfg.num_hidden_layers
+        for h, _, a, b in jobs:
+            cnt = b - a
+            for li in range(L):
+                h._k_bufs[li][:, a:b].copy_(keys[li, :, off:off + cnt])
+                h._v_bufs[li][:, a:b].copy_(vals[li, :, off:off + cnt])
+            h._primed_to = max(h._primed_to, b)
+            off += cnt
+
+    @staticmethod
+    @torch.no_grad()
+    def run_packed(heads: list["MiniCPM5DSparkHead"]) -> None:
+        """SPD-235: batch context priming + ONE `_DSparkPackedGraph` replay + ONE D2H sync across `B=2..8` lanes."""
+        active = [h for h in heads if h._pend is not None]
+        if not active:
+            return
+        if len(active) == 1:
+            active[0]._run_pending()
+            return
+        MiniCPM5DSparkHead._prime_multi(active)
+        model = active[0].model
+        B = len(active)
+        can_pack = (
+            model._use_sm121_cs
+            and B <= 8
+            and all(h._use_graph and h.markov_mode == "cs" and h.model is model for h in active)
+        )
+        if not can_pack:
+            for h in active:
+                h._run_pending()
+            return
+        anchors, pos0s, ctxs = [], [], []
+        for h in active:
+            anchor, _, p1 = h._pend
+            h._pend = None
+            h._ensure_kv_cap(p1 + h.cfg.block_size)
+            anchors.append(anchor)
+            pos0s.append(p1)
+            ctxs.append(p1)
+        pg = model._packed_graphs.get(B)
+        if pg is None:
+            pg = _DSparkPackedGraph(model, B)
+            pg.capture(active, ctxs)
+            model._packed_graphs[B] = pg
+            for h in active:
+                h.captures += 1
+        toks_all, probs_all, conf_all = pg.run(active, anchors, pos0s, ctxs)
+        depth = model.cfg.depth
+        for b, h in enumerate(active):
+            s0, s1 = b * depth, (b + 1) * depth
+            c_slice = None if conf_all is None else conf_all[s0:s1]
+            h._store_result(toks_all[s0:s1], probs_all[s0:s1], c_slice)
 
     def read(self) -> tuple[list, list]:
         return self._last_tokens, self._last_probs

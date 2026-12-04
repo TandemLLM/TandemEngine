@@ -288,9 +288,11 @@ GOLDEN_FP4 = {
     # drop, and Inkling 2 tokenizer template/conductor marks.
     "inkling2": "85f8d5c6bb18f1e074657b210972f20d8850a9c04627c56432016fc2a39a03ca",
     # MiniCPM5-MoE (openbmb/MiniCPM5-15B-A2.5B): declarative description over shared ops/passes/serving with
-    # gated 32Q/2KV GQA, FP32 sigmoid+bias top-16/160 router, SM121a NVFP4/MXFP8/FP8 dispatch, xml_attr tool
-    # format, MiniCPM5Tokenizer, and DSpark head (anchor-first depth=7, CS Markov pruning, confidence head).
-    "minicpm5_moe": "46e7afb564106f8d27a944e9fabac0547fcefc706bf4f2dd0c42223e6ce8e3ff",
+    # gated 32Q/2KV GQA, SM121a FP8 causal 16:1 GQA prefill and progressive split-K decode, fused qkv+gate,
+    # zero-SMEM ldg NVFP4 MoE with E=161 decode shared-expert fusion and cached FP8 chunk shared expert,
+    # FP32 sigmoid+bias top-16/160 router, xml_attr tool format, MiniCPM5Tokenizer, and SM121a DSpark head
+    # (batched FP8 CS Markov pruning, calibrated per-position confidence head, short-context skip reset).
+    "minicpm5_moe": "9340c7895810a51621d10587cc03eed90bfd035843f1ee663b27943ab40c633d",
 }
 #: adapters the refactor may move once (the coordinator's OK, 2026-10-22): Flint's knobs leave the shared
 #: table and its kernels take the generic launch option
