@@ -1101,6 +1101,27 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../qwen4-35b-a3b/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Qwen4-35B-A3B
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -1412,6 +1433,48 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#structured-per-model-measurement-files" class="md-nav__link">
+    <span class="md-ellipsis">
+      Structured per-model measurement files
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Structured per-model measurement files">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#flint-on-0141-2026-10-22" class="md-nav__link">
+    <span class="md-ellipsis">
+      Flint on 0.14.1, 2026-10-22
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#minicpm5-15b-a25b-on-0190-2026-12-03-to-2026-12-04" class="md-nav__link">
+    <span class="md-ellipsis">
+      MiniCPM5-15B-A2.5B on 0.19.0, 2026-12-03 to 2026-12-04
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#qwen4-35b-a3b-on-0190-fb6c5b1f-2026-12-04" class="md-nav__link">
+    <span class="md-ellipsis">
+      Qwen4-35B-A3B on 0.19.0 (fb6c5b1f), 2026-12-04
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -1598,6 +1661,48 @@
       Ornith-1.5-122B on 0.13.0, 2026-10-21
     </span>
   </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#structured-per-model-measurement-files" class="md-nav__link">
+    <span class="md-ellipsis">
+      Structured per-model measurement files
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Structured per-model measurement files">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#flint-on-0141-2026-10-22" class="md-nav__link">
+    <span class="md-ellipsis">
+      Flint on 0.14.1, 2026-10-22
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#minicpm5-15b-a25b-on-0190-2026-12-03-to-2026-12-04" class="md-nav__link">
+    <span class="md-ellipsis">
+      MiniCPM5-15B-A2.5B on 0.19.0, 2026-12-03 to 2026-12-04
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#qwen4-35b-a3b-on-0190-fb6c5b1f-2026-12-04" class="md-nav__link">
+    <span class="md-ellipsis">
+      Qwen4-35B-A3B on 0.19.0 (fb6c5b1f), 2026-12-04
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
   
 </li>
       
@@ -2115,6 +2220,190 @@
 <li>TC-68 fails in every row, as on the 27B. TC-14, TC-50 and TC-57 are partial in most rows.</li>
 <li>In hard mode the conductor scored 84 against 80 for raw. Both rows failed TC-85, TC-89 and TC-92, and raw also failed TC-74.</li>
 </ul>
+<h2 id="structured-per-model-measurement-files">Structured per-model measurement files<a class="headerlink" href="#structured-per-model-measurement-files" title="Permanent link">&para;</a></h2>
+<p>Models with structured <code>tool-eval-bench</code> JSON files under <code>models/&lt;id&gt;/measurements/</code>:</p>
+<table>
+<thead>
+<tr>
+<th>model</th>
+<th>profile</th>
+<th>row</th>
+<th>scenarios</th>
+<th>effort</th>
+<th>score</th>
+<th>points</th>
+<th>date</th>
+<th>raw file</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Flint</td>
+<td><code>flint-exl3-4.0</code></td>
+<td><code>raw-xhigh</code></td>
+<td>69</td>
+<td><code>xhigh</code></td>
+<td>85</td>
+<td>117 / 138</td>
+<td>2026-10-22</td>
+<td><a href="https://github.com/TandemLLM/TandemEngine/blob/main/models/flint/measurements/2026-10-22-tool-eval-bench.json"><code>2026-10-22-tool-eval-bench.json</code></a></td>
+</tr>
+<tr>
+<td>Flint</td>
+<td><code>flint-exl3-6.0</code></td>
+<td><code>raw-xhigh</code></td>
+<td>69</td>
+<td><code>xhigh</code></td>
+<td>86</td>
+<td>118 / 138</td>
+<td>2026-10-22</td>
+<td><a href="https://github.com/TandemLLM/TandemEngine/blob/main/models/flint/measurements/2026-10-22-tool-eval-bench.json"><code>2026-10-22-tool-eval-bench.json</code></a></td>
+</tr>
+<tr>
+<td>Flint</td>
+<td><code>flint-bf16</code></td>
+<td><code>raw-xhigh</code></td>
+<td>69</td>
+<td><code>xhigh</code></td>
+<td>86</td>
+<td>119 / 138</td>
+<td>2026-10-22</td>
+<td><a href="https://github.com/TandemLLM/TandemEngine/blob/main/models/flint/measurements/2026-10-22-tool-eval-bench.json"><code>2026-10-22-tool-eval-bench.json</code></a></td>
+</tr>
+<tr>
+<td>MiniCPM5-15B-A2.5B</td>
+<td><code>minicpm5-15b-a2.5b-nvfp4</code></td>
+<td><code>raw-medium</code></td>
+<td>69</td>
+<td><code>medium</code></td>
+<td>89</td>
+<td>121 / 136</td>
+<td>2026-12-03</td>
+<td><a href="https://github.com/TandemLLM/TandemEngine/blob/main/models/minicpm5-15b-a2.5b/measurements/2026-12-04-tool-eval-bench.json"><code>2026-12-04-tool-eval-bench.json</code></a></td>
+</tr>
+<tr>
+<td>MiniCPM5-15B-A2.5B</td>
+<td><code>minicpm5-15b-a2.5b-nvfp4</code></td>
+<td><code>raw-medium-stress-33</code></td>
+<td>33 (subset)</td>
+<td><code>medium</code></td>
+<td>97</td>
+<td>64 / 66</td>
+<td>2026-12-04</td>
+<td><a href="https://github.com/TandemLLM/TandemEngine/blob/main/models/minicpm5-15b-a2.5b/measurements/2026-12-04-tool-eval-bench.json"><code>2026-12-04-tool-eval-bench.json</code></a></td>
+</tr>
+<tr>
+<td>Qwen4-35B-A3B</td>
+<td><code>qwen4-35b-a3b-nvfp4</code></td>
+<td><code>raw-low-stress-37</code></td>
+<td>37 (subset, A-O)</td>
+<td><code>low</code></td>
+<td>96</td>
+<td>71 / 74</td>
+<td>2026-12-04</td>
+<td><a href="https://github.com/TandemLLM/TandemEngine/blob/main/models/qwen4-35b-a3b/measurements/2026-12-04-tool-eval-bench.json"><code>2026-12-04-tool-eval-bench.json</code></a></td>
+</tr>
+</tbody>
+</table>
+<h3 id="flint-on-0141-2026-10-22">Flint on 0.14.1, 2026-10-22<a class="headerlink" href="#flint-on-0141-2026-10-22" title="Permanent link">&para;</a></h3>
+<p>Raw data: <a href="https://github.com/TandemLLM/TandemEngine/blob/main/models/flint/measurements/2026-10-22-tool-eval-bench.json"><code>models/flint/measurements/2026-10-22-tool-eval-bench.json</code></a> (bench 2.8.1.dev13, commit <code>f2e368b</code>, <code>--seed 42 --temperature 0 --parallel 1</code>, 24 rows across <code>flint-exl3-4.0</code>, <code>flint-exl3-6.0</code>, and <code>flint-bf16</code>).</p>
+<p><img alt="Score and time a row for Flint on tool-eval-bench" src="../media/flint-tool-eval-bench.png" /></p>
+<h3 id="minicpm5-15b-a25b-on-0190-2026-12-03-to-2026-12-04">MiniCPM5-15B-A2.5B on 0.19.0, 2026-12-03 to 2026-12-04<a class="headerlink" href="#minicpm5-15b-a25b-on-0190-2026-12-03-to-2026-12-04" title="Permanent link">&para;</a></h3>
+<p>Raw data: <a href="https://github.com/TandemLLM/TandemEngine/blob/main/models/minicpm5-15b-a2.5b/measurements/2026-12-04-tool-eval-bench.json"><code>models/minicpm5-15b-a2.5b/measurements/2026-12-04-tool-eval-bench.json</code></a> (bench 2.8.0, <code>--backend strata</code>, <code>--header X-Tandem=raw --seed 42 --temperature 0 --parallel 1</code>, 8 lanes, 262,144 window, DSpark MTP drafter).</p>
+<table>
+<thead>
+<tr>
+<th>row</th>
+<th>commit</th>
+<th>scenarios</th>
+<th>score</th>
+<th>points</th>
+<th>deployability</th>
+<th>responsiveness</th>
+<th>median turn</th>
+<th>not passed</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>raw-medium</code></td>
+<td><code>55b44b75</code> (pre-DFA compaction)</td>
+<td>69</td>
+<td>89</td>
+<td>121 / 136</td>
+<td>87</td>
+<td>82</td>
+<td>1,094.0 ms</td>
+<td>TC-16, TC-39, TC-50, TC-61, TC-62, TC-65, TC-66, TC-67, TC-69 partial; TC-43, TC-45 (excluded), TC-57, TC-68 failed</td>
+</tr>
+<tr>
+<td><code>raw-medium-dfa-retest-6</code></td>
+<td><code>55b44b75</code> (post-DFA compaction)</td>
+<td>6 (targeted)</td>
+<td>83</td>
+<td>10 / 12</td>
+<td>82</td>
+<td>78</td>
+<td>1,294.8 ms</td>
+<td>TC-68 failed; TC-45, TC-65, TC-66, TC-67, TC-69 passed 2/2</td>
+</tr>
+<tr>
+<td><code>raw-medium-stress-33</code></td>
+<td><code>5b29c7ba</code></td>
+<td>33 (subset)</td>
+<td>97</td>
+<td>64 / 66</td>
+<td>92</td>
+<td>80</td>
+<td>-</td>
+<td>TC-57 failed</td>
+</tr>
+</tbody>
+</table>
+<h3 id="qwen4-35b-a3b-on-0190-fb6c5b1f-2026-12-04">Qwen4-35B-A3B on 0.19.0 (<code>fb6c5b1f</code>), 2026-12-04<a class="headerlink" href="#qwen4-35b-a3b-on-0190-fb6c5b1f-2026-12-04" title="Permanent link">&para;</a></h3>
+<p>Raw data: <a href="https://github.com/TandemLLM/TandemEngine/blob/main/models/qwen4-35b-a3b/measurements/2026-12-04-tool-eval-bench.json"><code>models/qwen4-35b-a3b/measurements/2026-12-04-tool-eval-bench.json</code></a> (bench 2.8.0, <code>--header X-Tandem=raw --backend-kwargs '{"reasoning_effort":"low"}' --seed 42 --temperature 0</code>, 8 lanes, 262,144 window, DFlash2 MTP drafter). A full 69-scenario <code>--parallel 1</code> run has not been executed yet.</p>
+<table>
+<thead>
+<tr>
+<th>row</th>
+<th>commit</th>
+<th>scenarios</th>
+<th>parallel</th>
+<th>score</th>
+<th>points</th>
+<th>deployability</th>
+<th>responsiveness</th>
+<th>median turn</th>
+<th>not passed</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>raw-low-stress-37</code></td>
+<td><code>fb6c5b1f</code></td>
+<td>37 (subset, A-O)</td>
+<td>4</td>
+<td>96</td>
+<td>71 / 74</td>
+<td>79</td>
+<td>41</td>
+<td>3,817.7 ms</td>
+<td>TC-22 partial; TC-51 failed</td>
+</tr>
+<tr>
+<td><code>raw-low-tc45-p1</code></td>
+<td><code>fb6c5b1f</code></td>
+<td>1 (targeted)</td>
+<td>1</td>
+<td>100</td>
+<td>2 / 2</td>
+<td>93</td>
+<td>78</td>
+<td>1,276.6 ms</td>
+<td>none</td>
+</tr>
+</tbody>
+</table>
 
 
 

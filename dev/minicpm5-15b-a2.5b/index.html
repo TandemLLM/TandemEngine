@@ -16,7 +16,7 @@
         <link rel="prev" href="../inkling-2-mini/">
       
       
-        <link rel="next" href="../reference/commands/">
+        <link rel="next" href="../qwen4-35b-a3b/">
       
       
       <link rel="icon" href="../assets/images/favicon.png">
@@ -1221,6 +1221,27 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../qwen4-35b-a3b/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Qwen4-35B-A3B
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -1650,7 +1671,7 @@
 
 
 <h1 id="minicpm5-15b-a25b">MiniCPM5-15B-A2.5B<a class="headerlink" href="#minicpm5-15b-a25b" title="Permanent link">&para;</a></h1>
-<p>OpenBMB's MiniCPM5-15B-A2.5B is a 15B-parameter sparse mixture-of-experts model with 2.5B active parameters per token. TandemEngine serves it on one NVIDIA DGX Spark (GB10, <code>sm_121a</code>) across up to 8 concurrent chats at a 262,144-token context window, paired with OpenBMB's official 5-layer DSpark drafter. On the default calibrated NVFP4 profile (<code>minicpm5-15b-a2.5b-nvfp4</code>), all 8 lanes fit in 13.96 GiB of allocated GPU memory (15.14 GiB reserved, leaving about 100.5 GiB of free system memory), cold HTTP prefill reaches 10,123 tok/s at 2k tokens and 8,491 tok/s at 8k tokens, single-stream code decode reaches 146.0 tok/s, and 8 simultaneous prose streams reach 263.7 tok/s.</p>
+<p>OpenBMB's MiniCPM5-15B-A2.5B is a 15B-parameter sparse mixture-of-experts model with 2.5B active parameters per token. TandemEngine serves it on one NVIDIA DGX Spark (GB10, <code>sm_121a</code>) across up to 8 concurrent chats at a 262,144-token context window, paired with OpenBMB's official 5-layer DSpark drafter. On the default calibrated NVFP4 profile (<code>minicpm5-15b-a2.5b-nvfp4</code>), all 8 lanes fit in 14.54 GiB of allocated GPU memory (15.59 GiB reserved, leaving about 99.6 GiB of free system memory), cold HTTP prefill reaches 9,768 to 10,069 tok/s at 2k, 9,468 to 9,950 tok/s at 8k, 7,432 tok/s at 32k, 5,418 tok/s at 64k, 3,383 tok/s at 128k, and 1,973 tok/s at 248k tokens, single-stream code decode reaches 164.5 tok/s (greedy) / 163.6 tok/s (sampled), single-stream prose decode reaches 105.8 to 110.0 tok/s, and 8 simultaneous prose streams reach 336.8 tok/s (319.9 tok/s sampled).</p>
 <h2 id="the-model">The model<a class="headerlink" href="#the-model" title="Permanent link">&para;</a></h2>
 <table>
 <thead>
@@ -1739,17 +1760,21 @@
 </tr>
 </tbody>
 </table>
-<p>Quality numbers compare 96 teacher-forced positions across 3 domains against <code>openbmb/MiniCPM5-15B-A2.5B</code> in BF16 on DGX Spark GB10. On the default imatrix NVFP4 pack, math scores KL 0.0076 (100.0 % top-1), code scores KL 0.0189 (96.9 % top-1), and prose scores KL 0.0794 (93.8 % top-1).</p>
-<p><code>minicpm5-15b-a2.5b-nvfp4</code> reads the checkpoint's compressed-tensors NVFP4 experts directly and quantizes BF16 dense projections to FP8 (<code>torch._scaled_mm</code>) during streaming per-layer load, finishing a cold start in 7.6 s. <code>minicpm5-15b-a2.5b-mxfp8</code> streams the official BF16 checkpoint and quantizes routed experts on the fly to MXFP8 with FP8 dense projections. <code>minicpm5-15b-a2.5b-bf16</code> serves the full BF16 checkpoint as the quality reference.</p>
+<p>Quality numbers compare 96 teacher-forced positions across 3 domains against <code>openbmb/MiniCPM5-15B-A2.5B</code> in BF16 on DGX Spark GB10. On the default imatrix NVFP4 pack, math scores KL 0.0076 (100.0 % top-1), code scores KL 0.0189 (96.9 % top-1), and prose scores KL 0.0794 (93.8 % top-1). On the apples-to-apples 3-domain 96-position harness comparing <code>a8906296</code> against <code>v0.19.0</code>, <code>a8906296</code> scores KL 0.06295 / 95.8 % top-1 against 0.06666 / 95.8 % on <code>v0.19.0</code> (strictly lower KL on math, code, and prose). Full fidelity and long-context logs sit in <a href="https://github.com/TandemLLM/TandemEngine/blob/main/models/minicpm5-15b-a2.5b/measurements/2026-12-04-long-context.json"><code>2026-12-04-long-context.json</code></a>.</p>
+<p><code>minicpm5-15b-a2.5b-nvfp4</code> reads the checkpoint's compressed-tensors NVFP4 experts directly and quantizes BF16 dense projections to per-channel FP8 during streaming per-layer load, finishing a cold load in 3.4 s. <code>minicpm5-15b-a2.5b-mxfp8</code> streams the official BF16 checkpoint and quantizes routed experts on the fly to MXFP8 with FP8 dense projections. <code>minicpm5-15b-a2.5b-bf16</code> serves the full BF16 checkpoint as the quality reference.</p>
 <h2 id="how-the-engine-runs-it">How the engine runs it<a class="headerlink" href="#how-the-engine-runs-it" title="Permanent link">&para;</a></h2>
-<p><code>engine/models/minicpm5_moe</code> registers the family on TandemEngine's shared <code>engine/methods</code> runtime without duplicating the serving loop.</p>
-<p>Routed experts run on the SM121a NVFP4 and MXFP8 hardware MMA kernels (<code>tools/k_nvfp4_moe.py</code> and <code>tools/k_mxfp8_moe.py</code>), with row-invariant Triton kernels for the FP32 router and BF16 MoE fallback. NeoX rotary prep (<code>tools/k_rope_prep.py</code>) supports anchor widths up to 64 rows for multi-lane joint verify. On CUDA with graphs on, the load-time <code>self_check</code> passes all 67 cases across rows 1 to 64 with <code>first difference None</code>.</p>
-<p>For speculation, the official drafter taps target outputs at layers <code>[1, 7, 13, 19, 25]</code> and proposes 7 tokens per round (<code>sample_from_anchor=True</code>, anchor plus 6 draft slots) using its rank-256 Markov head with exact Cauchy-Schwarz top-1 pruning (<code>tools/k_nvfp4_moe.py</code> <code>cs_prune_top1_fast</code>). <code>dspark_head.py</code> converts the drafter's cumulative confidence head into conditional survival ratios for StairCut (<code>ops/prices/minicpm5-15b-a2.5b/minicpm5-15b-a2.5b-nvfp4.dgx-spark.json</code>). A zero-launch GPU commit copies accepted KV slots in place with no graph capture warnings.</p>
+<p><code>engine/models/minicpm5_moe</code> registers the family on TandemEngine's shared <code>engine/methods</code> runtime without duplicating the serving loop, backed by dedicated SM121a CUDA kernels (<code>engine/models/minicpm5_moe/csrc/kernels/minicpm5_sm121.cu</code>).</p>
+<ul>
+<li><strong>Attention (<code>MiniCPM5AttnOp</code>):</strong> <code>qkv</code> and <code>q_gate</code> are fused into one projection reusing pre-quantized FP8 activations from fused <code>add_rms_cuda</code>. Long prefill chunks (<code>L + T &gt;= 4096</code> and <code>T &gt;= 192</code>) run a custom SM121a FP8 MMA causal 16:1 GQA FlashAttention kernel (24 KiB SMEM, occupancy 3, K-mean smoothing), while short chunks and tail chunks (<code>T &lt; 192</code>) dispatch to FlashInfer HND FA2. Decode and multi-lane verify run single-launch NeoX <code>qk_rope_prep</code> and progressive split-K (<code>24..248</code> splits) SM121a GQA with fused <code>sigmoid(gate)</code> and FP8 output quantization.</li>
+<li><strong>MoE &amp; MLP (<code>MiniCPM5MoEOp</code>):</strong> Decode and verify (<code>M &lt;= 64</code>) fuse the always-active shared expert into the NVFP4 bank as expert <code>#160</code> (<code>E=161, k=17</code>) and execute zero-SMEM <code>__ldg</code> NVFP4 MoE GEMMs. Prefill chunks (<code>M &gt; 64</code>) keep Layer 0 dense MLP in BF16 and run routed experts (<code>E=160</code>) through SM121a NVFP4 grouped GEMM plus cached per-channel FP8 shared experts (<code>_scaled_mm</code>), preserving or improving KL vs BF16 over <code>v0.19.0</code>. On CUDA with graphs on, the load-time <code>self_check</code> passes all 67 cases across rows 1 to 64 with <code>first difference None</code>.</li>
+<li><strong>DSpark speculation (<code>dspark_head.py</code>):</strong> The 5-layer drafter taps target outputs at layers <code>[1, 7, 13, 19, 25]</code> and proposes 7 tokens per round inside a single CUDA graph (<code>~3.0 ms</code> at 2k, <code>~4.4 ms</code> at 48k) using a batched per-row FP8 Cauchy-Schwarz Markov kernel (<code>dspark_markov_cs_fp8_batch_step_cuda</code>). The per-position confidence head feeds calibrated step probabilities directly into StairCut (<code>ops/prices/minicpm5-15b-a2.5b/minicpm5-15b-a2.5b-nvfp4.dgx-spark.json</code>), with a per-request short-context skip reset so a low-acceptance prose turn does not throttle subsequent code turns. A zero-launch GPU commit updates accepted KV slots in place.</li>
+</ul>
 <p>OpenBMB's <code>tokenizer.json</code> marks the XML tool tags (<code>&lt;function</code>, <code>&lt;/function&gt;</code>, <code>&lt;param</code>, <code>&lt;/param&gt;</code>, <code>&lt;tool_call&gt;</code>, <code>&lt;/tool_call&gt;</code>) as special tokens. <code>MiniCPM5Tokenizer</code> (<code>engine/models/minicpm5_moe/tokenizer.py</code>) keeps those tags when <code>skip_special_tokens=True</code> while still stripping control tokens such as <code>&lt;|im_end|&gt;</code>. <code>server/api/toolformats/xml_attr.py</code> rewrites <code>&lt;function name="..."&gt;&lt;param name="..."&gt;...&lt;/param&gt;&lt;/function&gt;</code> blocks and <code>&lt;![CDATA[...]]&gt;</code> payloads into TandemEngine's tool-call pipeline across both batch and streaming responses. Its <code>forced_regex</code> uses compact <code>avoiding("&lt;/param&gt;")</code> matching so constrained decoding stays inside the 20,000-state DFA cap even when joined with a <code>response_format</code> JSON schema.</p>
 <p>Up to 8 concurrent lanes share the paged KV pool (<code>QSE_KV_POOL=on</code>, <code>QSE_ROUND_RUNNER=1</code>, <code>QSE_RUNNER_PIPE=0</code>, <code>QSE_RUNNER_LANE_PLAIN=1</code>). A lone active lane drafts with DSpark; when 2 to 8 lanes decode together, <code>lane_plain</code> switches directly to graphed multi-lane joint decode so serial per-lane drafting does not cap aggregate throughput.</p>
 <h2 id="speed">Speed<a class="headerlink" href="#speed" title="Permanent link">&para;</a></h2>
+<p><img alt="MiniCPM5-15B-A2.5B SM121a prefill and 8-lane decode speedups on one DGX Spark" src="../media/minicpm5-v0200-benchmarks.png" /></p>
 <h3 id="served-http-benchmarks-minicpm5-15b-a25b-nvfp4">Served HTTP benchmarks (<code>minicpm5-15b-a2.5b-nvfp4</code>)<a class="headerlink" href="#served-http-benchmarks-minicpm5-15b-a25b-nvfp4" title="Permanent link">&para;</a></h3>
-<p>Measured on one NVIDIA DGX Spark with <code>tools/parallel_card.py</code> against the live 8-lane server (<code>--max-len 262144</code>, <code>X-Tandem: raw</code>, <code>cache_prompt: false</code>, suffix store off, response cache off, thinking off, <code>bench/card-prompts-v1.json</code>, 256 output tokens, 3-run medians, 149 of 149 requests served with 0 errors, 2026-12-03). Raw logs sit in <code>models/minicpm5-15b-a2.5b/measurements/</code>.</p>
+<p>Measured on one NVIDIA DGX Spark with <code>tools/parallel_card.py</code> against the live 8-lane server (<code>--max-len 262144</code>, <code>X-Tandem: raw</code>, <code>cache_prompt: false</code>, suffix store off, response cache off, thinking off, <code>bench/card-prompts-v1.json</code>, 256 output tokens, 3-run medians, 155 of 155 requests served with 0 errors, commit <code>a8906296</code>, 2026-12-04). Raw JSON files: <a href="https://github.com/TandemLLM/TandemEngine/blob/main/models/minicpm5-15b-a2.5b/measurements/parallel-2026-12-04-nvfp4-greedy.json"><code>parallel-2026-12-04-nvfp4-greedy.json</code></a>, <a href="https://github.com/TandemLLM/TandemEngine/blob/main/models/minicpm5-15b-a2.5b/measurements/parallel-2026-12-04-nvfp4-sampled.json"><code>parallel-2026-12-04-nvfp4-sampled.json</code></a>, and <a href="https://github.com/TandemLLM/TandemEngine/blob/main/models/minicpm5-15b-a2.5b/measurements/2026-12-04-long-context.json"><code>2026-12-04-long-context.json</code></a>.</p>
 <p>Cold HTTP prompt prefill (<code>cached=0</code>):</p>
 <table>
 <thead>
@@ -1757,39 +1782,59 @@
 <th>context</th>
 <th>prompt tokens</th>
 <th>first token (TTFT)</th>
-<th>prefill tok/s</th>
+<th>prefill tok/s (before <code>v0.19.0</code>)</th>
+<th>prefill tok/s (after <code>a8906296</code>)</th>
+<th>gain</th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td>2k</td>
-<td>2,056</td>
-<td>0.20 s</td>
+<td>2,053</td>
+<td>0.21 s</td>
 <td>10,123</td>
+<td>9,768 (peak 10,069)</td>
+<td>parity</td>
 </tr>
 <tr>
 <td>8k</td>
-<td>8,200</td>
-<td>0.97 s</td>
+<td>8,201</td>
+<td>0.87 s</td>
 <td>8,491</td>
+<td>9,468 (peak 9,950)</td>
+<td>+11.5 %</td>
 </tr>
 <tr>
 <td>32k</td>
-<td>32,774</td>
-<td>5.67 s</td>
+<td>32,776</td>
+<td>4.41 s</td>
 <td>5,784</td>
+<td>7,432 (peak 7,527)</td>
+<td>+28.5 %</td>
 </tr>
 <tr>
 <td>64k</td>
-<td>65,544</td>
-<td>17.38 s</td>
+<td>65,530</td>
+<td>12.10 s</td>
 <td>3,772</td>
+<td>5,418</td>
+<td>+43.6 %</td>
 </tr>
 <tr>
 <td>128k</td>
-<td>131,080</td>
-<td>58.04 s</td>
+<td>131,066</td>
+<td>38.74 s</td>
 <td>2,258</td>
+<td>3,383</td>
+<td>+49.8 %</td>
+</tr>
+<tr>
+<td>248k</td>
+<td>253,946</td>
+<td>128.7 s</td>
+<td>—</td>
+<td>1,973</td>
+<td>—</td>
 </tr>
 </tbody>
 </table>
@@ -1798,35 +1843,74 @@
 <thead>
 <tr>
 <th>workload</th>
-<th>greedy (T=0.0)</th>
-<th>sampled (T=0.7, top_k=20, top_p=0.95)</th>
+<th>greedy before (<code>v0.19.0</code>)</th>
+<th>greedy after (<code>a8906296</code>)</th>
+<th>sampled before (<code>v0.19.0</code>)</th>
+<th>sampled after (<code>a8906296</code>)</th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td>single stream, code</td>
 <td>146.0 tok/s</td>
+<td>164.5 tok/s (+12.7 %)</td>
 <td>134.3 tok/s</td>
+<td>163.6 tok/s (+21.8 %)</td>
 </tr>
 <tr>
 <td>single stream, prose (<code>decode</code>)</td>
 <td>87.5 to 90.4 tok/s</td>
+<td>105.8 to 110.0 tok/s (+21.7 %)</td>
 <td>84.7 to 86.7 tok/s</td>
+<td>96.5 to 102.4 tok/s (+18.1 %)</td>
 </tr>
 <tr>
 <td>2 concurrent prose streams (<code>decode</code> / <code>wall</code>)</td>
 <td>132.6 / 124.9 tok/s</td>
+<td>157.6 / 150.4 tok/s (+18.9 %)</td>
 <td>127.7 / 121.0 tok/s</td>
+<td>155.3 / 149.4 tok/s (+21.6 %)</td>
 </tr>
 <tr>
 <td>4 concurrent prose streams (<code>decode</code> / <code>wall</code>)</td>
 <td>190.7 / 178.8 tok/s</td>
+<td>226.5 / 213.0 tok/s (+18.8 %)</td>
 <td>180.3 / 169.3 tok/s</td>
+<td>217.2 / 205.3 tok/s (+20.5 %)</td>
 </tr>
 <tr>
 <td>8 concurrent prose streams (<code>decode</code> / <code>wall</code>)</td>
 <td>263.7 / 241.4 tok/s</td>
+<td>336.8 / 307.4 tok/s (+27.7 %)</td>
 <td>255.7 / 234.7 tok/s</td>
+<td>319.9 / 293.7 tok/s (+25.1 %)</td>
+</tr>
+</tbody>
+</table>
+<p>Steady long-context served HTTP decode (<code>max_tokens=128</code>, greedy, <code>a8906296</code>):</p>
+<table>
+<thead>
+<tr>
+<th>context</th>
+<th>served decode tok/s</th>
+<th>standalone M=1 plain latency</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>32k</td>
+<td>76.1 tok/s (DSpark 3.43 tok/block)</td>
+<td>14.2 ms/tok (70.2 tok/s)</td>
+</tr>
+<tr>
+<td>64k</td>
+<td>49.1 tok/s</td>
+<td>18.8 ms/tok (53.3 tok/s)</td>
+</tr>
+<tr>
+<td>128k</td>
+<td>35.6 tok/s</td>
+<td>27.5 ms/tok (36.4 tok/s)</td>
 </tr>
 </tbody>
 </table>
@@ -1845,10 +1929,10 @@
 <tbody>
 <tr>
 <td><code>minicpm5-15b-a2.5b-nvfp4</code></td>
-<td>94.4 to 95.9 tok/s</td>
-<td>250.3 tok/s (6.24 tok/round)</td>
-<td>230.8 tok/s (5.83 tok/round)</td>
-<td>95.7 tok/s (2.46 tok/round)</td>
+<td>97.4 to 100.8 tok/s</td>
+<td>203.0 to 266.5 tok/s</td>
+<td>184.0 to 230.8 tok/s</td>
+<td>101.2 to 106.1 tok/s</td>
 </tr>
 <tr>
 <td><code>minicpm5-15b-a2.5b-mxfp8</code></td>
@@ -1867,13 +1951,14 @@
 </tbody>
 </table>
 <h3 id="tool-calling-tool-eval-bench">Tool calling (<code>tool-eval-bench</code>)<a class="headerlink" href="#tool-calling-tool-eval-bench" title="Permanent link">&para;</a></h3>
-<p>Measured against live <code>minicpm5-15b-a2.5b-nvfp4</code> (<code>--backend strata</code>, <code>X-Tandem: raw</code>, seed 42, temperature 0, parallel 1, 69 scenarios, 2026-12-03):</p>
+<p>Measured against live <code>minicpm5-15b-a2.5b-nvfp4</code> (<code>--backend strata</code>, <code>X-Tandem: raw</code>, seed 42, temperature 0, parallel 1; structured raw log in <a href="https://github.com/TandemLLM/TandemEngine/blob/main/models/minicpm5-15b-a2.5b/measurements/2026-12-04-tool-eval-bench.json"><code>2026-12-04-tool-eval-bench.json</code></a>):</p>
 <ul>
-<li>Full 69-scenario run scored 89 / 100 (121 of 136 points, 10 of 15 categories at 90 to 100 %, median turn latency 1,094 ms).</li>
-<li>The 5 scenarios that initially returned HTTP 400 on a 20,000-state DFA overflow (<code>TC-45</code>, <code>TC-65</code>, <code>TC-66</code>, <code>TC-67</code>, <code>TC-69</code>) all passed 2/2 after compacting <code>xml_attr.py:forced_regex</code>, lifting the combined pass count to 61 of 69 full passes (127 of 138 points, 92.0 %).</li>
+<li><strong>Full 69-scenario run (2026-12-03, pre-DFA compaction):</strong> scored 89 / 100 (121 of 136 points, deployability 87, responsiveness 82, 10 of 15 categories at 90 to 100 %, median turn latency 1,094 ms).</li>
+<li><strong>Targeted 6-scenario DFA-cap retest (2026-12-03, <code>55b44b75</code>):</strong> the 5 scenarios that initially returned HTTP 400 or partial on the 20,000-state DFA cap (<code>TC-45</code>, <code>TC-65</code>, <code>TC-66</code>, <code>TC-67</code>, <code>TC-69</code>) all passed 2/2 after compacting <code>xml_attr.py:forced_regex</code> (10 of 12 points; only <code>TC-68</code> failed; median turn latency 1,294.8 ms), lifting the combined pass count to 61 of 69 full passes (127 of 138 points, 92.0 %).</li>
+<li><strong>33-scenario stress-certification subset (2026-12-04, certified commit <code>5b29c7ba</code>):</strong> scored 97 / 100 (64 of 66 points, deployability 92, responsiveness 80, 12 of 13 tested categories at 100 %, including 5/5 on <code>TC-45</code>, <code>TC-65</code>, <code>TC-66</code>, <code>TC-67</code>, <code>TC-69</code>; 1 fail <code>TC-57</code>).</li>
 </ul>
 <h2 id="what-is-not-measured-yet">What is not measured yet<a class="headerlink" href="#what-is-not-measured-yet" title="Permanent link">&para;</a></h2>
-<p>Served multi-lane <code>tools/parallel_card.py</code> tables for <code>minicpm5-15b-a2.5b-mxfp8</code> and <code>minicpm5-15b-a2.5b-bf16</code> are not populated yet; their numbers above come from standalone in-process runs. Full 524,288-token prefill and decode beyond 262,144 tokens are not tested on this release.</p>
+<p>Served multi-lane <code>tools/parallel_card.py</code> tables for <code>minicpm5-15b-a2.5b-mxfp8</code> and <code>minicpm5-15b-a2.5b-bf16</code> are not populated yet; their numbers above come from standalone in-process runs. A fresh full 69-scenario <code>tool-eval-bench</code> run on commit <code>5b29c7ba</code> (beyond the 33-scenario stress subset) and full 524,288-token prefill/decode beyond 262,144 tokens are not run yet.</p>
 
 
 
@@ -1926,13 +2011,13 @@
         
         
           
-          <a href="../reference/commands/" class="md-footer__link md-footer__link--next" aria-label="Next: Reference: commands">
+          <a href="../qwen4-35b-a3b/" class="md-footer__link md-footer__link--next" aria-label="Next: Qwen4-35B-A3B">
             <div class="md-footer__title">
               <span class="md-footer__direction">
                 Next
               </span>
               <div class="md-ellipsis">
-                Reference: commands
+                Qwen4-35B-A3B
               </div>
             </div>
             <div class="md-footer__button md-icon">
