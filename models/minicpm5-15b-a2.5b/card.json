@@ -1,0 +1,14 @@
+{
+  "model": "minicpm5-15b-a2.5b",
+  "label": "MiniCPM5-15B-A2.5B",
+  "packs": ["minicpm5-15b-a2.5b-*"],
+  "context_limit": 262144,
+  "max_output": 32768,
+  "capabilities": {
+    "thinking": true,
+    "tools": true,
+    "vision": false,
+    "structured": true,
+    "parallel_tool_calls": true
+  }
+}

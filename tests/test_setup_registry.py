@@ -615,7 +615,7 @@ def test_the_mock_copy():
 
 # the 27B and, for the models step's second tile and a pack's largest window, Flash-Next (OPS-97); the
 # NemotronH tables for the measured table's unit tests (not served by the mock)
-MOCKED = ("qwen3.8-27b", "qwen3.8-flash-next", "lfm2.5-24b-a2b") + NEMOTRON_TABLES + ("inkling-2-mini",)
+MOCKED = ("qwen3.8-27b", "qwen3.8-flash-next", "lfm2.5-24b-a2b") + NEMOTRON_TABLES + ("inkling-2-mini", "minicpm5-15b-a2.5b")
 
 
 def _mock_copy(mid: str) -> str:

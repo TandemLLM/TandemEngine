@@ -115,6 +115,18 @@ def test_the_inkling2_mini_card_reads_images_with_the_tower_loaded():
     return "both Inkling-2-Mini packs: vision with the tower, false without"
 
 
+def test_the_minicpm5_card_covers_its_packs():
+    """MiniCPM5-15B-A2.5B is text-only with thinking, XML-attribute tools, parallel tool calls,
+    and structured outputs across its NVFP4, MXFP8, and BF16 profiles."""
+    for pack in ("minicpm5-15b-a2.5b-nvfp4", "minicpm5-15b-a2.5b-mxfp8", "minicpm5-15b-a2.5b-bf16"):
+        c = model_card.card(_facts(pack=pack))
+        assert c["model"] == "minicpm5-15b-a2.5b" and c["label"] == "MiniCPM5-15B-A2.5B", c
+        caps = c["capabilities"]
+        assert caps["thinking"] is True and caps["tools"] is True and caps["vision"] is False, caps
+        assert caps["parallel_tool_calls"] is True and caps["structured"] is True, caps
+    return "all three MiniCPM5-15B-A2.5B packs: thinking, tools, structured, text-only"
+
+
 def test_every_weight_profile_has_its_card():
     """OPS-224: the Flint profiles served without a card.json, so `/v1/models` said no thinking and
     the identity note named the default model. Every weight profile (ops/profiles/<name>.env) is

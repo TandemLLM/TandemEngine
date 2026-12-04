@@ -329,7 +329,10 @@ class XmlAttrFormat(ToolFormat):
         if not open_text:
             return None
         m = FUNC_OPEN_RE.search(open_text)
-        return m.group(1) if m else super().open_call_name(open_text)
+        if m:
+            return m.group(1)
+        m2 = re.match(r'\s+name\s*=\s*"([^"]+)"\s*/?>', open_text)
+        return m2.group(1) if m2 else super().open_call_name(open_text)
 
 
 FORMAT = register(XmlAttrFormat())
