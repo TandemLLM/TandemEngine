@@ -318,7 +318,9 @@ def test_every_capture_in_the_engine_and_the_server_holds_the_lock():
                              # MiniCPM5-MoE: lone + packed DSpark draft (dspark_head.py)
                              "engine/models/minicpm5_moe/dspark_head.py"] * 2 + [
                              "engine/models/nemotron_h/engine.py"] * 4 + [
-                             "engine/models/qwen3_5/joint_graphs.py", "engine/verify_graph.py"], found
+                             "engine/models/qwen3_5/joint_graphs.py"] + [
+                             "engine/models/qwen4_moe/dflash2_head.py"] * 2 + [
+                             "engine/verify_graph.py"], found
     return f"{len(found)} capture sites, each under the lock"
 
 

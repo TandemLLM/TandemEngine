@@ -1315,6 +1315,62 @@ def test_a_model_that_opens_its_own_reasoning_needs_thinking_off():
             f"required, none, alone: served")
 
 
+def test_ban_in_think_masks_eos_and_call_opener_until_close():
+    # While `<think>` is open under a constraint with `ban_in_think`, EOS and single-token
+    # opening call markers are masked to -inf while `think_end` stays allowed; once `think_end`
+    # is emitted the full grammar activates on the very next row (single, chain, and tree).
+    call_open = 55
+    cons = G.Constraint(_grammar(LANG), {C.EOS}, "cpu", think_end=90, in_think=True,
+                        ban_in_think=(C.EOS, call_open, 90))
+    cons.seed([1, 2])
+    assert 90 not in cons.ban_in_think, "think_end must never be banned"
+    row = torch.zeros(97)
+    cons.apply_single(row)
+    assert not torch.isfinite(row[C.EOS]) and not torch.isfinite(row[call_open])
+    assert torch.isfinite(row[90]) and torch.isfinite(row[5])
+    # Chain crossing `think_end`: rows before close ban EOS/call_open, row after starts LANG (`{`)
+    lg = torch.zeros(3, 97)
+    cons.apply_chain(lg, [5, 90])
+    for r in (0, 1):
+        assert not torch.isfinite(lg[r, C.EOS]) and not torch.isfinite(lg[r, call_open])
+        assert torch.isfinite(lg[r, 90]) and torch.isfinite(lg[r, 5])
+    assert not torch.isfinite(lg[2]).all()
+    assert torch.isfinite(lg[2, (ord("{") - 32) % 96])
+    # Tree branching across `think_end`: node 0 (anchor) and child 1 (tok=5) stay in think,
+    # while child 2 (tok=90 = think_end) enters LANG and requires `{`.
+    tree = type("T", (), {"parents": [-1, 0, 0], "tokens": [1, 5, 90]})()
+    tlg = torch.zeros(3, 97)
+    cons.apply_tree(tlg, tree)
+    assert not torch.isfinite(tlg[0, C.EOS]) and not torch.isfinite(tlg[1, call_open])
+    assert torch.isfinite(tlg[1, 90]) and torch.isfinite(tlg[2, (ord("{") - 32) % 96])
+    assert not torch.isfinite(tlg[2, 5])
+    cons.commit([5, 90])
+    assert not cons.thinking
+
+    # Server helper collects EOS + opening call markers (skipping closers and think_end)
+    from server import app as srv_app
+    from server import compat
+
+    class _StubTok:
+        unk_token_id = 0
+        _m = {"<tool_call>": 81, "</tool_call>": 82, "</think>": 90, "<|end_message|>": 91}
+
+        def convert_tokens_to_ids(self, s):
+            return self._m.get(s)
+
+        def encode(self, s, add_special_tokens=False):
+            return [self._m[s]] if s in self._m else [1, 2]
+
+    ac_req = compat.Answer(LANG, "tool_choice", None, False, markers=())
+    assert srv_app._ban_in_think_ids(_StubTok(), {C.EOS}, ac_req, 90) == (81, C.EOS)
+    ac_doc = compat.Answer(LANG, "response_format", None, False, markers=())
+    assert srv_app._ban_in_think_ids(_StubTok(), {C.EOS}, ac_doc, 90) == (C.EOS,)
+    ac_chan = compat.Answer(LANG, "tool_choice", None, True,
+                            markers=("<tool_call>", "</tool_call>", "<|end_message|>"))
+    assert srv_app._ban_in_think_ids(_StubTok(), {C.EOS}, ac_chan, 90) == (81, C.EOS)
+    return "ban_in_think masks EOS + call openers in single/chain/tree and activates DFA on </think>"
+
+
 if __name__ == "__main__":
     passed = 0
     for name, fn in sorted(globals().items()):

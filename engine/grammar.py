@@ -788,13 +788,20 @@ class Constraint:
     """
 
     def __init__(self, grammar: Grammar, eos, device, think_end: int | None = None,
-                 in_think: bool = False):
+                 in_think: bool = False, ban_in_think=()):
         self.g, self.eos, self.device = grammar, frozenset(int(e) for e in eos), device
         self.think_end, self.in_think = think_end, bool(in_think)
+        self.ban_in_think = frozenset(
+            int(t) for t in ban_in_think
+            if int(t) != self.think_end and 0 <= int(t) < grammar.vocab.size
+        )
+        self._think_mask = None
         self.state, self.thinking = grammar.dfa.start, self.in_think
         self.mask = True                                # PenaltyState's flag; unused here
 
     def key(self) -> tuple:
+        if self.ban_in_think:
+            return ("grammar", self.g.pattern, tuple(sorted(self.ban_in_think)))
         return ("grammar", self.g.pattern)
 
     # --- the history ---------------------------------------------------------------------------
@@ -815,7 +822,17 @@ class Constraint:
 
     # --- the rows -------------------------------------------------------------------------------
     def _row_mask(self, state: int, thinking: bool, row=None):
-        if thinking or state == self.g.dfa.dead:
+        if thinking:
+            if self.think_end is not None and self.ban_in_think:
+                if self._think_mask is None:
+                    import torch
+                    m = torch.ones(self.g.vocab.size, dtype=torch.bool, device=self.device)
+                    for t in self.ban_in_think:
+                        m[t] = False
+                    self._think_mask = m
+                return self._think_mask
+            return None
+        if state == self.g.dfa.dead:
             return None
         return self.g.mask(state, self.eos, self.device, row)
 
