@@ -756,6 +756,27 @@ class Qwen4DFlash2Head:
         self.tag.fill_(-1)
         self.fed = 0
         self.gen = None
+        cut = getattr(self, "_cut_ref", None)
+        if cut is not None and not getattr(cut, "frozen", False):
+            # Do not let a prior low-acceptance prose turn leave short/medium-context
+            # StairCut.skip() latched (PROBE up to 256) across a fresh request (e.g. code
+            # after sampled prose).
+            for cls in list(cut.spec.keys()):
+                if cls <= 2048:
+                    plain = cut.plain_ms(cls)
+                    if plain is not None and cut.spec[cls] > plain:
+                        prior = cut.prices.prior(1, "spec", cls)
+                        m = cut.rounds.get(cls)
+                        if prior is not None and m is not None and m[1] > 0:
+                            m[0] = 0.5 * m[0] + 0.5 * prior * m[1]
+                            if m[0] / m[1] > plain:
+                                m[0] = min(prior, plain) * m[1]
+                            cut.spec[cls] = m[0] / m[1]
+                        elif prior is not None and prior <= plain:
+                            cut.spec[cls] = prior
+                        cut.skipped.pop(cls, None)
+                        cut.probe.pop(cls, None)
+                        cut.plain_turns.pop(cls, None)
 
     def prime(self, rows, nexts) -> None:
         self.st.length += len(nexts)

@@ -4419,6 +4419,35 @@ def _think_end_id(think) -> int | None:
     return int(et[0]) if len(et) == 1 else None
 
 
+def _ban_in_think_ids(tok, eos, ac, think_end: int | None) -> tuple[int, ...]:
+    """Token ids banned while a reasoning block is open under a constraint: end-of-turn tokens
+    (never terminate inside reasoning before the required answer starts) and, when a tool call
+    is forced or offered beside a document, single-token opening call markers so the reasoning
+    block closes before any call begins. Never bans `think_end`."""
+    ban = {int(e) for e in eos}
+    if ac is not None and (ac.kind == "tool_choice" or ac.calls):
+        markers = tuple(dict.fromkeys((*(ac.markers or ()), *grammar_mod.CALL_MARKERS)))
+        unk = getattr(tok, "unk_token_id", None)
+        conv = getattr(tok, "convert_tokens_to_ids", None)
+        enc_fn = getattr(tok, "encode", None)
+        for m in markers:
+            if not isinstance(m, str) or not m or m.startswith("</"):
+                continue
+            low = m.lower()
+            if "end" in low or "close" in low:
+                continue
+            tid = conv(m) if callable(conv) else None
+            if isinstance(tid, int) and tid >= 0 and tid != unk:
+                ban.add(tid)
+            elif callable(enc_fn):
+                enc = enc_fn(m, add_special_tokens=False)
+                if len(enc) == 1 and isinstance(enc[0], int) and enc[0] >= 0 and enc[0] != unk:
+                    ban.add(int(enc[0]))
+    if think_end is not None:
+        ban.discard(int(think_end))
+    return tuple(sorted(ban))
+
+
 def _answer(ctx, start: int, extra, think) -> str:
     """The text written after the reasoning block (all of it when the prompt did not open one),
     hidden tokens included: after a hidden turn the answer is what follows its empty block."""
@@ -12107,8 +12136,11 @@ class Handler(BaseHTTPRequestHandler):
             if gram is not None:
                 # the constraint joins the penalties as the last logit processor: every decision
                 # site already calls `pen`, so the loop is unchanged
+                te = _think_end_id(think)
+                ban_think = _ban_in_think_ids(tok, eos, ac, te) if (in_think and te is not None) else ()
                 cons = grammar_mod.Constraint(gram, eos, STATE.get("device", "cuda"),
-                                              think_end=_think_end_id(think), in_think=in_think)
+                                              think_end=te, in_think=in_think,
+                                              ban_in_think=ban_think)
                 pen = cons if pen is None else grammar_mod.LogitChain([pen, cons])
 
             # The exact-prompt response cache. Greedy decoding is a function of (prompt, params),

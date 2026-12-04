@@ -297,7 +297,7 @@ GOLDEN_FP4 = {
     # View pool + batched fast_commit), 16-head n-gram PLE, 256+1 MoE (zero-SMEM __ldg SM121a NVFP4 decode + FlashInfer
     # grouped prefill + fused router/shared-gate), native BF16 TC HC open/close, FP8 pre-quant reuse, bundled 27-layer
     # FP32 ViT, fused SM121a causal DFlash2 head, and MTP head.
-    "qwen4_moe": "b364c99991bf0e62cbb8fdb7c30547049f08b42ff125b9b70ff5968d7dbe0d1b",
+    "qwen4_moe": "edd9fa7294a8f7aaee4bfa90012a5215cc3afff5814922c844140efc82cd218f",
 }
 #: adapters the refactor may move once (the coordinator's OK, 2026-10-22): Flint's knobs leave the shared
 #: table and its kernels take the generic launch option
@@ -313,8 +313,9 @@ MAY_MOVE = {"flint"}
 #: keeps to resume from, no row of any family (its reasons there); Inkling-2 sparse top-k & multi-sibling q-aware
 #: rejection sampling adds engine/sample.py on purpose (sampling runs after logits and computes no stored rows)
 #: SPD-363 adds multimodal end re-read/pend_offer + PersistentSuffixStore recent_max=32 (engine/cache.py) and
-#: optional grid filter in Entry.offer (engine/spill.py): cache policy bookkeeping only, no stored rows change
-SAME_ROWS_SHA256 = "a6d6d943dde5d14aceb1ebdcc131d5a7cc022b318d73caa7d21e84b1801de2b1"   # 43 entries
+#: optional grid filter in Entry.offer (engine/spill.py): cache policy bookkeeping only, no stored rows change;
+#: Constraint `ban_in_think` adds engine/grammar.py on purpose (a mask on the sampled token, never a stored row)
+SAME_ROWS_SHA256 = "4000757e44c98107a6b17848bceb017ef9e8951c0d3add628101b2a8e6e8ada6"   # 44 entries
 
 
 def _manifest(name: str):

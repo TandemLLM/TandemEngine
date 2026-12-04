@@ -1032,6 +1032,64 @@ def test_qsa_pool_view_power2_buckets_and_dtype_norm():
     return "QSA pool View, power-of-2 buckets, qsa_pidx invariant, and norm/GDN dtype norm ok"
 
 
+def test_dflash2_head_reset_clears_staircut_carryover():
+    from engine.methods.staircut import PriceModel, StairCut
+    from engine.models.qwen4_moe.dflash2_head import Qwen4DFlash2Head
+
+    prices = PriceModel.from_doc({
+        "0": {"chain": {"1": 19.7, "4": 24.9}, "plain": {"1": 19.2}, "spec": {"1": 14.0}},
+        "1024": {"chain": {"1": 19.8, "4": 25.1}, "plain": {"1": 19.3}, "spec": {"1": 14.3}},
+        "4096": {"chain": {"1": 20.1, "4": 25.5}, "plain": {"1": 19.6}, "spec": {"1": 14.5}},
+    })
+    cut = StairCut(prices, siblings=False)
+    head = object.__new__(Qwen4DFlash2Head)
+    head.st = type("St", (), {"length": 42})()
+    head.tag = torch.zeros(8, dtype=torch.long)
+    head.fed = 42
+    head.gen = 7
+    head._cut_ref = cut
+
+    # Simulate latched StairCut.skip() after a slow sampled prose turn at cls=0 and cls=1024,
+    # plus an extreme drift (spec=26.0) and a long-context cls=4096 (left untouched).
+    cut.plain[0] = 19.25
+    cut.rounds[0] = [39.2, 2.0]   # spec = 19.6 > 19.25
+    cut.spec[0] = 19.6
+    cut.skipped[0] = 25
+    cut.probe[0] = 128
+    cut.plain_turns[0] = 2
+
+    cut.plain[1024] = 19.3
+    cut.rounds[1024] = [52.0, 2.0]  # extreme drift: 0.5*(26 + 14.3) = 20.15 > 19.3 -> clamped
+    cut.spec[1024] = 26.0
+    cut.skipped[1024] = 50
+    cut.probe[1024] = 256
+
+    cut.plain[4096] = 19.6
+    cut.rounds[4096] = [41.0, 2.0]
+    cut.spec[4096] = 20.5
+    cut.skipped[4096] = 9
+    cut.probe[4096] = 64
+
+    head.reset()
+    assert head.st.length == 0 and head.fed == 0 and head.gen is None and int(head.tag.max()) == -1
+    assert cut.spec[0] <= cut.plain_ms(0), cut.spec[0]
+    assert cut.spec[1024] <= cut.plain_ms(1024), cut.spec[1024]
+    assert 0 not in cut.skipped and 0 not in cut.probe and 0 not in cut.plain_turns
+    assert 1024 not in cut.skipped and 1024 not in cut.probe
+    assert cut.skip(0) is False and cut.skip(1024) is False, "fresh request must probe immediately"
+    assert cut.spec[4096] == 20.5 and cut.probe[4096] == 64, "long-context cls > 2048 untouched"
+
+    # Frozen cut must stay untouched
+    cut.frozen = True
+    cut.rounds[0] = [40.0, 2.0]
+    cut.spec[0] = 20.0
+    cut.skipped[0] = 11
+    cut.probe[0] = 64
+    head.reset()
+    assert cut.spec[0] == 20.0 and cut.skipped[0] == 11 and cut.probe[0] == 64
+    return "DFlash2 reset clears short/medium StairCut carryover and respects frozen=True"
+
+
 if __name__ == "__main__":
     from scriptmode import run
     run(globals())

@@ -2977,6 +2977,19 @@ def serve(a, ctx):
     eng = out.get("engine")
     rt = getattr(eng, "fn", None)
     loaded = getattr(eng, "loaded", None)
+    dr = out.get("drafter")
+    if dr is not None and getattr(dr, "head", None) is not None and getattr(dr, "cut", None) is not None:
+        dr.head._cut_ref = dr.cut
+    if eng is not None and hasattr(eng, "side_slot"):
+        orig_side_slot = eng.side_slot
+
+        def _side_slot_with_cut(max_len: int, drafter0=None):
+            e2, d2 = orig_side_slot(max_len, drafter0)
+            if d2 is not None and getattr(d2, "head", None) is not None and getattr(d2, "cut", None) is not None:
+                d2.head._cut_ref = d2.cut
+            return e2, d2
+
+        eng.side_slot = _side_slot_with_cut
     if eng is not None and loaded is not None:
         eng.resident_files = loaded.resident_files
     if rt is not None and rt.device.type == "cuda":
