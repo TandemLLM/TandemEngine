@@ -247,8 +247,9 @@ class Qwen4DFlash2Config:
 class _FP8DraftLinear:
     """Optional SM121a per-channel FP8 linear wrapper for DFlash2 draft projections."""
 
-    def __init__(self, w: torch.Tensor):
+    def __init__(self, w: torch.Tensor, silu_inter: bool = False):
         self.N, self.K = int(w.shape[0]), int(w.shape[1])
+        self.silu_inter = bool(silu_inter)
         wf = w.float()
         self.scale = (wf.abs().amax(dim=1, keepdim=True).clamp(min=1e-12) / 448.0).contiguous()
         q = (wf / self.scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
@@ -257,23 +258,39 @@ class _FP8DraftLinear:
         self.scale_1d = self.scale.view(-1).contiguous()
         self.scale_t = self.scale.view(1, -1).contiguous()
 
+    def call_prequant(self, x_fp8: torch.Tensor, s_fp8: torch.Tensor, silu_inter: bool | None = None) -> torch.Tensor:
+        from engine.models.qwen4_moe import kernels as KQ
+        si = self.silu_inter if silu_inter is None else bool(silu_inter)
+        return KQ.fp8_mma_prequant(x_fp8, s_fp8, self.w_u8, self.scale_1d, f32=False, silu_inter=si)
+
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         x2 = x.reshape(-1, self.K).contiguous()
+        out_n = (self.N // 2) if self.silu_inter else self.N
         if x2.is_cuda and x2.dtype == torch.bfloat16 and x2.shape[0] <= 64 and (self.K % 64) == 0:
+            from engine.models.qwen4_moe import kernels as KQ
+            if KQ.is_sm12x_cuda(x2.device):
+                y = KQ.fp8_mma_linear_fast(x2, self.w_u8, self.scale_1d, f32=False, silu_inter=self.silu_inter, slot=1)
+                return y.view(*x.shape[:-1], out_n)
             from tools.k_sm121_mma import fp8_mma_linear_rows_cuda
             y = fp8_mma_linear_rows_cuda(x2, self.w_u8, self.scale_1d, f32=False)
+            if self.silu_inter:
+                y = F.silu(y[:, 0::2]) * y[:, 1::2]
         elif x2.is_cuda and x2.dtype == torch.bfloat16:
             from tools.k_sm121_mma import quant_fp8_rows_cuda
             xf, sx = quant_fp8_rows_cuda(x2)
             y = torch._scaled_mm(xf, self.w_fp8_t, scale_a=sx, scale_b=self.scale_t, out_dtype=torch.bfloat16)
+            if self.silu_inter:
+                y = F.silu(y[:, 0::2]) * y[:, 1::2]
         else:
             wb = (self.w_u8.view(torch.float8_e4m3fn).float() * self.scale).to(x2.dtype)
             y = F.linear(x2, wb)
-        return y.view(*x.shape[:-1], self.N)
+            if self.silu_inter:
+                y = F.silu(y[:, 0::2]) * y[:, 1::2]
+        return y.view(*x.shape[:-1], out_n)
 
 
 class _NVFP4DraftLinear:
-    """Block-16 NVFP4 linear for fast SM121a DFlash2 steps (`nvfp4_linear_mma_rows_cuda`, tiled > 64)."""
+    """Block-16 NVFP4 linear for fast SM121a DFlash2 steps (`nvfp4_linear_ldg`, tiled > 64)."""
 
     def __init__(self, w: torch.Tensor):
         from tools.k_sm121_mma import quant_nvfp4_rows_cuda
@@ -282,32 +299,38 @@ class _NVFP4DraftLinear:
         self.w_q, self.w_sf, self.w_rs = quant_nvfp4_rows_cuda(wc)
         self._fp8_fb: _FP8DraftLinear | None = _FP8DraftLinear(wc) if self.N <= 20000 else None
 
-    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+    def __call__(self, x: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
         x2 = x.reshape(-1, self.K).contiguous().to(torch.bfloat16)
         M = int(x2.shape[0])
         if x2.is_cuda and M <= 64 and (self.K % 128) == 0:
+            from engine.models.qwen4_moe import kernels as KQ
+            if KQ.is_sm12x_cuda(x2.device):
+                y = KQ.nvfp4_linear_ldg(x2, self.w_q, self.w_sf, self.w_rs, out=out)
+                return y if out is not None else y.view(*x.shape[:-1], self.N)
             from tools.k_sm121_mma import nvfp4_linear_mma_rows_cuda
-            y = nvfp4_linear_mma_rows_cuda(x2, self.w_q, self.w_sf, self.w_rs)
-            return y.view(*x.shape[:-1], self.N)
+            y = nvfp4_linear_mma_rows_cuda(x2, self.w_q, self.w_sf, self.w_rs, out=out)
+            return y if out is not None else y.view(*x.shape[:-1], self.N)
         if self._fp8_fb is not None:
             return self._fp8_fb(x)
-        from tools.k_sm121_mma import nvfp4_linear_mma_rows_cuda
-        parts = [nvfp4_linear_mma_rows_cuda(x2[i:i + 64], self.w_q, self.w_sf, self.w_rs) for i in range(0, M, 64)]
+        from engine.models.qwen4_moe import kernels as KQ
+        parts = [KQ.nvfp4_linear_ldg(x2[i:i + 64], self.w_q, self.w_sf, self.w_rs) for i in range(0, M, 64)]
         return torch.cat(parts, dim=0).view(*x.shape[:-1], self.N)
 
 
-def _make_draft_lin(w: torch.Tensor, mode: str):
+def _make_draft_lin(w: torch.Tensor, mode: str, silu_inter: bool = False):
     if not w.is_cuda or w.dtype != torch.bfloat16 or mode == "bf16":
         wc = w.contiguous()
+        if silu_inter:
+            return lambda x, _w=wc: (lambda y: F.silu(y[..., 0::2]) * y[..., 1::2])(F.linear(x, _w))
         return lambda x, _w=wc: F.linear(x, _w)
-    if mode == "nvfp4" and (w.shape[1] % 128) == 0 and (w.shape[0] % 8) == 0:
+    if mode == "nvfp4" and (not silu_inter) and (w.shape[1] % 128) == 0 and (w.shape[0] % 8) == 0:
         from tools.k_sm121_mma import is_sm12x_cuda
         if is_sm12x_cuda(w.device):
             return _NVFP4DraftLinear(w)
     if mode in ("fp8", "nvfp4") and (w.shape[1] % 64) == 0 and (w.shape[0] % 8) == 0:
         from tools.k_sm121_mma import is_sm12x_cuda
         if is_sm12x_cuda(w.device):
-            return _FP8DraftLinear(w)
+            return _FP8DraftLinear(w, silu_inter=silu_inter)
     wc = w.contiguous()
     return lambda x, _w=wc: F.linear(x, _w)
 
@@ -332,11 +355,27 @@ class Qwen4DFlash2Model:
         self.dtype = embed.dtype
         c = cfg
 
-        def _wrap(w: torch.Tensor):
-            return _make_draft_lin(w, proj_mode)
+        self.sm12x = False
+        if self.device.type == "cuda" and self.dtype == torch.bfloat16:
+            from engine.models.qwen4_moe import kernels as KQ
+            self.sm12x = KQ.is_sm12x_cuda(self.device)
+        self._fast_layers = (
+            self.sm12x
+            and proj_mode == "fp8"
+            and c.hidden_size == 2048
+            and c.head_dim == 128
+            and c.num_attention_heads == 16
+            and c.num_key_value_heads == 2
+            and c.conv_kernel_size == 2
+            and c.conv_group_size == 16
+        )
+
+        def _wrap(w: torch.Tensor, silu_inter: bool = False):
+            return _make_draft_lin(w, proj_mode, silu_inter=silu_inter)
 
         self.convs = []
         self.projs = []
+        self.conv_fast = []
         for i in range(c.num_hidden_layers):
             p = f"layers.{i}"
             self.convs.append(
@@ -359,19 +398,32 @@ class Qwen4DFlash2Model:
                     ),
                 )
             )
+            if self._fast_layers:
+                self.conv_fast.append((
+                    W[f"{p}.attention_conv.base_kernel"][0].contiguous(),
+                    W[f"{p}.attention_conv.base_kernel"][1].contiguous(),
+                    W[f"{p}.attention_conv.kernel_projection.weight"].contiguous(),
+                    W[f"{p}.mlp_conv.base_kernel"][0].contiguous(),
+                    W[f"{p}.mlp_conv.base_kernel"][1].contiguous(),
+                    W[f"{p}.mlp_conv.kernel_projection.weight"].contiguous(),
+                ))
             qkv_w = torch.cat([
                 W[f"{p}.self_attn.q_proj.weight"],
                 W[f"{p}.self_attn.k_proj.weight"],
                 W[f"{p}.self_attn.v_proj.weight"],
             ], dim=0).contiguous()
-            gu_w = torch.cat([
-                W[f"{p}.mlp.gate_proj.weight"],
-                W[f"{p}.mlp.up_proj.weight"],
-            ], dim=0).contiguous()
+            gw = W[f"{p}.mlp.gate_proj.weight"]
+            uw = W[f"{p}.mlp.up_proj.weight"]
+            if self._fast_layers:
+                gu_w = torch.stack((gw, uw), dim=1).reshape(2 * gw.shape[0], gw.shape[1]).contiguous()
+                gu_proj = _wrap(gu_w, silu_inter=True)
+            else:
+                gu_w = torch.cat([gw, uw], dim=0).contiguous()
+                gu_proj = _wrap(gu_w)
             self.projs.append({
                 "qkv": _wrap(qkv_w),
                 "o": _wrap(W[f"{p}.self_attn.o_proj.weight"]),
-                "gate_up": _wrap(gu_w),
+                "gate_up": gu_proj,
                 "down": _wrap(W[f"{p}.mlp.down_proj.weight"]),
             })
 
@@ -487,6 +539,29 @@ class Qwen4DFlash2Model:
         c = self.cfg
         B, S, H = hidden_slots.shape
         K = c.selector_top_k
+        if (
+            self.sm12x
+            and hidden_slots.is_cuda
+            and hidden_slots.dtype == torch.bfloat16
+            and K == 16
+            and c.selector_rank == 256
+            and H == 2048
+            and B * S <= 64
+        ):
+            from engine.models.qwen4_moe import kernels as KQ
+            ws = KQ.get_df2_ws(hidden_slots.device, B, S + 1, c.vocab_size)
+            h_flat = hidden_slots.reshape(B * S, H).contiguous()
+            if isinstance(self.head_fn, _NVFP4DraftLinear):
+                logits = self.head_fn(h_flat, out=ws["logits"])
+            else:
+                logits = self.head_fn(h_flat)
+            if logits.dtype == torch.bfloat16:
+                h_proj = KQ.bf16_gemv_rows(h_flat, self.sel_proj_w, f32=False).view(B, S, c.selector_rank)
+                return KQ.dflash2_topk16_select_greedy(
+                    logits, anchors.long(), h_proj, self.sel_pred, self.sel_succ, ws,
+                    B, S, c.output_multiplier, c.final_logit_softcapping,
+                )
+
         raw_logits = self.head_fn(hidden_slots.reshape(B * S, H))
         vals_k, cand_ids = torch.topk(raw_logits, K, dim=-1)  # [B*S, K]
         cand_ids = cand_ids.view(B, S, K)
@@ -540,10 +615,46 @@ class Qwen4DFlash2Model:
         h = self.embed.index_select(0, blk_ids.reshape(-1)).contiguous()  # [B * blk, H]
 
         pos = starts.view(B, 1).long() + torch.arange(blk, device=dev, dtype=torch.long).unsqueeze(0)  # [B, blk]
-        cos, sin = _rope_tables(pos.reshape(-1), c.head_dim, c.rope_theta, h.dtype)
-        cos = cos.view(B, 1, blk, c.head_dim)
-        sin = sin.view(B, 1, blk, c.head_dim)
+        cos_2d, sin_2d = _rope_tables(pos.reshape(-1), c.head_dim, c.rope_theta, h.dtype)
 
+        if self._fast_layers and B * blk <= 64:
+            from engine.models.qwen4_moe import kernels as KQ
+            ws = KQ.get_df2_ws(dev, B, blk, c.vocab_size)
+            W = self.W
+            eps = c.rms_norm_eps
+            x_norm = ws["x_norm"]
+            h_tmp = ws["h_tmp"]
+            y_fp8, s_fp8 = ws["y_fp8"], ws["s_fp8"]
+            q_buf, bk_buf, bv_buf = ws["q"], ws["bk"], ws["bv"]
+            KQ.dflash2_rms_2048(h, W["layers.0.input_layernorm.weight"], x_norm, eps)
+            n_layers = c.num_hidden_layers
+            for i in range(n_layers):
+                p = f"layers.{i}"
+                pr = self.projs[i]
+                ab0, ab1, akp, mb0, mb1, mkp = self.conv_fast[i]
+                coef_a = KQ.bf16_gemv_rows(x_norm, akp, f32=False)
+                KQ.dflash2_conv_prep_fp8(x_norm, coef_a, ab0, y_fp8, s_fp8, blk)
+                qkv = pr["qkv"].call_prequant(y_fp8, s_fp8)
+                KQ.dflash2_qk_norm_rope(
+                    qkv, W[f"{p}.self_attn.q_norm.weight"], W[f"{p}.self_attn.k_norm.weight"],
+                    cos_2d, sin_2d, q_buf, bk_buf, bv_buf, B, blk, c.num_attention_heads, c.num_key_value_heads, eps,
+                )
+                attn_out = dflash2_gqa_attn(q_buf, ck[i], cv[i], bk_buf, bv_buf, ctx_ok, is_causal=c.is_causal, slots=slots)
+                attn_out = pr["o"](attn_out)
+                KQ.dflash2_conv_finish_add_rms(
+                    attn_out, coef_a, ab1, h, W[f"{p}.post_attention_layernorm.weight"], h_tmp, x_norm, blk, eps,
+                )
+                coef_m = KQ.bf16_gemv_rows(x_norm, mkp, f32=False)
+                KQ.dflash2_conv_prep_fp8(x_norm, coef_m, mb0, y_fp8, s_fp8, blk)
+                mlp_act = pr["gate_up"].call_prequant(y_fp8, s_fp8, silu_inter=True)
+                mlp_out = pr["down"](mlp_act)
+                next_nw = W[f"layers.{i + 1}.input_layernorm.weight"] if (i + 1 < n_layers) else W["norm.weight"]
+                KQ.dflash2_conv_finish_add_rms(mlp_out, coef_m, mb1, h_tmp, next_nw, h, x_norm, blk, eps)
+            h_out = x_norm.view(B, blk, c.hidden_size)
+            return self._select_greedy(anchors, h_out[:, 1:, :])
+
+        cos = cos_2d.view(B, 1, blk, c.head_dim)
+        sin = sin_2d.view(B, 1, blk, c.head_dim)
         for i in range(c.num_hidden_layers):
             h = self._run_layer(i, h, B, blk, cos, sin, ck[i], cv[i], ctx_ok, slots)
         h_out = _rms(h, self.W["norm.weight"], c.rms_norm_eps).view(B, blk, c.hidden_size)
@@ -762,11 +873,44 @@ class Qwen4DFlash2Head:
     @staticmethod
     @torch.no_grad()
     def run_packed(heads: list) -> None:
+        m = heads[0].m
+        # Batched context feed across all active lanes in ONE `m.context()` forward!
+        taps_list = []
+        pos_list = []
+        slices = []
+        off = 0
         for h in heads:
             anchor, n = h._pend
-            h.feed(n)
+            sink = getattr(h.srv.st, "taps", None)
+            if sink is not None:
+                if h.gen != sink.gen or n < h.fed:
+                    h.tag.fill_(-1)
+                    h.fed = 0
+                    h.gen = sink.gen
+                lo = max(h.fed, n - h.W, 0)
+                if lo < n:
+                    t = h._read_taps(lo, n)
+                    if t is not None and t.shape[0] > 0:
+                        cnt = int(t.shape[0])
+                        taps_list.append(t)
+                        pos_list.append(torch.arange(lo, n, dtype=torch.long, device=m.device))
+                        slices.append((h, off, off + cnt, lo, n))
+                        off += cnt
+        if taps_list:
+            taps_all = taps_list[0] if len(taps_list) == 1 else torch.cat(taps_list, dim=0)
+            pos_all = pos_list[0] if len(pos_list) == 1 else torch.cat(pos_list, dim=0)
+            _, keys_all, vals_all = m.context(taps_all, pos_all)
+            for h, a, b, lo, n in slices:
+                p_h = pos_all[a:b]
+                sl_h = p_h % h.W
+                h.k.index_copy_(2, sl_h, keys_all[:, :, a:b])
+                h.v.index_copy_(2, sl_h, vals_all[:, :, a:b])
+                h.tag.index_copy_(0, sl_h, p_h)
+                h.fed = n
+                h.stats["context_rows"] += int(n - lo)
+        for h in heads:
+            anchor, n = h._pend
             h._stage(anchor, n)
-        m = heads[0].m
         if m.device.type != "cuda" or any(h._kv_slot is None for h in heads):
             for h in heads:
                 h._out = h._draft_once()

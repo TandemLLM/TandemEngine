@@ -102,14 +102,14 @@ profiles:
   badges:
   - recommended
   quality:
-    kl_vs_bf16: 0.022
-    top1_pct: 95.8
+    kl_vs_bf16: 0.021
+    top1_pct: 96.9
     ppl: null
     date: '2026-12-04'
-    source: '96-position teacher-forced assistant continuation comparison on DGX Spark GB10 against unmodified RadixArk/Qwen4-35B-A3B-NVFP4 BF16-dense (KL 0.02204, top-1 95.8% with FP8 dense projections and FP16 Hyper-Connection mixers). Bit-exact self_check across M=1..32 (35 cases including sparse QSA border L=2,060, first difference None) on CUDA sm_121a.'
+    source: '96-position teacher-forced assistant continuation comparison on DGX Spark GB10 against unmodified RadixArk/Qwen4-35B-A3B-NVFP4 BF16-dense (KL 0.02084 vs decode ref / 0.01645 vs chunk ref, top-1 96.9% with SM121a FP8 dense projections, native BF16 Hyper-Connection mixers, and bf16x3-state GDN WY prefill). Bit-exact self_check across M=1..32 (35 cases plus sparse QSA border L=2,060, first difference None) and 0/128 DFlash2 greedy diffs on CUDA sm_121a.'
   assets_required:
   - qwen4-35b-a3b-dflash2
-  note: 'Served at 262,144 tokens on DGX Spark GB10 across 8 lanes with GPU-resident FP8 PLE, FP32 ViT, and causal DFlash2 (59.48 GiB allocated / 60.82 GiB reserved, leaving ~51.67 GiB MemAvailable; 17.7-18.2 s cold load). Served HTTP prefill (X-Tandem raw, cache_prompt false): 4,053 tok/s (2k, 0.50 s), 3,719 tok/s (8k, 2.20 s), 3,370 tok/s (32k, 9.72 s), 3,049 tok/s (64k, 21.49 s), 2,743 tok/s (128k, 47.83 s). Served card-v1 greedy decode: 82.4 tok/s code, 50.6-54.4 tok/s prose; multi-lane concurrency (prose): 50.6 (x1), 71.1 (x2), 95.0 (x4), 123.3 tok/s (x8). Sampled (T=0.7, top_k=20, top_p=0.95): 90.1 tok/s code, 49.2-54.7 (x1), 71.9 (x2), 91.2 (x4), 118.8 tok/s (x8). In-process DFlash2 hits 82.2 tok/s math / 93.6 tok/s code / 72.1 tok/s prose (0/128 greedy diffs).'
+  note: 'Served at 262,144 tokens on DGX Spark GB10 across 8 lanes with GPU-resident FP8 PLE, FP32 ViT, SM121a CUDA/Triton kernels, and causal DFlash2 (59.46 GiB allocated / 60.68 GiB reserved, leaving ~53.26 GiB MemAvailable; 17.0 s cold load). Cold HTTP prefill (X-Tandem raw, cache_prompt false): 5,179 tok/s (2k, 0.39 s; 5,406 warm), 5,282 tok/s (8k, 1.55 s), 5,148 tok/s (32k, 6.36 s), 4,925-5,041 tok/s (64k, 13.0-13.3 s), 4,735-4,868 tok/s (128k, 26.9-27.7 s), 4,294-4,361 tok/s (248k, 56.9-57.8 s). Served card-v1 greedy decode (suffix_store off): 99.4 tok/s code, 60.0 tok/s prose; multi-lane prose concurrency: 53.6 (x1), 77.9 (x2), 121.3 (x4), 178.5 tok/s (x8, 166.8 wall). Sampled (T=0.7, top_k=20, top_p=0.95): 92.9 tok/s code, 53.8 tok/s prose, 50.9 (x1), 76.4 (x2), 117.7 (x4), 173.3 tok/s (x8, 162.1 wall). Served long-context decode (warm graphs, greedy): 48.1 (32k), 47.0 (64k), 44.7 tok/s (128k).'
   hf_revision: 7d83fac3c8f038eebf69d6373e332853fb5001a7
   max_window: 262144
 measurements:
@@ -122,13 +122,14 @@ parallel:
   method: >-
     tools/parallel_card.py against the served qwen4-35b-a3b-nvfp4 profile on a DGX Spark (8 lanes, 262,144 window,
     vision on, kv_pool on, QSE_ROUND_RUNNER=1, QSE_RUNNER_PIPE=0, QSE_RUNNER_LANE_PLAIN=1, causal DFlash2 block_size=8
-    fp8/nvfp4 + StairCut), raw /v1/completions with X-Tandem raw, cache_prompt false, response cache off, thinking off,
-    prompts bench/card-prompts-v1.json, 256 new tokens, median of 3 runs per workload, cold prefill at 2,048, 8,192 and
-    32,768 tokens (cached=0), and 1, 2, 4 and 8 prose requests released together with /health proof (at_once == N).
+    fp8/nvfp4 + calibrated StairCut), raw /v1/completions with X-Tandem raw, cache_prompt false, suffix_store off,
+    response cache off, thinking off, prompts bench/card-prompts-v1.json, 256 new tokens, median of 3 runs per workload,
+    cold prefill at 2,048, 8,192 and 32,768 tokens (cached=0), and 1, 2, 4 and 8 prose requests released together with
+    /health proof (at_once == N).
   rows:
   - profile: qwen4-35b-a3b-nvfp4
     build: 0.19.0
-    commit: 9b959aa1
+    commit: d5011b53
     date: '2026-12-04'
     raw: models/qwen4-35b-a3b/measurements/parallel-2026-12-04-nvfp4-greedy.json
     setup:
@@ -136,7 +137,7 @@ parallel:
       lanes: 8
       window: 262144
       max_tokens: 256
-      suffix_store: true
+      suffix_store: false
       response_cache: false
       thinking: false
       sampling:
@@ -149,48 +150,48 @@ parallel:
         set: card-v1
         sha256: eb44b3d5e32e2b9c
         prompt_tokens:
-          code: 254
-          prose: 204
+          code: 253
+          prose: 200
     rounds: 3
     decode:
-      code: 82.4
-      prose: 54.4
+      code: 99.4
+      prose: 60.0
     prefill:
       '2048':
-        ttft_s: 0.5
-        tok_s: 4053.0
-        prompt_tokens: 2043
+        ttft_s: 0.39
+        tok_s: 5179.0
+        prompt_tokens: 2044
       '8192':
-        ttft_s: 2.2
-        tok_s: 3719.0
-        prompt_tokens: 8188
+        ttft_s: 1.55
+        tok_s: 5282.0
+        prompt_tokens: 8190
       '32768':
-        ttft_s: 9.72
-        tok_s: 3370.0
-        prompt_tokens: 32765
+        ttft_s: 6.36
+        tok_s: 5148.0
+        prompt_tokens: 32763
     levels:
       '1':
-        wall_tok_s: 49.5
-        decode_tok_s: 50.6
-        ttft_s: 0.14
+        wall_tok_s: 52.6
+        decode_tok_s: 53.6
+        ttft_s: 0.11
         at_once: 1
         rounds: 3
       '2':
-        wall_tok_s: 68.7
-        decode_tok_s: 71.1
-        ttft_s: 0.28
+        wall_tok_s: 75.5
+        decode_tok_s: 77.9
+        ttft_s: 0.22
         at_once: 2
         rounds: 3
       '4':
-        wall_tok_s: 90.0
-        decode_tok_s: 95.0
-        ttft_s: 0.51
+        wall_tok_s: 115.9
+        decode_tok_s: 121.3
+        ttft_s: 0.42
         at_once: 4
         rounds: 3
       '8':
-        wall_tok_s: 116.7
-        decode_tok_s: 123.3
-        ttft_s: 1.01
+        wall_tok_s: 166.8
+        decode_tok_s: 178.5
+        ttft_s: 0.85
         at_once: 8
         rounds: 3
 memory:
@@ -199,12 +200,12 @@ memory:
     label: Engine state, CUDA graphs, and DFlash2 ring TapSink (slot 0)
     gib: 4.2
     kind: fixed
-    source: 'Measured on DGX Spark GB10 live 8-lane server at max_len=262,144 with kv_pool=on and vision=on (2026-12-04): 42.81 GiB weights (including 19.07 GiB GPU-resident FP8 PLE), 1.57 GiB DFlash2 drafter + slab, 4.79 GiB FP32 vision tower + warmup, 4.20 GiB slot 0 engine/warmup/caches, 6.07 GiB 7 side slots -> 59.48 GiB total allocated leaving ~51.67 GiB MemAvailable.'
+    source: 'Measured on DGX Spark GB10 live 8-lane server at max_len=262,144 with kv_pool=on and vision=on (2026-12-04): 42.81 GiB weights (including 19.07 GiB GPU-resident FP8 PLE), 1.57 GiB DFlash2 drafter + slab, 4.78 GiB FP32 vision tower, 4.20 GiB slot 0 engine/warmup/caches, 6.10 GiB 7 side slots -> 59.46 GiB total allocated leaving ~53.26 GiB MemAvailable.'
   - id: allocator
     label: Allocator reserve
-    gib: 1.34
+    gib: 1.22
     kind: reserve
-    source: 'Reserved less allocated on DGX Spark with expandable_segments:True (60.82 - 59.48 = 1.34 GiB).'
+    source: 'Reserved less allocated on DGX Spark with expandable_segments:True (60.68 - 59.46 = 1.22 GiB).'
   sources:
   - 'Measured on DGX Spark GB10 at --max-len 262144 with kv_pool=on and --vision on (2026-12-04).'
   per_window_parts:

@@ -318,9 +318,15 @@ def _pack_hc(W: dict, prefix: str, has_inject: bool, cuda: bool, hc_int8: bool, 
         W[f"{prefix}down_inject.weight"] = quant_int8_rows(di, 64)
         W[f"{prefix}input_mix_weight_up.weight"] = quant_int8_rows(up, g_up)
     elif cuda:
-        # `tools/fn_kernels.{gemv, mix_up}` require fp16 (half) or Int8Rows on CUDA.
-        W[f"{prefix}down_inject.weight"] = di.to(torch.float16).contiguous()
-        W[f"{prefix}input_mix_weight_up.weight"] = up.to(torch.float16).contiguous()
+        from engine.models.qwen4_moe import kernels as KQ
+        if KQ.is_sm12x_cuda(di.device):
+            # Keep native BF16 on SM121a for Tensor-Core `hc_open_mma` and zero-cast chunk prefill.
+            W[f"{prefix}down_inject.weight"] = di.to(torch.bfloat16).contiguous()
+            W[f"{prefix}input_mix_weight_up.weight"] = up.to(torch.bfloat16).contiguous()
+        else:
+            # `tools/fn_kernels.{gemv, mix_up}` require fp16 (half) or Int8Rows on non-SM121a CUDA.
+            W[f"{prefix}down_inject.weight"] = di.to(torch.float16).contiguous()
+            W[f"{prefix}input_mix_weight_up.weight"] = up.to(torch.float16).contiguous()
     else:
         W[f"{prefix}down_inject.weight"] = di.to(torch.bfloat16).contiguous()
         W[f"{prefix}input_mix_weight_up.weight"] = up.to(torch.bfloat16).contiguous()

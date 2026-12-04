@@ -292,10 +292,12 @@ GOLDEN_FP4 = {
     # format, MiniCPM5Tokenizer, and DSpark head (anchor-first depth=7, CS Markov pruning, confidence head).
     "minicpm5_moe": "46e7afb564106f8d27a944e9fabac0547fcefc706bf4f2dd0c42223e6ce8e3ff",
     # Qwen4-MoE (Qwen/Qwen4-35B-A3B): declarative description over shared ops/passes/serving with 4-stream HC,
-    # 30 GDN (Triton WY chunk prefill) + 10 block-4 QSA sparse full-attention layers (View pool + graphed commit),
-    # 16-head n-gram PLE, 256+1 MoE, SM121a NVFP4/FP8/BF16 dispatch, Triton HC up-mix, bundled 27-layer FP32 ViT,
-    # causal DFlash2 head (hc_mean taps, SPD-223 leased capture streams, GPU tag ring), and MTP head.
-    "qwen4_moe": "28621d4f68f43a8c6e5272f2827f119f750cf23571def3479aff8c40ac6e7d8d",
+    # 30 GDN (SM121a fused conv+L2 + blocked-16x16 bf16x3-state Triton WY prefill) + 10 block-4 QSA sparse
+    # full-attention layers (SM121a fused indexer score + 2-pass radix top-512 + adaptive L2-split block-4 Triton FA,
+    # View pool + batched fast_commit), 16-head n-gram PLE, 256+1 MoE (zero-SMEM __ldg SM121a NVFP4 decode + FlashInfer
+    # grouped prefill + fused router/shared-gate), native BF16 TC HC open/close, FP8 pre-quant reuse, bundled 27-layer
+    # FP32 ViT, fused SM121a causal DFlash2 head, and MTP head.
+    "qwen4_moe": "b364c99991bf0e62cbb8fdb7c30547049f08b42ff125b9b70ff5968d7dbe0d1b",
 }
 #: adapters the refactor may move once (the coordinator's OK, 2026-10-22): Flint's knobs leave the shared
 #: table and its kernels take the generic launch option
