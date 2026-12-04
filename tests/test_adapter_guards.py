@@ -291,6 +291,10 @@ GOLDEN_FP4 = {
     # gated 32Q/2KV GQA, FP32 sigmoid+bias top-16/160 router, SM121a NVFP4/MXFP8/FP8 dispatch, xml_attr tool
     # format, MiniCPM5Tokenizer, and DSpark head (anchor-first depth=7, CS Markov pruning, confidence head).
     "minicpm5_moe": "46e7afb564106f8d27a944e9fabac0547fcefc706bf4f2dd0c42223e6ce8e3ff",
+    # Qwen4-MoE (Qwen/Qwen4-35B-A3B): declarative description over shared ops/passes/serving with 4-stream HC,
+    # 30 GDN + 10 block-4 QSA sparse full-attention layers, 16-layer bigram/trigram PLE, 256+1 MoE,
+    # NVFP4/MXFP8/FP8/BF16/EXL3 dispatch, causal DFlash2 head (hc_mean taps), and MTP head.
+    "qwen4_moe": "d78ec55679781cb7db10212f51fb5d418bea2220ab67c3abed07dbe3bce172b4",
 }
 #: adapters the refactor may move once (the coordinator's OK, 2026-10-22): Flint's knobs leave the shared
 #: table and its kernels take the generic launch option
