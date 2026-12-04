@@ -46,6 +46,8 @@ Up to 8 concurrent lanes share the paged KV pool (`QSE_KV_POOL=on`, `QSE_ROUND_R
 
 ## Speed
 
+![MiniCPM5-15B-A2.5B SM121a prefill and 8-lane decode speedups on one DGX Spark](media/minicpm5-v0200-benchmarks.png)
+
 ### Served HTTP benchmarks (`minicpm5-15b-a2.5b-nvfp4`)
 
 Measured on one NVIDIA DGX Spark with `tools/parallel_card.py` against the live 8-lane server (`--max-len 262144`, `X-Tandem: raw`, `cache_prompt: false`, suffix store off, response cache off, thinking off, `bench/card-prompts-v1.json`, 256 output tokens, 3-run medians, 155 of 155 requests served with 0 errors, commit `a8906296`, 2026-12-04). Raw JSON files: [`parallel-2026-12-04-nvfp4-greedy.json`](../models/minicpm5-15b-a2.5b/measurements/parallel-2026-12-04-nvfp4-greedy.json), [`parallel-2026-12-04-nvfp4-sampled.json`](../models/minicpm5-15b-a2.5b/measurements/parallel-2026-12-04-nvfp4-sampled.json), and [`2026-12-04-long-context.json`](../models/minicpm5-15b-a2.5b/measurements/2026-12-04-long-context.json).

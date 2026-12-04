@@ -43,6 +43,8 @@ Quality numbers compare 96 teacher-forced assistant continuation positions acros
 
 ## Speed
 
+![Qwen4-35B-A3B cold HTTP prefill and 8-lane decode on one DGX Spark](media/qwen4-v0200-benchmarks.png)
+
 ### Served HTTP benchmarks (`qwen4-35b-a3b-nvfp4`)
 
 Measured on one NVIDIA DGX Spark with `tools/parallel_card.py` against the live 8-lane server (`--max-len 262144`, `--vision on`, `--drafter mtp`, `QSE_KV_POOL=on`, `QSE_ROUND_RUNNER=1`, `QSE_RUNNER_PIPE=0`, `QSE_RUNNER_LANE_PLAIN=1`, `X-Tandem: raw`, `cache_prompt: false`, `suffix_store: off`, response cache off, thinking off, `bench/card-prompts-v1.json`, 256 output tokens, 3-run medians, 0 errors, 2026-12-04; captured on the `07f46fb5` working tree with parent commit `d5011b53` recorded in the raw JSON headers, and C8 / 128k / prose-to-code re-verified on certified commit `fb6c5b1f`). Raw JSON files: [`parallel-2026-12-04-nvfp4-greedy.json`](../models/qwen4-35b-a3b/measurements/parallel-2026-12-04-nvfp4-greedy.json), [`parallel-2026-12-04-nvfp4-sampled.json`](../models/qwen4-35b-a3b/measurements/parallel-2026-12-04-nvfp4-sampled.json), and [`2026-12-04-long-context.json`](../models/qwen4-35b-a3b/measurements/2026-12-04-long-context.json).

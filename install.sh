@@ -57,7 +57,11 @@ set -euo pipefail
 # Pinned versions
 # ---------------------------------------------------------------------------------------------
 
-# The engine release. v0.19.0 adds OpenBMB's MiniCPM5-15B-A2.5B sparse MoE (15B total / 2.5B
+# The engine release. v0.20.0 adds Qwen4-35B-A3B (40-layer hybrid GDN/QSA sparse MoE, 4-stream
+# Hyper-Connections, L1 n-gram PLE, bundled 27-layer FP32 ViT, and causal DFlash2 drafter) with
+# SM121a prefill/decode kernels across both Qwen4-35B-A3B and MiniCPM5-15B-A2.5B, ban_in_think
+# constrained tool-call protection, canonical TEB/long-context measurement logs, and optional
+# tool_eval schema validation; v0.19.0 adds OpenBMB's MiniCPM5-15B-A2.5B sparse MoE (15B total / 2.5B
 # active, 160 experts top-16 + 1 shared, 32Q/2KV gated GQA) with calibrated NVFP4/MXFP8/BF16
 # profiles, official 5-layer DSpark Markov drafting, and xml_attr tool calls; v0.18.2 accelerates Hy4-flash prefill, decode, and multi-chat serving on
 # DGX Spark GB10 with 100% lossless (0-bit-diff) SM121a CUDA/Triton kernels, layer-major 8k prefill
@@ -121,7 +125,7 @@ set -euo pipefail
 # engines. The raw path (X-Tandem: raw) decodes as in v0.3.0; v0.2.0-staircut is the StairCut paper's
 # version (merge c111fa7).
 # Any tag, branch or commit of the repository works here (TANDEM_REF=main for the newest code).
-TANDEM_REF="${TANDEM_REF:-v0.19.0}"
+TANDEM_REF="${TANDEM_REF:-v0.20.0}"
 TANDEM_REPO="${TANDEM_REPO:-https://github.com/TandemLLM/TandemEngine.git}"
 
 # The weights. The base checkpoint gives every tensor the NVFP4 overlays do not replace
