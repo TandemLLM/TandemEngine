@@ -22,6 +22,7 @@ import json
 import math
 import os
 import types
+import weakref
 
 import numpy as np
 import torch
@@ -761,10 +762,24 @@ class Qwen4Tap(Op):
 
 
 # ------------------------------------------------------------------ Graph-safe Multi-Lane Entry Table Pool
-class _MultiEntPool:
-    """Pre-allocated pinned-host + device table pool for multi-lane CUDA kernels (100% capture-safe, zero allocs)."""
+#: every multi-lane table pool, so the joint graph cache's drop resets their capture slots (`reset_multi_pools`)
+_MULTI_POOLS: "weakref.WeakSet" = weakref.WeakSet()
 
-    def __init__(self, device: torch.device, max_lanes: int = 16, width: int = 16, slots: int = 64, dtype=torch.int64):
+
+def reset_multi_pools() -> None:
+    """The joint graphs were dropped: no live graph replays a capture slot any more, so every pool starts over."""
+    for pool in list(_MULTI_POOLS):
+        pool.reset()
+
+
+class _MultiEntPool:
+    """Pre-allocated pinned-host + device table pool for multi-lane CUDA kernels (100% capture-safe, zero allocs).
+
+    A capture takes a slot of its own (its graph replays that slot's H2D copy), one per distinct lane layout, slots
+    1 .. slots - 1. The joint graph cache holds at most 64 graphs (`GraphCache.max_graphs`) and resets every pool
+    when it drops them (`reset_multi_pools`, its `on_drop`), so the 128 capture slots never wrap onto a live graph's."""
+
+    def __init__(self, device: torch.device, max_lanes: int = 16, width: int = 16, slots: int = 129, dtype=torch.int64):
         self.max_lanes = int(max_lanes)
         self.width = int(width)
         self.slots = int(slots)
@@ -775,6 +790,12 @@ class _MultiEntPool:
         self.ev = torch.cuda.Event()
         self.ev.record()
         self._cap_map: dict = {}
+        self._next_cap = 1
+        _MULTI_POOLS.add(self)
+
+    def reset(self) -> None:
+        """Forget every capture's slot (the graphs that replayed them are gone)."""
+        self._cap_map.clear()
         self._next_cap = 1
 
     def write(self, key, arr: np.ndarray) -> torch.Tensor:
@@ -1267,7 +1288,9 @@ class Qwen4GDNOp(MixGDN):
                         if pre is not None:
                             pre[3].zero_()
                 else:
-                    rec_y = p.rb["scratch"][rec_ks["y"]] if (not ctx.write and self.commit_graph) else None
+                    # a block's records always into the row buffers' scratch (fixed tensors): the commit never reads
+                    # a tensor the pass made (a graph's own scratch, reused by the slot's next capture in its pool)
+                    rec_y = p.rb["scratch"][rec_ks["y"]] if not ctx.write else None
                     y, g, beta = SK.gdn_pre(qkvz, conv, wc, d["csrc"], ab, a_log, dt_bias, shift=ctx.write, out=rec_y)
                     o = SK.gdn_rows(
                         y, key_dim, g, beta, st[S_k], p.rb["scratch"][tiles_k], d["gctl"], rep, ctx.write, pre=pre,
@@ -1275,16 +1298,13 @@ class Qwen4GDNOp(MixGDN):
                     if pre is not None:
                         pre[3].zero_()
                     if not ctx.write:
-                        if self.commit_graph:
-                            sc = p.rb["scratch"]
-                            sc[rec_ks["g"]].copy_(g)
-                            sc[rec_ks["beta"]].copy_(beta)
-                            sc[rec_ks["x"]].copy_(qkvz[:, :C])
-                            p.rb.setdefault(("gdn", li), {}).update(
-                                y=sc[rec_ks["y"]], g=sc[rec_ks["g"]], beta=sc[rec_ks["beta"]], x=sc[rec_ks["x"]]
-                            )
-                        else:
-                            p.rb.setdefault(("gdn", li), {}).update(y=y, g=g, beta=beta, x=qkvz[:, :C])
+                        sc = p.rb["scratch"]
+                        sc[rec_ks["g"]].copy_(g)
+                        sc[rec_ks["beta"]].copy_(beta)
+                        sc[rec_ks["x"]].copy_(qkvz[:, :C])
+                        p.rb.setdefault(("gdn", li), {}).update(
+                            y=sc[rec_ks["y"]], g=sc[rec_ks["g"]], beta=sc[rec_ks["beta"]], x=sc[rec_ks["x"]]
+                        )
                 return _out_norm_proj(ctx, o, qkvz)
 
             # Multi-lane batched path!
@@ -1326,7 +1346,7 @@ class Qwen4GDNOp(MixGDN):
                 qp = qkvz[p.sl]
                 abp = ab[p.sl]
                 pre = tuple(st[k] for k in park_ks) if self.parks else None
-                if not write_flag and self.commit_graph:
+                if not write_flag:
                     sc = p.rb["scratch"]
                     yp = sc[rec_ks["y"]][:M_p]
                     gp = sc[rec_ks["g"]][:M_p]
@@ -1337,8 +1357,6 @@ class Qwen4GDNOp(MixGDN):
                     yp = torch.empty((M_p, C), dtype=torch.bfloat16, device=qkvz.device)
                     gp = torch.empty((M_p, Hv), dtype=torch.float32, device=qkvz.device)
                     bp = torch.empty((M_p, Hv), dtype=torch.float32, device=qkvz.device)
-                    if not write_flag:
-                        p.rb.setdefault(("gdn", li), {}).update(y=yp, g=gp, beta=bp, x=qp[:, :C])
                 if write_flag:
                     pre_ents.append([
                         qp.data_ptr(), qp.stride(0), st[conv_k].data_ptr(), d["csrc"].data_ptr(),
@@ -3000,7 +3018,8 @@ def serve(a, ctx):
         from engine.methods.passes.graphs import GraphCache
         from engine.models.graph_set import GraphSet
         rt._joint_graphs = True
-        rt._joint_gc = rt.joint_graphs = GraphCache(GraphSet(), warmups=0)
+        rt._joint_gc = rt.joint_graphs = GraphCache(GraphSet(), warmups=0, max_graphs=64)
+        rt._joint_gc.add_on_drop(reset_multi_pools)
         rt._joint_prefill = True
         rt._short_prompt_graphs = True
         rt._joint_policy = {

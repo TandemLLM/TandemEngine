@@ -46,6 +46,15 @@ from engine.models.graph_set import GraphSet
 
 _LANES = itertools.count(1)
 
+#: the prefill workspace's prices (`Serving._workspace_rows`), the shared engine's for every family that gives none
+GIB = 1 << 30
+WS_FLOOR_1 = int(0.75 * GIB)        # a resumed chunk or less, at least (SRV-773)
+WS_LINE_FLOOR = int(2.25 * GIB)     # a cold prompt or a forward past one chunk, at least
+WS_CHUNK_BASE = int(0.50 * GIB)     # a chunk's base
+WS_CHUNK_ROW = 384 * 1024           # a chunk row's activations (0.5 + 1.5 GiB at 4,096 rows)
+CTX_META_ROW = 2048                 # a context row's metadata (block-indexer scores, page tables): 0.5 GiB at 262k
+WS_CAP_BASE = int(4.5 * GIB)        # the cap, before an e4m3 cache's widened context rows
+
 
 class _KV:
     """The `kv` the server reads. Zero starts a new sequence in place; any other length keeps the views' rows by
@@ -110,6 +119,8 @@ class Serving:
         self.graph_set = GraphSet()
         on = rt.device.type == "cuda" and (family.graphs is None or bool(family.graphs()))
         self.gc = GraphCache(self.graph_set) if on else None
+        if rt.device.type == "cuda" and lane is None:
+            rt.row_buffers(1, None)         # slot 0's slab now, at build (even when `build(..., check=False)`)
         self.loaded = None                  # what the family's loader returned (the memory split's weights)
         self.picks = None
         self.tap = None
@@ -155,7 +166,9 @@ class Serving:
 
     def last_streams(self) -> torch.Tensor:
         """The last committed row's final row [1, H] (kept with a draft head registered); zeros before any."""
-        return self._last if self._last is not None else torch.zeros(1, self.fn.model.hidden)
+        if self._last is not None:
+            return self._last
+        return torch.zeros(1, self.fn.model.hidden, dtype=self.fn.model.dtype, device=self.fn.device)
 
     @torch.no_grad()
     def forward(self, ids, start: int, last_only: bool = True, prompt: bool = False) -> torch.Tensor:
@@ -215,10 +228,21 @@ class Serving:
                 self.stats["prefill_rows"] += T
                 return rb["logits"][T - 1:T].view(1, 1, -1)
         lg = self.fn.prompt(self.st, [int(t) for t in ids.tolist()], head="last")
-        self._hidden = self.st.hidden.unsqueeze(0)
-        self._last = self.st.hidden[-1:]
+        self._take_hidden()
         self.stats["prefill_rows"] += T
         return lg.view(1, 1, -1)
+
+    def _take_hidden(self) -> None:
+        """The prompt pass's final rows off the state onto the object (`hidden_post_norm`, what the drafter syncs
+        from), and the last row copied when a draft head reads it: the state keeps no [T, H] after the pass, and
+        the next pass's rows replace them here (no view of the whole prompt's rows outlives its sync)."""
+        h, self.st.hidden = self.st.hidden, None
+        self._hidden = h.unsqueeze(0)
+        self._last = h[-1:].clone() if self.heads else None
+
+    def _drop_hidden(self) -> None:
+        self.st.hidden = None
+        self._hidden = self._last = None
 
     @torch.no_grad()
     def forward_tree(self, block: torch.Tensor, parents: list, start: int) -> torch.Tensor:
@@ -265,9 +289,10 @@ class Serving:
             self.fn.flush(self.st)
 
     def discard_pending(self) -> None:
-        """Forget what is pending after the state was overwritten (a restore)."""
+        """Forget what is pending after the state was overwritten (a restore), the last pass's final rows with it."""
         self._chain = None
         self.picks = None
+        self._drop_hidden()
         self.fn.drop_parked(self.st)
 
     def trim_pending(self, n: int) -> bool:
@@ -312,10 +337,61 @@ class Serving:
         return self.st
 
     def cost(self) -> CostModel:
+        """The caches' and the memory policy's prices from the state's layout; the prefill's workspace from the
+        model's geometry (`_workspace_rows`). A family's own `Family.cost(serving)` replaces it whole."""
+        own = getattr(self.family, "cost", None)
+        if own is not None:
+            return own(self)
         sec = sum(t.numel() * t.element_size() for t in self.st.sections().values())
         row = sum(t.numel() // t.shape[ax] * t.element_size() for _, t, ax in self.st.views())
+        g = self._ws_geometry()
         return CostModel(section_bytes=sec, view_bytes_per_token=row, parts={"recurrent": sec, "conv": 0},
-                         prefill_tok_s=self.family.prefill_tok_s)
+                         prefill_tok_s=self.family.prefill_tok_s, workspace_floor=WS_LINE_FLOOR,
+                         workspace_per_token=g["line_row"], workspace_cap=g["cap"],
+                         workspace_rows=self._workspace_rows)
+
+    def _ws_geometry(self) -> dict:
+        """What the workspace prices read off the model: its chunk's rows, a row's final stream (`hidden` in the
+        model's dtype), the bytes a context row takes to read an e4m3 cache (each such attention op's keys and values
+        widened to bf16: 2 x heads x dim x 2 a row), the line's slope a row and the cap."""
+        got = getattr(self, "_ws_geo", None)
+        if got is not None:
+            return got
+        m = self.fn.model
+        elem = torch.empty(0, dtype=m.dtype).element_size()
+        h_row = int(m.hidden) * elem
+        fp8_ctx_row = 0
+        for op in m.ops():
+            fp8 = getattr(op, "kv_fp8", None)
+            if fp8 is None:
+                fp8 = getattr(op, "fp8", False)
+            hk = getattr(op, "Hk", None) or getattr(op, "hk", None)
+            d = getattr(op, "D", None)
+            if fp8 is True and isinstance(hk, int) and isinstance(d, int) and op.state(self.max_len).views:
+                fp8_ctx_row += 2 * hk * d * 2
+        got = self._ws_geo = {"chunk_rows": int(m.chunk_rows), "h_row": h_row, "fp8_ctx_row": fp8_ctx_row,
+                              "line_row": h_row + fp8_ctx_row + CTX_META_ROW,
+                              "cap": WS_CAP_BASE + fp8_ctx_row * int(self.max_len)}
+        return got
+
+    def _workspace_rows(self, n_ctx: int, rows: int, line: bool = True) -> int:
+        """SRV-773 (`CostModel.workspace_rows`): the workspace of forwarding `rows` rows onto `n_ctx` served rows. The
+        prompt pass runs in chunks of `chunk_rows`, so what grows with the rows past one chunk is their final rows
+        (`h_row` each) and what grows with the context is its metadata and an e4m3 cache's widened rows: a chunk's
+        base, its rows' activations (`WS_CHUNK_ROW` each) at most a chunk of them, at least `WS_FLOOR_1`. A cold
+        prompt, or a forward of more than a chunk, is never under the line (`WS_LINE_FLOOR` plus the line's slope a
+        row of the context, or of its rows when resumed). All at most the cap.
+
+        SRV-775: `line` False, the admission's count of a prefill in flight: by its rows alone, without the line."""
+        g = self._ws_geometry()
+        n = int(n_ctx)
+        r = max(1, min(int(rows), n))
+        t = min(r, g["chunk_rows"])
+        cap = g["cap"]
+        ws = max(WS_FLOOR_1, WS_CHUNK_BASE + WS_CHUNK_ROW * t + g["h_row"] * r + (g["fp8_ctx_row"] + CTX_META_ROW) * n)
+        if line and (r > g["chunk_rows"] or r == n):
+            ws = max(ws, min(WS_LINE_FLOOR + g["line_row"] * (n if r == n else r), cap))
+        return min(ws, cap)
 
     def manifest(self):
         return self.family.manifest()
@@ -325,11 +401,29 @@ class Serving:
         (a paged tensor's size is its address range: its committed pages are the pool's figure), the sections."""
         from engine import kvpool as _kvp
         from engine.methods.serving.build import weights_bytes
+        dev = self.fn.device.type
+        own = [self.loaded] + [op.weights() for op in self.fn.model.ops()]
         if self._weights is None:
-            self._weights = weights_bytes([self.loaded] + [op.weights() for op in self.fn.model.ops()])
+            self._weights = weights_bytes(own, device_type=dev)
         kv = sum(int(t.numel() * t.element_size()) for _, t, _ in self.st.views() if not _kvp.paged(t))
-        return {"weights": self._weights, "kv_pool": kv, "drafter_kv": 0,
-                "gdn_state": sum(int(t.numel() * t.element_size()) for t in self.st.sections().values())}
+        out = {"weights": self._weights, "kv_pool": kv, "drafter_kv": 0,
+               "gdn_state": sum(int(t.numel() * t.element_size()) for t in self.st.sections().values())}
+        # what else the engine holds, so the split's `other` is the allocator's own: the runtime's row buffers (every
+        # lane's slab: the runtime is the slots' one), the state's tap rows, the draft heads beyond the weights
+        rbb = self.fn.row_buffer_bytes(device_type=dev) if hasattr(self.fn, "row_buffer_bytes") else 0
+        if rbb:
+            out["row_buffers"] = int(rbb)
+        taps = getattr(self.st, "taps", None)
+        if taps is not None:
+            tb = weights_bytes([taps], skip=(self, self.st, self.fn), device_type=dev)
+            if tb:
+                out["taps"] = int(tb)
+        if self.heads:
+            heads = weights_bytes(own + [list(self.heads.values())], skip=(self, self.st, self.fn),
+                                  device_type=dev) - self._weights
+            if heads > 0:
+                out["drafter_heads"] = int(heads)
+        return out
 
     def resident_files(self) -> list:
         return []
@@ -361,11 +455,10 @@ class Serving:
         return out
 
     def drop_graphs(self) -> int:
-        """Every graph of the slot reset at once; the passes capture them again at their next use. Returns the count."""
+        """Every graph of the slot reset at once; the passes capture them again at their next use. Returns the count.
+        The runtime's joint graphs are not the slot's (every lane of a round replays them): their holder is the
+        server's own (server/app.py `_graph_holders`, under the round's turn)."""
         self.settle()
-        jgc = getattr(self.fn, "_joint_gc", None)
-        if jgc is not None:
-            jgc.drop()
         return self.gc.drop() if self.gc is not None else self.graph_set.drop([])
 
     # ------------------------------------------------------------------ lanes
@@ -375,6 +468,8 @@ class Serving:
         one pass when the family declares it (`JointServing`)."""
         e2 = serving_class(self.family)(self.fn, max_len, self.family, self.cfg, lane=f"lane{next(_LANES)}")
         e2.loaded = self.loaded
+        # the lane's slab now, at the slot's build (the load's figures count it; nothing grows with the traffic)
+        self.fn.row_buffers(1, e2._key(1))
         d2 = None
         if drafter0 is not None and hasattr(drafter0, "cut"):
             from engine.methods.mtp_drafter import NoHead
@@ -390,7 +485,11 @@ class Serving:
         return side_slot_bytes(self.cost(), paged, self.lane_bytes() + int(self.family.lane_graph_bytes))
 
     def lane_bytes(self) -> int:
-        """A lane's row buffers at every width from 1 to the widest block: logits, picks, final rows, scratch."""
+        """A lane's row buffers at every width from 1 to the widest block: one slab at the widest width (logits,
+        picks, final rows, scratch, its tiles for every DFS tree that wide) that every width views, and each width's
+        control image (passes/runtime.py `row_buffers`)."""
+        if hasattr(self.fn, "lane_bytes"):
+            return int(self.fn.lane_bytes())
         m = self.fn.model
         h, sc = torch.empty(0, dtype=m.dtype).element_size(), m.scratch(self.max_len)
         return sum(M * (m.vocab * 4 + 16 + m.hidden * h) + scratch_bytes(sc, M) for M in range(1, m.block_rows + 1))
@@ -506,13 +605,12 @@ class JointServing(Serving):
             # Run Round 1 eagerly (serves as warmup & keeps 165ms capture out of TTFT), capture on Round 2+.
             allow_cap = (gk in jgc.graphs) or (uniform and ((n_lanes in (2, 4, 8) and jseen[gk] >= 2) or jseen[gk] >= 12))
             if allow_cap:
+                if getattr(jgc, "graph_set", None) is not None:
+                    jgc.graph_set.used()            # the server's holder of the joint graphs: their LRU stamp
                 if gk in jgc.graphs:
                     jgc.graphs[gk] = jgc.graphs.pop(gk)
-                elif len(jgc.graphs) >= 64:
-                    from engine import capture_lock
-                    with capture_lock.GUARD:
-                        jgc.drop()
-                        capture_lock.graphs_reset()
+                # a new key past `jgc.max_graphs` drops the whole cache inside `GraphCache.run` (under GUARD,
+                # with `empty_cache` before `graphs_reset` and `bound_drops += 1`)
                 rt.rows(parts, graphs=jgc)
                 busy_mod.busy()
                 rt._sync()
@@ -575,8 +673,7 @@ class JointServing(Serving):
         outs = rt.prompts(jobs, head="last")
         res = []
         for (s, toks, _), lg in zip(items, outs):
-            s._hidden = s.st.hidden.unsqueeze(0)
-            s._last = s.st.hidden[-1:]
+            s._take_hidden()
             s.stats["prefill_rows"] += int(toks.numel())
             res.append(lg.view(1, 1, -1))
         return res

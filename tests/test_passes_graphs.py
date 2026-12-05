@@ -7,10 +7,11 @@ stand-in for the CUDA calls of a capture and a replay (a captured pass is run ag
      pass writes the state once (a decode step's window advances one row, not three)
   3  the runtime's decode steps and blocks from the cache equal the eager ones, logits and state, over several steps;
      a commit of the delta-rule model is never captured (its walk reads the path on the host) and equals the eager one
-  4  ENG-591 (WP5): a block whose walk saves more tiles than its width's buffers hold grows them, and its pass is
-     captured again under a key with the new count (a graph holds the tensors it was captured with); its rows equal
-     the eager pass's. The stand-in replays by running the pass again, so only the key is proven here, not a
-     device replay
+  4  ENG-591 (WP5): a lane's tiles are held up front for every DFS tree of its widest block, so a chain and a tree
+     share them and no graph is ever orphaned by a regrowth; a walk past them (none a DFS tree makes) grows the
+     lane's slab, and its next captured pass drops the cache whole and captures again under a key with the new
+     count (a graph holds the tensors it was captured with); its rows equal the eager pass's. The stand-in replays
+     by running the pass again, so only the key is proven here, not a device replay
 
 Run: python tests/test_passes_graphs.py
 """
@@ -119,7 +120,7 @@ def test_the_runtimes_graphs_are_its_eager_passes(monkeypatch):
     return f"7 decode steps and 2 blocks from {gc.captures} graphs, equal to the eager passes"
 
 
-def test_grown_tiles_are_a_new_graph(monkeypatch):
+def test_grown_tiles_drop_the_cache_whole(monkeypatch):
     from engine.methods.passes import plan as P
     from engine.methods.passes.runtime import Runtime
     cuda = _cuda(monkeypatch)
@@ -138,14 +139,24 @@ def test_grown_tiles_are_a_new_graph(monkeypatch):
         a.length += 1
         b.length += 1
     gc = G.GraphCache()
-    blocks = (([7, 11, 23, 44, 8], [-1, 0, 1, 2, 3], 1), ([7, 11, 23, 44, 8], [-1, 0, 0, 2, 2], 2),
-              ([7, 11, 23, 44, 8], [-1, 0, 1, 2, 3], 2))
-    for toks, par, slots in blocks:
+    # every DFS tree of 5 rows fits the lane's tiles held from the start: a chain and a tree on one graph each, the
+    # tiles never regrown, so the graphs stay
+    blocks = (([7, 11, 23, 44, 8], [-1, 0, 1, 2, 3]), ([7, 11, 23, 44, 8], [-1, 0, 0, 2, 2]),
+              ([7, 11, 23, 44, 8], [-1, 0, 1, 2, 3]))
+    for toks, par in blocks:
         got = rt.verify(toks, par, a, graphs=gc)["logits"][:5].clone()
-        assert rt._rb[5]["slots"] == slots, (par, rt._rb[5]["slots"])
+        assert rt._rb[5]["slots"] == rt.slots0, (par, rt._rb[5]["slots"])
         assert torch.equal(got, rt.verify(toks, par, b)["logits"][:5]), par
-    assert gc.captures == 2 and len({k[-1] for k in gc.graphs}) == 2, list(gc.graphs)
-    return "a chain on 1 tile, a tree that saves 2 on a new graph, a chain after it on the grown buffers' graph"
+    assert gc.captures == 1 and len(gc.graphs) == 1, list(gc.graphs)
+    # a walk past the held tiles (none of a DFS tree this wide): the lane grows, and its next captured pass drops
+    # the cache whole before capturing on the new tensors (one graph of a set is never reset alone)
+    rt.row_buffers(5, None, rt.slots0 + 4)
+    toks, par = blocks[0]
+    got = rt.verify(toks, par, a, graphs=gc)["logits"][:5].clone()
+    assert torch.equal(got, rt.verify(toks, par, b)["logits"][:5])
+    assert gc.captures == 2 and len(gc.graphs) == 1 and not rt._regrown, (gc.captures, list(gc.graphs))
+    assert {k[-1] for k in gc.graphs} == {(rt.slots0 + 4,)}
+    return "a chain and a tree on one graph (tiles held up front); a grown lane drops the cache whole"
 
 
 if __name__ == "__main__":

@@ -1,11 +1,13 @@
 """Graph capture owned by the pass (ENG-504, R29c; design 3.5, D35): one cache for every captured pass, in place of
 each family's decode, verify, joint and commit graph classes.
 
-    gc = GraphCache(graph_set=None)
+    gc = GraphCache(graph_set=None, warmups=2, max_graphs=64)
     gc.run(key, fn, states)      the pass `fn` (no arguments: it reads the staged buffers and the states, and writes
                                  the row buffers and the states, all fixed tensors) captured at its key's first run and
-                                 replayed after; `states`: the states the warm-up runs may write
-    gc.drop()                    every graph reset at once (the set's capture stream is its own)
+                                 replayed after; `states`: the states the warm-up runs may write. A new key past
+                                 `max_graphs` held graphs drops the whole cache first (0: no bound)
+    gc.drop()                    every graph reset at once (the set's capture stream is its own), then each callback
+                                 `gc.add_on_drop(fn)` registered (what an owner keyed by the dropped graphs forgets)
 
     key(plan, parts, write)      (plan digest, regime, rows, each lane's context classes, the lane layout, write, the
                                  lanes' states, the tiles their row buffers hold: a graph holds the tensors it was
@@ -18,6 +20,14 @@ each state's sections whole, its held buffers whole (a parked commit's rows and 
 and zeroes the count, the replay must find them again) and its views' rows from the length on (`CAPTURE_ROWS` of them,
 the most a block or a capture writes past the length). A graph keeps the tensors it was captured with: the caller
 stages into the same row buffers and the states keep their tensors (a restore copies in place).
+
+With a graph set, every graph of the cache is captured into the set's one memory pool (`GraphSet.pool()`): the
+cache's graphs never run at the same time, so the set holds its largest graph's scratch rather than every graph's.
+That is safe because whatever a pass leaves for a later reader (the row buffers, the states, the scratch records a
+commit reads) lives in tensors made before the capture; a tensor a pass makes inside a capture is the graph's own
+scratch, which the next capture of the set may reuse. The cache is bounded: a pass whose key would make it hold more
+than `max_graphs` graphs drops every graph first (one graph of a set is never reset alone: a reset drops torch's
+cuBLAS workspace of the set's capture stream, which its other graphs baked in, engine/capture_lock.py SPD-223).
 """
 
 from __future__ import annotations
@@ -53,11 +63,22 @@ def key(plan, parts, write: bool) -> tuple:
             tuple(id(p.state) for p in parts), tuple(p.rb.get("slots", 1) for p in parts))
 
 
+#: the graphs a cache holds before a new key drops them all (a slot's verify widths and context classes, its commits)
+MAX_GRAPHS = 64
+
+
 class GraphCache:
-    def __init__(self, graph_set=None, warmups: int = 2):
-        self.graph_set, self.warmups = graph_set, int(warmups)
+    def __init__(self, graph_set=None, warmups: int = 2, max_graphs: int = MAX_GRAPHS):
+        self.graph_set, self.warmups, self.max_graphs = graph_set, int(warmups), int(max_graphs)
         self.graphs: dict = {}
         self.captures = 0
+        #: whole-cache drops at the bound (the cap's count, for the tests and /health)
+        self.bound_drops = 0
+        self._on_drop: list = []
+
+    def add_on_drop(self, fn) -> None:
+        """`fn()` runs after every drop (an owner's tables keyed by the dropped graphs reset with them)."""
+        self._on_drop.append(fn)
 
     def _capture(self, fn, states):
         from engine import capture_lock
@@ -69,7 +90,7 @@ class GraphCache:
                 fn()
         torch.cuda.current_stream().wait_stream(s)
         g = torch.cuda.CUDAGraph()
-        kw = {"stream": self.graph_set.stream()} if self.graph_set is not None else {}
+        kw = {"stream": self.graph_set.stream(), "pool": self.graph_set.pool()} if self.graph_set is not None else {}
         with capture_lock.LOCK, torch.cuda.graph(g, **kw):
             fn()
         torch.cuda.synchronize()
@@ -82,6 +103,14 @@ class GraphCache:
     def run(self, k, fn, states=()) -> None:
         g = self.graphs.get(k)
         if g is None:
+            if self.max_graphs > 0 and len(self.graphs) >= self.max_graphs:
+                from engine import capture_lock
+                with capture_lock.GUARD:
+                    self.drop()
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    capture_lock.graphs_reset()
+                self.bound_drops += 1
             g = self.graphs[k] = self._capture(fn, states)
         g.replay()
 
@@ -93,4 +122,6 @@ class GraphCache:
             for g in self.graphs.values():
                 g.reset()
         self.graphs.clear()
+        for fn in list(self._on_drop):
+            fn()
         return n

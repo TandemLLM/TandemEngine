@@ -242,9 +242,13 @@ def test_scratch_tiles_by_the_walks_saved_slots():
     chain = toks + [4 + (5 * i) % 56 for i in range(16)]
     got = rt.verify(chain, list(range(-1, 31)), st)["logits"]
     rb = rt._rb[32]
-    assert set(_tiles(rb).values()) == {1} and len(_tiles(rb)) == 2 and rb["slots"] == 1, _tiles(rb)
+    # the layers' tiles are one buffer of their shape (intra-call scratch), sized up front for every DFS tree of 32
+    # rows: (32 - 1) // 2 = 15 saved tiles at most, 16 held
+    assert rt.slots0 == 16 and len(_tiles(rb)) == 1 and set(_tiles(rb).values()) == {16} and rb["slots"] == 16, \
+        _tiles(rb)
     assert all(torch.equal(got[i], steps[i]) for i in range(16)), "a chain's rows are the decode steps'"
-    assert _held(rb) == S.scratch_bytes(rt.model.scratch(rt.max_len), 32), "one tile a layer, as counted"
+    assert _held(rb) == S.scratch_bytes(rt.model.scratch(rt.max_len), 32, 16), "one tile buffer, as counted"
+    tiles_ptr = {k: v.data_ptr() for k, v in rb["scratch"].items()}
     # each chain row's side leaf comes before its next chain row: rows 0, 2, .., 28 save their state (15 slots)
     tree, parents = [], []
     for k, t in enumerate(toks):
@@ -255,19 +259,30 @@ def test_scratch_tiles_by_the_walks_saved_slots():
     with T.Recorder() as rec:
         got = rt.verify(tree, parents, st, trace=rec)["logits"]
     assert rec.outside() == [], rec.outside()[:3]
-    assert rt._rb[32] is rb and set(_tiles(rb).values()) == {15} and rb["slots"] == 15, _tiles(rb)
+    assert rt._rb[32] is rb and set(_tiles(rb).values()) == {16} and rb["slots"] == 16, _tiles(rb)
+    assert {k: v.data_ptr() for k, v in rb["scratch"].items()} == tiles_ptr, "no tile grew: the same tensors"
+    assert not rt._regrown
     assert all(torch.equal(got[2 * k], steps[k]) for k in range(16)), "the path rows are the decode steps'"
-    assert _held(rb) == S.scratch_bytes(rt.model.scratch(rt.max_len), 32, 15)
     back()
     got = rt.verify(chain, list(range(-1, 31)), st)["logits"]
-    assert set(_tiles(rb).values()) == {15}, "never shrunk"
+    assert set(_tiles(rb).values()) == {16}
     assert all(torch.equal(got[i], steps[i]) for i in range(16))
+    # a walk past the slab's tiles (never a DFS tree within 32 rows): the lane's slab grows, every view rebound
+    rb5 = rt.row_buffers(5)
+    rt.row_buffers(32, None, 20)
+    assert rb["slots"] == rb5["slots"] == 20 and set(_tiles(rb).values()) == {20} == set(_tiles(rb5).values())
+    assert rt._regrown == {("main",)}
     sc = Runtime(toy.model(layers=1), "cpu", 256)
     res = self_check(sc, PROMPT, log=None)
     assert res["ok"] and res["rows"] == 32, res
-    widths = {k: _tiles(v) for k, v in sc._rb.items()}
-    assert set(range(2, 33)) <= set(widths) and all(set(t.values()) == {1} for t in widths.values()), widths
-    return f"32-row chain: 1 tile a layer; a 15-slot tree grows to 15; self-check at {len(widths)} widths, 1 tile each"
+    widths = {k: _tiles(v) for k, v in sc._rb.items() if isinstance(k, int)}
+    assert set(range(2, 33)) <= set(widths) and all(set(t.values()) == {16} for t in widths.values()), widths
+    # every width of slot 0's lane views one slab: its tiles and its logits are one storage each
+    ptrs = {v["scratch"][next(iter(_tiles(v)))].data_ptr() for k, v in sc._rb.items() if isinstance(k, int)}
+    lptr = {v["logits"].untyped_storage().data_ptr() for k, v in sc._rb.items() if isinstance(k, int) and k > 1}
+    assert len(ptrs) == 1 and len(lptr) == 1, (ptrs, lptr)
+    return (f"32-row chain and a 15-slot tree on one 16-tile buffer; a 20-slot walk grows the lane; self-check at "
+            f"{len(widths)} widths over one slab")
 
 
 if __name__ == "__main__":

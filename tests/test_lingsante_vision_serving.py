@@ -250,20 +250,20 @@ def test_an_image_request_through_the_object():
             s.mm, s.pos_delta = mm, mm.delta
             assert s.st.mm is mm and s.mm is mm
             _equal(s.forward(full, 0), want_lg, "the whole prompt")
-            _equal(s.st.hidden, want_h, "its final rows")
+            _equal(s.hidden_post_norm[0], want_h, "its final rows")
             k = len(TEXT_A) + 5                      # a cut inside the image's rows
             s = _srv()
             s.mm, s.pos_delta = mm, mm.delta
             s.forward(full[:k], 0)
-            h0 = s.st.hidden.clone()
+            h0 = s.hidden_post_norm[0].clone()
             _equal(s.forward(full[k:], k), want_lg, "cut inside the image")
-            _equal(torch.cat([h0, s.st.hidden]), want_h, "cut inside the image, the rows")
+            _equal(torch.cat([h0, s.hidden_post_norm[0]]), want_h, "cut inside the image, the rows")
             s = _srv()
             s.mm, s.pos_delta = mm, mm.delta
             rows = []
             for i in range(len(full)):
                 lg = s.forward(full[i:i + 1], i)
-                rows.append(s.st.hidden.clone())
+                rows.append(s.hidden_post_norm[0].clone())
             assert s.stats["decode_steps"] == 0, "a row inside the prompt ran as a decode step"
             _equal(lg, want_lg, "one row at a time")
             _equal(torch.cat(rows), want_h, "one row at a time, the rows")
@@ -315,22 +315,22 @@ def test_rows_past_the_prompt():
             a = _srv()
             a.mm, a.pos_delta = mm, mm.delta
             a.forward(full[:k], 0)
-            h0 = a.st.hidden.clone()
+            h0 = a.hidden_post_norm[0].clone()
             lg_a = a.forward(full[k:] + extra, k)
             assert a.st.mm is not mm and a.st.mm.n == n + len(extra) and a.st.mm.base is mm
             b = _srv()
             b.mm, b.pos_delta = mm, mm.delta
             b.forward(full, 0)
-            hb = b.st.hidden.clone()
+            hb = b.hidden_post_norm[0].clone()
             lg_b = b.forward(extra, n)
             _equal(lg_a, lg_b, "inside to past, the last row")
-            _equal(torch.cat([h0, a.st.hidden]), torch.cat([hb, b.st.hidden]), "inside to past, the rows")
+            _equal(torch.cat([h0, a.hidden_post_norm[0]]), torch.cat([hb, b.hidden_post_norm[0]]), "inside to past, the rows")
             # and both are a cold read of the whole sequence with its own context
             full2, mm2 = _request(app, TEXT_A + [PH] + TEXT_B + extra, [img])
             assert full2 == full + extra and mm2.delta == mm.delta
             cold_lg, cold_h = _bare(full2, mm2, mm2.delta)
             _equal(lg_a, cold_lg, "a cold read of the whole")
-            _equal(torch.cat([h0, a.st.hidden]), cold_h, "a cold read of the whole, the rows")
+            _equal(torch.cat([h0, a.hidden_post_norm[0]]), cold_h, "a cold read of the whole, the rows")
     finally:
         shutil.rmtree(d, ignore_errors=True)
     return f"the bare runtime refuses rows past {n}; through the object a hidden forward after 2 decode steps is the " \
@@ -364,7 +364,7 @@ def test_a_later_turn_on_the_same_state():
             cold_lg, cold_h = _bare(full2, mm2, mm2.delta)
             s.mm, s.pos_delta = mm2, mm2.delta
             _equal(s.forward(full2[L:], L), cold_lg, "the next turn resumed with its context")
-            _equal(s.st.hidden, cold_h[L:], "the next turn's rows")
+            _equal(s.hidden_post_norm[0], cold_h[L:], "the next turn's rows")
             # the same turn as a text continuation (images not resent: no context, the first request's delta)
             t2 = _srv()
             t2.mm, t2.pos_delta = mm1, mm1.delta
@@ -388,7 +388,7 @@ def test_text_requests_are_unchanged():
     assert s.mm is None and getattr(s.st, "mm", None) is None
     want_lg, want_h = _bare(prompt, None, 0)
     _equal(lg, want_lg, "a text prompt")
-    _equal(s.st.hidden, want_h, "a text prompt's rows")
+    _equal(s.hidden_post_norm[0], want_h, "a text prompt's rows")
     rt = _rt()
     st = rt.new_state(ML)
     rt.prompt(st, prompt)

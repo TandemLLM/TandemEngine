@@ -5,6 +5,13 @@
     part = rt.stage(st, tokens, parents, key) a block's host work: its control columns into its row buffers (`key`
                                               names the buffers: a width, a lane's (slot, width), a joint pass's;
                                               their scratch tiles grown to the walk's saved slots, stage.py)
+    rt.row_buffers(M, key)                    an M-row call's buffers by key. A key of a lane (slot 0's widths, a side
+                                              slot's (tag, width), a joint pass's ("joint", j, width)) is a view of
+                                              that lane's one slab at the widest block (`block_rows`), its SLOTS tiles
+                                              sized up front for every DFS tree that wide (`SLOTS0`): a lane runs one
+                                              width at a time, so its widths share the slab's bytes and pointers
+    rt.lane_bytes(), rt.row_buffer_bytes()    a lane's slab and views as estimated; the row buffers held now
+    rt.release_lanes(kind)                    the row buffers of the lanes of one kind ("joint": a self-check's)
     rt.rows(parts, write=False)               the staged rows of one or more lanes through the row pass: the steps
                                               that run once over every lane's rows do (their weights read once), the
                                               stateful cores a lane at a time; each lane's logits, greedy tokens and
@@ -125,6 +132,14 @@ class Runtime:
         self._scratch = model.scratch(self.max_len)
         self.slotted = any(SLOTS in shape for _, shape, _ in self._scratch)
         self._rb: dict = {}
+        #: each lane's slab (stage.lane_backing) and the keys whose buffers are views of it
+        self._lanes: dict = {}
+        self._lane_keys: dict = {}
+        #: lanes whose slab's tiles grew (a walk past SLOTS0): the next captured pass on one drops its cache whole
+        self._regrown: set = set()
+        #: the tiles a lane's slab holds from the start: a DFS tree of R rows saves a tile at a row with two children
+        #: or more, so at most (R - 1) // 2 (tools/fn_seq_kernels `tree_ctl`); none without a slot axis
+        self.slots0 = max(16, (model.block_rows + 1) // 2) if self.slotted else 0
         self._cb: dict = {}
         self._join = Step("prompt", "prompt.hidden", lambda ctx, xs: torch.cat(xs), launches=("cat",))
 
@@ -141,18 +156,96 @@ class Runtime:
         cap = cap or self.max_len
         return GenericState(self.model.state_decls(cap), cap, self.device, paged=paged, owner=owner)
 
+    @staticmethod
+    def lane_of(key, M: int):
+        """The lane whose slab a row-buffer key's buffers view: slot 0's width (an int), a side slot's (tag, width),
+        a joint pass's ("joint", j, width); None for any other key (buffers of its own)."""
+        if isinstance(key, bool):
+            return None
+        if isinstance(key, int):
+            return ("main",) if key == M else None
+        if isinstance(key, tuple):
+            if len(key) == 3 and key[0] == "joint" and key[2] == M:
+                return ("joint", key[1])
+            if len(key) == 2 and isinstance(key[1], int) and not isinstance(key[1], bool) and key[1] == M:
+                return ("lane", key[0])
+        return None
+
     def row_buffers(self, M: int, key=None, slots: int = 0) -> dict:
         """The buffers of an M-row call by `key`, made at its first use; `slots`: the tiles the call's walk saves (the
-        scratch's SLOTS entries hold that many, grown when a later walk saves more, at least one)."""
+        scratch's SLOTS entries hold that many, grown when a later walk saves more, at least one). A lane's key
+        views the lane's slab (`lane_of`), which holds `slots0` tiles from the start."""
         key = M if key is None else key
         rb = self._rb.get(key)
+        lane = self.lane_of(key, M) if M <= self.model.block_rows else None
         if rb is None:
             m = self.model
-            rb = self._rb[key] = S.row_buffers(self.cols, M, self.device, m.vocab, m.hidden, m.dtype, self._scratch,
-                                               slots)
+            if lane is None:
+                rb = self._rb[key] = S.row_buffers(self.cols, M, self.device, m.vocab, m.hidden, m.dtype,
+                                                   self._scratch, slots)
+                return rb
+            back = self._lanes.get(lane)
+            if back is None:
+                back = self._lanes[lane] = S.lane_backing(m.block_rows, self.device, m.vocab, m.hidden, m.dtype,
+                                                          self._scratch, max(self.slots0, slots))
+                self._lane_keys[lane] = []
+            elif slots > back["slots"]:
+                self._grow(lane, slots)
+            rb = self._rb[key] = S.lane_view(self.cols, M, self.device, back, self._scratch)
+            self._lane_keys[lane].append(key)
         elif slots > rb["slots"]:
-            S.fit_slots(rb, self._scratch, slots)
+            if lane is not None and lane in self._lanes:
+                self._grow(lane, slots)
+            else:
+                S.fit_slots(rb, self._scratch, slots)
         return rb
+
+    def _grow(self, lane, slots: int) -> None:
+        """A walk saves more tiles than the lane's slab holds (never a DFS tree within `slots0`): the slab grown, every
+        view of the lane rebound, and the lane marked so its next captured pass drops the cache whole."""
+        back = self._lanes[lane]
+        if S.grow_backing(back, self._scratch, slots):
+            for k in self._lane_keys[lane]:
+                S.refit_view(self._rb[k], back, self._scratch)
+            self._regrown.add(lane)
+
+    def lane_bytes(self) -> int:
+        """A lane's row buffers once it has run every width: its slab once, each width's control image."""
+        m = self.model
+        return S.lane_bytes(self.cols, m.block_rows, m.vocab, m.hidden, m.dtype, self._scratch, self.slots0)
+
+    def row_buffer_bytes(self, device_type: str | None = None) -> int:
+        """The bytes every row buffer holds now (slabs, views' own tensors, workspaces), each storage once;
+        `device_type` ("cuda", "cpu"): only storages on that device."""
+        seen, total, todo = set(), 0, list(self._rb.values()) + list(self._lanes.values())
+        while todo:
+            o = todo.pop()
+            if torch.is_tensor(o):
+                if device_type is not None and o.device.type != device_type:
+                    continue
+                st = o.untyped_storage()
+                k = (st.data_ptr(), o.device.type) if st.data_ptr() else ("id", id(st))
+                if k not in seen:
+                    seen.add(k)
+                    total += st.nbytes()
+            elif isinstance(o, dict):
+                todo += list(o.values())
+            elif isinstance(o, (list, tuple)):
+                todo += list(o)
+        return total
+
+    def release_lanes(self, kind: str) -> int:
+        """Forget the row buffers of every lane of `kind` (a lane's first item: "joint" for a self-check's joint
+        lanes) and the keys that viewed them. Returns the lanes released."""
+        gone = [lane for lane in self._lanes if lane[0] == kind]
+        for lane in gone:
+            for k in self._lane_keys.pop(lane, ()):
+                self._rb.pop(k, None)
+            self._lanes.pop(lane, None)
+            self._regrown.discard(lane)
+        for k in [k for k in self._rb if isinstance(k, tuple) and k and k[0] == kind]:
+            self._rb.pop(k, None)
+        return len(gone)
 
     def plan_digest(self, regime: str) -> str:
         return self.plan(regime).digest()
@@ -186,6 +279,18 @@ class Runtime:
             plan.run(ctx)
         else:
             from engine.methods.passes import graphs as G
+            if self._regrown:
+                hit = {self.lane_of(p.key, p.M) for p in parts} & self._regrown
+                if hit:
+                    # the lane's tiles are new tensors: its graphs keyed by the old count are never replayed again,
+                    # so the cache goes whole (never one graph of a set: SPD-223)
+                    from engine import capture_lock
+                    self._regrown -= hit
+                    with capture_lock.GUARD:
+                        graphs.drop()
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+                        capture_lock.graphs_reset()
             graphs.run(G.key(plan, parts, write), lambda: plan.run(ctx), [p.state for p in parts])
         self._taken_in(parts)
 

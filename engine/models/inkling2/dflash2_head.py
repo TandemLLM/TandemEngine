@@ -744,7 +744,9 @@ class _InklingPackedGraph:
         dev = m.device
         self.m = m
         self.B = int(B)
-        self.stream = torch.cuda.Stream(device=dev)
+        # a capture stream of its own (engine/capture_lock.py, SPD-223): its reset drops only its own workspace
+        from engine import capture_lock
+        self.stream = capture_lock.lease_stream()
         self.graph: torch.cuda.CUDAGraph | None = None
         self.out: tuple[torch.Tensor, torch.Tensor] | None = None
         self.h_meta = torch.zeros((3, B), dtype=torch.int64, pin_memory=True)
@@ -801,7 +803,18 @@ class _InklingPackedGraph:
         self.graph = g
 
     def release(self) -> None:
-        self.graph = None
+        """The graph reset (its own pool, `out` with it, and its stream's workspace), the stream back, the reset
+        counted (the memory policy walks the allocator again)."""
+        from engine import capture_lock
+        if self.graph is not None:
+            self.graph.reset()
+            self.graph = None
+            capture_lock.give_back(self.stream)
+            self.stream = None
+            capture_lock.graphs_reset()
+        elif self.stream is not None:
+            capture_lock.give_back(self.stream)
+            self.stream = None
         self.out = None
 
 

@@ -172,7 +172,7 @@ def _lone(full, mm, n=4):
     s = VS._srv()
     s.mm, s.pos_delta = mm, mm.delta
     lg = s.forward(full, 0)
-    return lg.clone(), s.st.hidden.clone(), _greedy(s, lg, n)
+    return lg.clone(), s.hidden_post_norm[0].clone(), _greedy(s, lg, n)
 
 
 def test_a_side_slot_serves_slot_0s_bits():
@@ -198,7 +198,7 @@ def test_a_side_slot_serves_slot_0s_bits():
             lg = e2.forward(full, 0)
             assert s0.st.mm is None and s0.mm is None, "slot 0 saw the side slot's images"
             _equal(lg, want_lg, "the side slot's prompt")
-            _equal(e2.st.hidden, want_h, "the side slot's rows")
+            _equal(e2.hidden_post_norm[0], want_h, "the side slot's rows")
             for i, (a, b) in enumerate(zip(_greedy(e2, lg), want_dec)):
                 _equal(a, b, f"the side slot's decode step {i}")
             _equal(s0.forward([int(lg0.view(-1).argmax())], len(text)), t_next, "slot 0's next text step")
@@ -214,13 +214,13 @@ def test_a_side_slot_serves_slot_0s_bits():
             cut = (len(TEXT_A) + 5, len(TEXT_B) + 3)            # each inside its image's rows
             h0, h2 = [], []
             s0.forward(full[:cut[0]], 0)
-            h0.append(s0.st.hidden.clone())
+            h0.append(s0.hidden_post_norm[0].clone())
             e2.forward(full_b[:cut[1]], 0)
-            h2.append(e2.st.hidden.clone())
+            h2.append(e2.hidden_post_norm[0].clone())
             lg_a = s0.forward(full[cut[0]:], cut[0])
-            h0.append(s0.st.hidden.clone())
+            h0.append(s0.hidden_post_norm[0].clone())
             lg_b = e2.forward(full_b[cut[1]:], cut[1])
-            h2.append(e2.st.hidden.clone())
+            h2.append(e2.hidden_post_norm[0].clone())
             _equal(lg_a, want_lg, "slot 0's image prompt, chunks taking turns")
             _equal(torch.cat(h0), want_h, "slot 0's rows, chunks taking turns")
             _equal(lg_b, lone_b[0], "the side slot's image prompt, chunks taking turns")

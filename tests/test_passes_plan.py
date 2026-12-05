@@ -79,7 +79,10 @@ def test_ops_state_and_scratch():
     assert kinds == ["Embed", "MixGDN", "DenseMLP", "MixGDN", "DenseMLP", "Head"], kinds
     names = [n for d in m.state_decls(64) for n in d.names()]
     assert names == ["gdn.S.0", "gdn.conv.0", "gdn.S.1", "gdn.conv.1"], names
-    assert [s[0] for s in m.scratch(64)] == ["gdn.tiles.0", "gdn.tiles.1"]
+    gdn = m.ops()[1]
+    # one tile buffer for both layers (intra-call scratch, one shape), each layer's block records its own
+    assert [s[0] for s in m.scratch(64)] == [f"gdn.tiles.{gdn.Hv}.{gdn.Dk}.{gdn.Dv}"] + [
+        f"gdn.rec.{k}.{li}" for li in (0, 1) for k in ("y", "g", "beta", "x")], [s[0] for s in m.scratch(64)]
     assert m.rows_for("row") == 1 and m.rows_for("chunk") == 4096 * 8, "a pass of 8 chunks at most"
 
 

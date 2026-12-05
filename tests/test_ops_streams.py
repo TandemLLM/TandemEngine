@@ -142,8 +142,10 @@ def _lane(op, st, parents):
     ctl, _ = SK.tree_ctl(parents)
     d = {"csrc": torch.tensor(SK.window_src(parents, (3, 2, 1), 3), dtype=torch.int32),
          "gctl": torch.tensor(ctl, dtype=torch.int32)}
-    tiles = torch.zeros(M, op.Hv, op.Dk, op.Dv)
-    return Part(st, d, {"scratch": {op.tiles: tiles}}, M, slice(0, M))
+    # the op's declared scratch at M rows (its tiles M deep, its block records M rows)
+    from engine.methods.passes.stage import scratch_shape
+    sc = {name: torch.zeros(*scratch_shape(shape, M, M), dtype=dt) for name, shape, dt in op.state(64).scratch}
+    return Part(st, d, {"scratch": sc}, M, slice(0, M))
 
 
 def _steps(op, st, x):

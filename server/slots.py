@@ -214,6 +214,15 @@ class Admission:
         self.last_refused: dict | None = None   # 0.8.2: the last check that said no (`check`'s d)
         self.stats = {"checks": 0, "admitted": 0, "waits": 0, "refused": 0, "min_after": None,
                       "timeouts": 0, "alone": 0, "lone_checked": 0, "peak_waits": 0}
+        # Cooperative yield between waiters (`ask_yield`, `wait_tick`, `note_yielded`, `clear_yield`): the first in
+        # line, still short once the idle memory and its own came back, asks the last in line to give back what its
+        # bound slot holds (its graphs first, then its KV pages); that waiter does it on its own thread, which holds
+        # its slot's lock and state, and wakes the asker. Lock order: `lock` -> `_ycv` (`wait_tick`, `note_yielded`,
+        # `clear_yield` take only `_ycv`, never `lock`).
+        self._ycv = threading.Condition(threading.Lock())
+        self._asks: dict = {}              # waiter key -> {"pass": 1 graphs | 2 KV, "by": asker, "short": bytes}
+        self._yielded: dict = {}           # waiter key -> the last pass it ran while it waits
+        self._woken: set = set()           # askers a yield answered since their last tick
 
     def _kv_left(self, key) -> int:
         kv = self.kv.get(key)
@@ -609,10 +618,87 @@ class Admission:
             self.waiting[key] = (time.monotonic() if at is None else float(at)) - 1e9
 
     def unwait(self, key) -> None:
-        with self.lock:
+        with self.lock, self._ycv:
             self.waiting.pop(key, None)
             self.prio.pop(key, None)
             self.holds.pop(key, None)
+            self._clear_yield_locked(key)
+
+    # ------------------------------------------------------------------ cooperative yield between waiters
+    def _clear_yield_locked(self, key) -> None:
+        a = self._asks.pop(key, None)
+        if a is not None:
+            self._woken.add(a["by"])
+        self._yielded.pop(key, None)
+        self._woken.discard(key)
+        for k in [k for k, ask in self._asks.items() if ask["by"] == key]:
+            del self._asks[k]
+        self._ycv.notify_all()
+
+    def ask_yield(self, key, short: int = 0) -> bool:
+        """`key`, first in line and still short by `short` bytes after its own reclaim, asks the lowest-ranked other
+        waiter (the last in line) to give back what its slot holds: its graphs first (pass 1), at the next ask its KV
+        pages (pass 2); a waiter that ran both is passed over for the next one up the line. One ask of `key`'s is
+        pending at a time (True while it is). False: no waiter left to ask. The waiter is woken at once."""
+        with self.lock, self._ycv:
+            for k in [k for k in self._asks if k not in self.waiting]:
+                self._clear_yield_locked(k)
+            if key not in self.waiting:
+                return False
+            if any(a["by"] == key for a in self._asks.values()):
+                return True
+            now = time.monotonic()
+            others = [k for k in self.waiting if k != key]
+            order = sorted(others, key=lambda k: self._rank(k, now), reverse=True)
+            for k in order:
+                if k in self._asks:
+                    continue                # asked by another (a second first in line after a requeue)
+                done = int(self._yielded.get(k, 0))
+                if done >= 2:
+                    continue
+                self._asks[k] = {"pass": done + 1, "by": key, "short": max(0, int(short)), "t": now}
+                self.stats["yield_asks"] = self.stats.get("yield_asks", 0) + 1
+                self._ycv.notify_all()
+                return True
+        return False
+
+    def wait_tick(self, key, timeout: float) -> int:
+        """One slice of `key`'s wait for memory, up to `timeout` s (in place of a blind sleep): 0, a plain tick (also
+        cut short when a waiter answered `key`'s ask, so it checks again at once); 1, `key` is asked to give back its
+        graphs; 2, its KV pages. An ask is handed out once; the waiter answers it with `note_yielded`."""
+        end = time.monotonic() + max(0.0, float(timeout))
+        with self._ycv:
+            while True:
+                a = self._asks.get(key)
+                if a is not None and not a.get("taken"):
+                    a["taken"] = True
+                    return int(a["pass"])
+                if key in self._woken:
+                    self._woken.discard(key)
+                    return 0
+                left = end - time.monotonic()
+                if left <= 0:
+                    return 0
+                self._ycv.wait(left)
+
+    def note_yielded(self, key, freed: int = 0) -> None:
+        """`key` ran the pass it was asked for and gave back `freed` bytes (0: it held nothing of that kind; the
+        asker's next ask is then the next pass); the asker is woken to check again."""
+        with self._ycv:
+            a = self._asks.pop(key, None)
+            if a is None:
+                return
+            self._yielded[key] = max(int(self._yielded.get(key, 0)), int(a["pass"]))
+            self._woken.add(a["by"])
+            self.stats["yields"] = self.stats.get("yields", 0) + 1
+            self.stats["yielded_bytes"] = self.stats.get("yielded_bytes", 0) + max(0, int(freed))
+            self._ycv.notify_all()
+
+    def clear_yield(self, key) -> None:
+        """`key` stops waiting (admitted, refused, gone, the engine stopping): no ask stays pending for it or by it,
+        and what it yielded is forgotten. If another waiter was waiting on `key` to yield, wake it now. Idempotent."""
+        with self._ycv:
+            self._clear_yield_locked(key)
 
     def release(self, key) -> None:
         if key in self.relieved:

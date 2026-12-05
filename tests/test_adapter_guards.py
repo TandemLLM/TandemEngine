@@ -278,26 +278,31 @@ GOLDEN_FP4 = {
     # family's data (ops/lingsante-dense-splits.json, describe.TABLES, names.apply_splits);
     # ENG-605 round 4 R4-D-1: the query-tiled MLA program's tiles (1, 2, 3), MLA_TILES (0, 2, 3) (no bit, no plan);
     # ENG-605 round 4 window D': MLA_TILE 2 (no bit; LingSante's device prompt plan names split_q2);
-    # ENG-607 round 4 D4a-G: CAPS grid_only (the caches keep the grid; no bit, no plan)
-    "bailing_hybrid": "e3fd259cc2ddcc42cabda9309261d774ce630841ef6fc1627243ea5ba5e7639c",
+    # ENG-607 round 4 D4a-G: CAPS grid_only (the caches keep the grid; no bit, no plan);
+    # shared graph pools + bounded GraphCache + per-lane row-buffer slab + layer-shared GDN tiles (no bit change)
+    "bailing_hybrid": "632c0f5c06166cb8486a6da5419d0c0554010004c78d30e53c33b6cdeddd4f4e",
     # Inkling 2 (inkling2_loop & inkling2): description + residual.attn_blocks + MXFP8 + DSpark/DFlash2 + vision + sm_121a
     # Updated for SM121a hardware MMA kernels (v24 chunk prefill: two-split FlashInfer HND global prefix + ldmatrix/async
     # tail/SWA with fused gate, zero-copy sconv+norm+add, 1-pass MsgGate+RMSNorm, direct slot-major pass_reset, async
     # MXFP8 MoE prefill scales, and FP8/NVFP4 dense prefill knob), batch-keyed packed DFlash2 graphs, and channel_json;
     # SM121a chunk attention OOB smBias bounds fix, capture-pinned multi-lane descriptor slabs, SPD-223 joint graph-set
-    # drop, and Inkling 2 tokenizer template/conductor marks.
-    "inkling2": "85f8d5c6bb18f1e074657b210972f20d8850a9c04627c56432016fc2a39a03ca",
+    # drop, Inkling 2 tokenizer template/conductor marks, shared graph pools, per-lane row-buffer slab, and packed draft
+    # graph stream lease/reset cleanup (no bit change).
+    "inkling2": "f0ec06690e8cc43b5de09b272e55cf22bbd3f5da8ee512135693e02f4082a95d",
     # MiniCPM5-MoE (openbmb/MiniCPM5-15B-A2.5B): declarative description over shared ops/passes/serving with
     # gated 32Q/2KV GQA, FP32 sigmoid+bias top-16/160 router, SM121a NVFP4/MXFP8/FP8 dispatch, xml_attr tool
-    # format, MiniCPM5Tokenizer, and DSpark head (anchor-first depth=7, CS Markov pruning, confidence head).
-    "minicpm5_moe": "46e7afb564106f8d27a944e9fabac0547fcefc706bf4f2dd0c42223e6ce8e3ff",
+    # format, MiniCPM5Tokenizer, and DSpark head (anchor-first depth=7, CS Markov pruning, confidence head);
+    # shared graph pools + bounded GraphCache + per-lane row-buffer slab (no bit change).
+    "minicpm5_moe": "2f1ab2c683ad11ea7332a5f7d5f490a32b353c4d673422fce596dc90e721fe74",
     # Qwen4-MoE (Qwen/Qwen4-35B-A3B): declarative description over shared ops/passes/serving with 4-stream HC,
     # 30 GDN (SM121a fused conv+L2 + blocked-16x16 bf16x3-state Triton WY prefill) + 10 block-4 QSA sparse
     # full-attention layers (SM121a fused indexer score + 2-pass radix top-512 + adaptive L2-split block-4 Triton FA,
     # View pool + batched fast_commit), 16-head n-gram PLE, 256+1 MoE (zero-SMEM __ldg SM121a NVFP4 decode + FlashInfer
     # grouped prefill + fused router/shared-gate), native BF16 TC HC open/close, FP8 pre-quant reuse, bundled 27-layer
-    # FP32 ViT, fused SM121a causal DFlash2 head, and MTP head.
-    "qwen4_moe": "edd9fa7294a8f7aaee4bfa90012a5215cc3afff5814922c844140efc82cd218f",
+    # FP32 ViT, fused SM121a causal DFlash2 head, and MTP head;
+    # shared graph pools + bounded GraphCache + per-lane row-buffer slab + layer-shared GDN tiles + 129-slot multi-lane
+    # pools reset on joint drop + capture-guarded M<=64 decode workspaces (no bit change).
+    "qwen4_moe": "c30520533185f045193ad381e8ebe015d9581a7571c98fe215e4c675b0b1c0d1",
 }
 #: adapters the refactor may move once (the coordinator's OK, 2026-10-22): Flint's knobs leave the shared
 #: table and its kernels take the generic launch option

@@ -68,6 +68,7 @@ class Family:
     vision: Callable | None = None          # (path, cfg, device) -> (tower_of, config_of), the server's `ctx.vision`
                                             # hooks (config_of(path) None: no tower); None: text only
     weights_info: dict = field(default_factory=dict)   # format and KV cache words for /health
+    cost: Callable | None = None            # (serving) -> CostModel: the family's own prices; None: `Serving.cost`
 
 
 def check_caps(family: Family, rt, arch_side_slots: bool | None = None) -> None:
@@ -133,6 +134,8 @@ def build(family: Family, path: str, max_len: int, tok=None, mark=lambda stage: 
         finally:
             if gc is not None:
                 gc.drop()
+            # the check's joint lanes are nobody's: their slabs go with it (slot 0's lane stays, the server's own)
+            rt.release_lanes("joint")
         srv.restart()
     idx = getattr(loaded, "idx", None)
     info = {"pack": path, "load": timing, "device": device, "self_check": res,
@@ -336,16 +339,21 @@ if __name__ == "__main__":
 _CODE = (type, types.ModuleType, types.FunctionType, types.MethodType, types.BuiltinFunctionType)
 
 
-def weights_bytes(objs) -> int:
+def weights_bytes(objs, skip=(), device_type: str | None = None) -> int:
     """The bytes of every tensor `objs` hold (a tensor, a dict, a list or tuple, an object's attributes: a packed
-    weight, a bank, a loader's record), each storage once."""
-    seen_st, seen_obj, total = set(), set(), 0
+    weight, a bank, a loader's record), each storage once. `skip`: objects the walk never enters (an owner a head
+    points back to). `device_type`: only storages on that device (None: any). A paged tensor (engine/kvpool.py: an
+    address range, its pages the pool's) counts nothing."""
+    from engine import kvpool as _kvp
+    seen_st, seen_obj, total = set(), {id(o) for o in skip}, 0
     stack = [(objs, 0)]
     while stack:
         o, depth = stack.pop()
         if o is None or isinstance(o, (str, bytes, int, float, bool, torch.dtype, torch.device)):
             continue
         if torch.is_tensor(o):
+            if _kvp.paged(o) or (device_type is not None and o.device.type != device_type):
+                continue
             s = o.untyped_storage()
             k = (s.data_ptr(), o.device.type) if s.data_ptr() else ("id", id(s))
             if k not in seen_st:

@@ -302,6 +302,10 @@ if [ -z "${PYTORCH_CUDA_ALLOC_CONF:-}" ] && [ -n "${QSE_ENGINE_ALLOC_CONF:-}" ];
     export PYTORCH_CUDA_ALLOC_CONF="$QSE_ENGINE_ALLOC_CONF"
     ALLOC_FROM_PROFILE=1
 fi
+# glibc keeps a heap arena for each thread that allocated (up to 8 per core); the engine's ~90 threads held 9.2 GiB of
+# freed host memory in them that `malloc_trim` did not return. Four arenas bound that retention; an operator's own
+# MALLOC_ARENA_MAX wins
+export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-4}"
 setsid nohup "$PY" -u server/app.py \
     --host "$HOST" --port "$PORT" --served-model "$SERVED_MODEL" \
     --max-len "$MAX_LEN" --default-max-tokens "$DEFAULT_MAX_TOKENS" \

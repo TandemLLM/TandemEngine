@@ -114,6 +114,7 @@ def test_2_multi_desc_cache_pins_captured_descriptors_against_eviction():
 # ------------------------------------------------------------------ 3: JointServing SPD-223 whole-set drop
 def test_3_joint_serving_drops_whole_graph_set_at_cap_under_guard():
     from engine import capture_lock
+    from engine.methods.passes import graphs as G
     from engine.methods.serving.serving import JointServing
 
     events = []
@@ -125,17 +126,21 @@ def test_3_joint_serving_drops_whole_graph_set_at_cap_under_guard():
         def reset(self):
             events.append(("reset", self.idx))
 
-    class _FakeJGC:
+        def replay(self):
+            pass
+
+    class _FakeJGC(G.GraphCache):
         def __init__(self):
+            super().__init__(graph_set=None, warmups=0, max_graphs=64)
             self.graphs = {("k", i): _FakeGraph(i) for i in range(64)}
             self.dropped = 0
 
+        def _capture(self, fn, states):
+            return _FakeGraph("new")
+
         def drop(self):
             assert capture_lock.GUARD._is_owned(), "jgc.drop() must run under capture_lock.GUARD"
-            n = len(self.graphs)
-            for g in self.graphs.values():
-                g.reset()
-            self.graphs.clear()
+            n = super().drop()
             self.dropped += 1
             return n
 
@@ -159,6 +164,8 @@ def test_3_joint_serving_drops_whole_graph_set_at_cap_under_guard():
 
         def rows(self, parts, graphs=None):
             self.ran_with_graphs.append(graphs)
+            if graphs is not None:
+                graphs.run(G.key(self.plans["block"], parts, False), lambda: None, [p.state for p in parts])
 
         def _sync(self):
             pass
@@ -188,11 +195,11 @@ def test_3_joint_serving_drops_whole_graph_set_at_cap_under_guard():
     JointServing.forward_tree_multi([(s1, [1, 2], [-1, 0], 0), (s2, [3, 4], [-1, 0], 0)])
     assert len(rt._joint_gc.graphs) == 64 and rt._joint_gc.dropped == 0
 
-    # Round 2: triggers capture at cap (64 graphs) -> whole set dropped under GUARD + graphs_reset().
+    # Round 2: triggers capture at cap (64 graphs) -> whole set dropped in GraphCache.run under GUARD + graphs_reset().
     JointServing.forward_tree_multi([(s1, [1, 2], [-1, 0], 0), (s2, [3, 4], [-1, 0], 0)])
-    assert rt._joint_gc.dropped == 1, "expected whole-set jgc.drop()"
+    assert rt._joint_gc.dropped == 1 and rt._joint_gc.bound_drops == 1, "expected whole-set GraphCache bound drop"
     assert len(events) == 64, f"all 64 graphs must reset together, got {len(events)}"
-    assert len(rt._joint_gc.graphs) == 0
+    assert len(rt._joint_gc.graphs) == 1, "old 64 dropped and 1 new key captured"
     assert capture_lock.GEN["captures"] == gen0 + 1, "capture_lock.graphs_reset() must bump GEN['captures']"
     assert rt.ran_with_graphs[-1] is rt._joint_gc
 
