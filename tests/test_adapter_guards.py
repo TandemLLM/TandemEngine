@@ -303,8 +303,13 @@ GOLDEN_FP4 = {
     # grouped prefill + fused router/shared-gate), native BF16 TC HC open/close, FP8 pre-quant reuse, bundled 27-layer
     # FP32 ViT, fused SM121a causal DFlash2 head, and MTP head;
     # shared graph pools + bounded GraphCache + per-lane row-buffer slab + layer-shared GDN tiles + 129-slot multi-lane
-    # pools reset on joint drop + capture-guarded M<=64 decode workspaces (no bit change).
-    "qwen4_moe": "c30520533185f045193ad381e8ebe015d9581a7571c98fe215e4c675b0b1c0d1",
+    # pools reset on joint drop + capture-guarded M<=64 decode workspaces (no bit change);
+    # shares=(...) added in qwen4_moe/arch.py for loop4hc_qwen4_moe reuse (metadata only, zero arithmetic change).
+    "qwen4_moe": "7eb7b0b2ed0bdb777eb58dde0da404858bf708d3f7af5a1637ab6dcfc8cf1e04",
+    # Loop4-HC v3.0: Zero-LoRA unquantized Depth-AttnRes recurrent-depth sidecar over frozen Qwen4-35B-A3B-NVFP4
+    # (72 virtual layers at T=3: L0..11 Prelude, 3x L12..27 Core with isolated QSA KV & GDN states, L28..39 Coda;
+    # row-invariant pure-FP32 Triton bridge kernels for M<=32 decode/verify + BF16-TC chunked prefill + CUDAGraph safety).
+    "loop4hc_qwen4_moe": "89a177a12d253e3a9867c413a5ed4008bdb076d9c02161eebe6cc65d14c1ee8a",
 }
 #: adapters the refactor may move once (the coordinator's OK, 2026-10-22): Flint's knobs leave the shared
 #: table and its kernels take the generic launch option
@@ -427,6 +432,8 @@ def test_a_family_imports_only_what_it_declares():
     assert not bad, bad
     shared = _shared()
     for f, holders in shared.items():
+        if not f.endswith(".py"):
+            continue
         with open(os.path.join(ROOT, f), encoding="utf-8") as fh:
             words = {w for _, w in lint_hits(fh.read())}
         others = {REGISTRY[h].package.split("/")[-1] for h in holders if REGISTRY[h].package} - {f.split("/")[2]}

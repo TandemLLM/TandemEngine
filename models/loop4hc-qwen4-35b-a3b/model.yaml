@@ -1,0 +1,456 @@
+# Loop4-HC v3.0 Qwen4-35B-A3B in TandemEngine: setup guide registry entry (schema 1).
+schema: 1
+id: loop4hc-qwen4-35b-a3b
+name: Loop4-HC v3.0 Qwen4-35B-A3B
+family: Qwen4
+engine: loop4hc_qwen4_moe
+params: 35B physical (+17.41M / 34.82 MB zero-LoRA Depth-AttnRes sidecar), 3B active/pass via 3x middle loop
+recommended: false
+order: 15
+pitch: 'Zero-LoRA 3x recurrent-depth Loop4-HC v3.0 adapter over frozen Qwen4-35B-A3B (72 virtual layers at T=3: 54 GDN
+  + 18 QSA, 4-stream Hyper-Connections, L1 n-gram PLE, 262K context, 45 KiB/tok KV) with ModelOpt NVFP4 experts,
+  unquantized FP32 Depth-AttnRes bridges, and bundled 27-layer ViT.'
+architecture: '40 physical hybrid decoder layers unrolled to 72 virtual layers at T=3 (Prelude L0..11, 3 passes over Core
+  L12..27 with isolated per-pass GDN recurrent and QSA paged KV/indexer states, Coda L28..39); 17.41M unquantized FP32
+  Depth-AttnRes bridges (WorkspaceEntry between passes and 4 CrossPassMixers at QSA exits L15, L19, L23, L27) on the
+  4-stream [N, 4, 2048] Hyper-Connection residual stream with zero LoRA edits to base weights; 54 virtual GDN layers
+  and 18 virtual QSA layers (45 KiB/tok KV); 256 routed NVFP4 experts top-8 + 1 shared SwiGLU expert; bundled 27-layer
+  FP32 ViT; `<think>` reasoning with native effort levels and Qwen XML tool calling.'
+license: Apache-2.0 (see 0xBakeer/Loop4-HC-v3.0-Qwen4-35B-A3B and Qwen/Qwen4-35B-A3B on Hugging Face; TandemEngine is AGPL-3.0 or commercial).
+icon: null
+links:
+- label: Loop4-HC v3.0 Sidecar
+  url: https://huggingface.co/0xBakeer/Loop4-HC-v3.0-Qwen4-35B-A3B
+- label: Loop4-HC v3.0 NVFP4 Bundle
+  url: https://huggingface.co/0xBakeer/Loop4-HC-v3.0-Qwen4-35B-A3B-NVFP4
+- label: Base Model Card
+  url: https://huggingface.co/Qwen/Qwen4-35B-A3B
+devices:
+- id: dgx-spark
+  label: NVIDIA DGX Spark (128 GB unified memory)
+  total_gib: 121.63
+  reserved_gib: 10.0
+  note: The GPU and CPU share unified memory. MemTotal reads 121.6 GiB of 128 GB.
+assets:
+- id: qwen3.5-2b
+  label: Qwen3.5-2B (the narrator, and Wren)
+  path: ${HOME}/.qwen38-spark-engine/models/qwen3.5-2b/config.json
+  also: []
+  fetchable: true
+  protected: false
+  hf_repo: Qwen/Qwen3.5-2B
+  fetch:
+  - repo: Qwen/Qwen3.5-2B
+    files:
+    - '*.json'
+    - '*.safetensors'
+    - '*.jinja'
+    - merges.txt
+    - LICENSE
+    to: ${HOME}/.qwen38-spark-engine/models/qwen3.5-2b
+    gb: 4.57
+  source: Public on Hugging Face; downloaded for Wren when the narrator is on.
+- id: laya
+  label: Laya decision models
+  path: ${HOME}/.qwen38-spark-engine/deciders/laya/model.safetensors
+  also: []
+  fetchable: true
+  protected: false
+  hf_repo: convaiinnovations/laya
+  fetch:
+  - repo: convaiinnovations/laya
+    files:
+    - config.json
+    - rl_agent_config.json
+    - model.safetensors
+    - 'encoder/*'
+    - 'tokenizer/*'
+    - 'multilingual/*'
+    - 'typed-decisions/*'
+    to: ${HOME}/.qwen38-spark-engine/deciders/laya
+    gb: 2.35
+  source: Public on Hugging Face; downloads the three classifiers when Laya is on.
+profiles:
+- id: loop4hc-v30-qwen4-35b-a3b-nvfp4
+  label: NVFP4 + Loop4-HC v3.0 (T=3 FP32 Sidecar)
+  format: nvfp4
+  bpw: 4.5
+  disk_gb: 47.03
+  weights_gib: 42.90
+  drafters_gib: 0.0
+  hf_repo: 0xBakeer/Loop4-HC-v3.0-Qwen4-35B-A3B-NVFP4
+  hf_private: false
+  made_by: {kind: ours, name: 0xBakeer, github: 0xBakeer}
+  recommended: true
+  badges:
+  - recommended
+  quality:
+    kl_vs_bf16: null
+    top1_pct: null
+    ppl: null
+    date: '2026-12-05'
+    source: 'Unmodified RadixArk/Qwen4-35B-A3B-NVFP4 base weights paired with unquantized FP32 Loop4-HC v3.0 Depth-AttnRes sidecar (76 tensors, 17.41M params); bit-exact self_check across M=1..32 (35 cases, first difference None) on CUDA sm_121a.'
+  assets_required: []
+  note: 'Served at 262,144 tokens on DGX Spark GB10 across 8 lanes with GPU-resident FP8 PLE, FP32 ViT, SM121a CUDA/Triton kernels, and unquantized FP32 Loop4-HC T=3 bridges (52.67 GiB allocated at 8 lanes x 262K, leaving ~59 GiB free; 17.2 s cold load). Live plain-decode GB10 measurements (--drafter none): cold prefill 2,965 tok/s (2.9k), 2,882 tok/s (11.6k), 2,787 tok/s (46.1k); plain decode 30.4 tok/s; prefix cache 2.6x prefill speedup.'
+  hf_revision: d85b9ef133c51af8e35a3e2c9aa6b720a4cebb06
+  max_window: 262144
+measurements:
+  build: 0.20.0
+  date: '2026-12-05'
+  method: 'Not measured in the legacy full-suite parallel card matrix yet; live GB10 self_check, memory, and cold prefill/decode checks recorded in profile notes.'
+  source: not measured
+  rows: []
+memory:
+  parts:
+  - id: engine
+    label: Engine state, CUDA graphs, and Loop4-HC T=3 bridge buffers (slot 0)
+    gib: 4.99
+    kind: fixed
+    source: 'Measured on DGX Spark GB10 live 8-lane server at max_len=262,144 with kv_pool=on and vision=on (2026-12-05): 42.90 GiB weights (including 19.07 GiB GPU-resident FP8 PLE + 69.64 MB FP32 sidecar), 4.78 GiB FP32 vision tower, 4.99 GiB slot 0 engine/warmup/caches -> 52.67 GiB allocated at idle leaving ~59 GiB free.'
+  - id: allocator
+    label: Allocator reserve
+    gib: 1.5
+    kind: reserve
+    source: 'Reserved less allocated headroom on DGX Spark with expandable_segments:True.'
+  sources:
+  - 'Measured on DGX Spark GB10 at --max-len 262144 with kv_pool=on and --vision on (2026-12-05).'
+  per_window_parts:
+  - id: prefill_workspace
+    label: Prefill workspace (chunk activations, Loop4-HC lbuf, GDN WY scratch, and tiled QSA scoring)
+    bytes_per_token: 36864
+    max_gib: 5.0
+    kind: reserve
+    source: 'Chunk=4096 prefill workspace including 704 MiB Loop4-HC lbuf and transient bridge scratch.'
+components:
+- id: conductor
+  label: Chat (beta)
+  group: features
+  what: 'On: Chat tab with chatd and conductor session handling. Off (default): engine API and dashboard alone.'
+  default: false
+  required: false
+  memory_gib: 0.0
+  memory_max_gib: null
+  elastic: false
+  disk_gb: 0.1
+  depends_on: []
+  conflicts: []
+  knobs:
+    CONDUCTOR:
+      'on': 'on'
+      'off': raw
+    QSE_CONDUCTOR_CONFIG:
+      'on': ${HOME}/.qwen38-spark-engine/conductor
+      'off': 'off'
+    QSE_MODE:
+      'on': chat
+      'off': engine
+  assets: []
+  docs: docs/server.md
+  note: Off by default.
+- id: narrator
+  label: Narrator
+  group: roles
+  what: Small model that summarizes model thinking status in chat mode.
+  default: false
+  required: false
+  memory_gib: 3.6
+  memory_max_gib: null
+  elastic: true
+  disk_gb: 4.3
+  depends_on:
+  - conductor
+  conflicts: []
+  knobs:
+    QWEN38_NARRATOR_MODEL:
+      'on': qwen3.5-2b
+      'off': ''
+    QWEN38_NARRATOR_DIR:
+      'on': ${HOME}/.qwen38-spark-engine/models/qwen3.5-2b
+      'off': ''
+  assets:
+  - qwen3.5-2b
+  docs: docs/server.md
+  note: Qwen3.5-2B, 3.60 GiB in live memory split.
+- id: laya
+  label: Laya decision models
+  group: roles
+  what: Three tiny classifiers answering conductor routing questions.
+  default: false
+  with_parent: true
+  required: false
+  memory_gib: 1.6
+  memory_max_gib: null
+  elastic: false
+  disk_gb: 2.3
+  depends_on:
+  - conductor
+  conflicts: []
+  knobs:
+    QWEN38_DECIDER_MODELS:
+      'on': laya-english,laya-multilingual,laya-typed-decisions
+      'off': ''
+  assets:
+  - laya
+  docs: docs/server.md
+  note: Falls back to profile default effort when off.
+- id: vision
+  label: Vision
+  group: features
+  what: Lets the model read images sent in messages.
+  default: true
+  required: false
+  memory_gib: 4.78
+  memory_max_gib: 5.28
+  elastic: false
+  disk_gb: 0.0
+  depends_on: []
+  conflicts: []
+  knobs:
+    VISION:
+      'on': 'on'
+      'off': 'off'
+  assets: []
+  docs: docs/server.md
+  note: Bundled 27-layer ViT run in FP32 with TF32 off (4.78 GiB on GPU) + encoded image cache (--image-cache-mb 512).
+- id: prompt_cache
+  label: Conversation cache
+  group: caches
+  what: Keeps conversation state prefixes so multi-turn chats resume without re-prefilling.
+  default: true
+  required: false
+  memory_gib: 0.0
+  memory_max_gib: 2.5
+  elastic: true
+  disk_gb: 0.0
+  depends_on: []
+  conflicts: []
+  knobs:
+    RESIDENT_GB:
+      'on': '2.5'
+      'off': '0'
+  assets: []
+  docs: docs/caches.md
+  note: Resident prefix anchors.
+- id: state_store
+  label: State store
+  group: caches
+  what: Saves model states after short chats for instant reuse.
+  default: true
+  required: false
+  memory_gib: 0.0
+  memory_max_gib: 2.0
+  elastic: true
+  disk_gb: 0.0
+  depends_on: []
+  conflicts: []
+  knobs:
+    CACHE_GB:
+      'on': '2'
+      'off': '0'
+  assets: []
+  docs: docs/caches.md
+  note: null
+- id: response_cache
+  label: Response cache
+  group: caches
+  what: Answers identical greedy requests directly from memory.
+  default: false
+  required: false
+  memory_gib: 0.25
+  memory_max_gib: null
+  elastic: false
+  disk_gb: 0.0
+  depends_on: []
+  conflicts: []
+  knobs:
+    RESPONSE_CACHE:
+      'on': 'on'
+      'off': 'off'
+  assets: []
+  docs: docs/caches.md
+  note: Off on reference serving profiles.
+- id: disk_tier
+  label: Disk cache
+  group: disk
+  what: Keeps prompt starts on NVMe SSD so returning sessions resume quickly.
+  default: true
+  required: false
+  memory_gib: 0.0
+  memory_max_gib: null
+  elastic: false
+  disk_gb: 16.0
+  depends_on: []
+  conflicts: []
+  knobs:
+    QSE_DISK_CACHE:
+      'on': null
+      'off': 'off'
+  assets: []
+  docs: docs/caches.md
+  note: Scoped per profile; stale fingerprints are swept automatically.
+- id: nvme_spill
+  label: Session spill
+  group: disk
+  what: Spills paused conversations to SSD instead of dropping them.
+  default: true
+  required: false
+  memory_gib: 0.0
+  memory_max_gib: null
+  elastic: false
+  disk_gb: 64.0
+  depends_on:
+  - disk_tier
+  conflicts: []
+  knobs:
+    SESSION_SPILL:
+      'on': 'on'
+      'off': 'off'
+  assets: []
+  docs: docs/caches.md
+  note: Compressed up to SESSION_SPILL_GB inside disk cache folder.
+parallelism:
+  slots:
+    min: 1
+    max: 8
+    default: 8
+  window:
+    min: 8192
+    max: 262144
+    default: 262144
+    step: 4096
+  kv_pool:
+    default: true
+  floor_gb:
+    min: 10
+    max: 40
+    default: 15
+  kv_hard_floor_gb: 10
+  kv_bytes_per_token: 46080
+  typical_fill_tokens: 32768
+  side_slot_const_gib: 1.57
+  knobs:
+    slots: QSE_PARALLEL
+    window: MAX_LEN
+    side_window: QSE_SIDE_MAX_LEN
+    kv_pool: QSE_KV_POOL
+    floor_gb: QSE_PARALLEL_FLOOR_GB
+  fixed: {}
+methods:
+- id: reasoning_effort
+  label: Thinking effort
+  what: Controls default reasoning effort level when the client omits one.
+  type: enum
+  options:
+  - value: low
+    label: low (short reasoning budget)
+  - value: medium
+    label: medium (normal reasoning budget)
+  - value: high
+    label: high (deep reasoning budget)
+  - value: xhigh
+    label: xhigh (unbounded reasoning)
+  - value: 'off'
+    label: 'off'
+  default: medium
+  recommended: medium
+  knob: REASONING_EFFORT
+  docs: docs/server.md
+- id: default_max_tokens
+  label: Default answer length
+  what: Default max_tokens when a client does not specify one.
+  type: int
+  min: 1024
+  max: 262144
+  default: 32768
+  recommended: 32768
+  knob: DEFAULT_MAX_TOKENS
+  docs: docs/server.md
+- id: request_timeout
+  label: Request time limit
+  what: Maximum seconds per request.
+  type: int
+  min: 60
+  max: 14400
+  default: 3600
+  recommended: 3600
+  knob: REQUEST_TIMEOUT
+  docs: docs/server.md
+- id: max_queue
+  label: Queue length
+  what: Maximum queued requests waiting for a free slot.
+  type: int
+  min: 1
+  max: 64
+  default: 8
+  recommended: 8
+  knob: MAX_QUEUE
+  docs: docs/server.md
+- id: queue_timeout
+  label: Queue wait
+  what: Maximum seconds a request waits in the queue.
+  type: int
+  min: 10
+  max: 3600
+  default: 240
+  recommended: 240
+  knob: QUEUE_TIMEOUT
+  docs: docs/server.md
+advanced:
+- id: port
+  label: Port
+  what: The port the API and dashboard listen on.
+  type: int
+  min: 1024
+  max: 65535
+  default: 8000
+  recommended: 8000
+  knob: PORT
+  docs: docs/operations.md
+- id: host
+  label: Listen on
+  what: Bind to all interfaces or loopback only.
+  type: enum
+  options:
+  - value: 0.0.0.0
+    label: the whole network
+  - value: 127.0.0.1
+    label: this machine only
+  default: 0.0.0.0
+  recommended: 0.0.0.0
+  knob: HOST
+  docs: docs/operations.md
+- id: served_model
+  label: Raw engine name
+  what: Model name advertised by the raw engine endpoint.
+  type: string
+  pattern: ^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$
+  default: qwen38-spark-engine
+  recommended: qwen38-spark-engine
+  knob: SERVED_MODEL
+  docs: docs/server.md
+- id: dashboard_login
+  label: Dashboard login
+  what: Require admin password for the dashboard when set.
+  type: enum
+  options:
+  - value: 'off'
+    label: 'off'
+  - value: 'on'
+    label: 'on'
+  default: 'off'
+  recommended: 'off'
+  knob: QSE_DASHBOARD_LOGIN
+  docs: docs/server.md
+- id: admin_password
+  label: Admin password
+  what: Keep or generate an admin password in secrets.env.
+  type: enum
+  options:
+  - value: keep
+    label: keep as it is
+  - value: generate
+    label: generate one
+  default: keep
+  recommended: keep
+  knob: null
+  docs: docs/operations.md
