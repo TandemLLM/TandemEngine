@@ -14,4 +14,15 @@ ARCH = register(Arch(
     serve="engine.models.qwen4_moe.describe:serve",
     manifest="engine.models.qwen4_moe.describe:manifest",
     spec=SERVE_SPEC,
+    shares=(
+        "engine/models/qwen4_moe/config.py",
+        "engine/models/qwen4_moe/csrc/kernels/qwen4_sm121.cu",
+        "engine/models/qwen4_moe/describe.py",
+        "engine/models/qwen4_moe/kernels.py",
+        "engine/models/qwen4_moe/knobs.py",
+        "engine/models/qwen4_moe/names.py",
+        "engine/models/qwen4_moe/ple.py",
+        "engine/models/qwen4_moe/spec.py",
+        "engine/models/qwen4_moe/tokenizer.py",
+    ),
 ))
