@@ -90,7 +90,18 @@ class Model:
         return [op.state(cap) for op in self.ops()]
 
     def scratch(self, cap: int) -> list:
-        return [x for d in self.state_decls(cap) for x in d.scratch]
+        """The ops' scratch (name, shape, dtype), each name once in the order first declared: ops that declare one
+        name share that buffer (an intra-call scratch of one shape, a layer's after another's). One name declared
+        with two shapes or dtypes is refused."""
+        out: dict = {}
+        for d in self.state_decls(cap):
+            for name, shape, dt in d.scratch:
+                have = out.get(name)
+                if have is None:
+                    out[name] = (name, tuple(shape), dt)
+                elif have[1:] != (tuple(shape), dt):
+                    raise ValueError(f"the scratch {name!r} is declared as {have[1:]} and as {(tuple(shape), dt)}")
+        return list(out.values())
 
     def rows_for(self, regime: str) -> int:
         return {"row": 1, "block": self.block_rows,

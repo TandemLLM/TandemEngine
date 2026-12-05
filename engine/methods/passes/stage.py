@@ -19,6 +19,15 @@ built from the union of the ops' columns into one pinned buffer copied to the de
                                                          rows, SLOTS the saved slots, at least one tile; the bytes
                                                          `row_buffers` allocates for them (a lane's constant)
     fit_slots(rb, scratch, slots)                        the buffers' SLOTS entries grown to a walk that saves more
+    lane_backing(R, device, ...) -> dict                 a lane's one slab at its widest width R: the outputs and
+                                                         every scratch entry whose rows lead (or that has none)
+    lane_view(cols, M, device, backing, scratch) -> dict an M-row call's buffers over its lane's slab: the outputs
+                                                         and those scratch entries its first M rows (contiguous
+                                                         views), a scratch entry whose rows do not lead its own; the
+                                                         control image its own
+    grow_backing(backing, scratch, slots) -> bool        the slab's SLOTS entries grown to `slots` tiles
+    lane_bytes(cols, R, vocab, hidden, dtype, scratch, slots)
+                                                         the bytes a lane's slab and its views at every width hold
     stage(rb, cols, w)                                   the walk's columns into the host image, then one copy
     chunk_buffers(cols, M, device) -> dict               a chunk's control image on the host and the device only
 
@@ -217,6 +226,106 @@ def row_buffers(cols: list[Column], M: int, device, vocab: int, hidden: int, dty
                         for name, shape, dt in scratch},
             "slots": max(1, int(slots)),
             "attn": {}}
+
+
+def rows_lead(shape) -> bool:
+    """A scratch entry a lane's slab holds for every width: ROWS its first axis and nowhere else (a width's rows are
+    the slab's first rows, one contiguous view), or no ROWS at all (the slab's tensor whole)."""
+    from engine.methods.ops.base import ROWS
+    shape = tuple(shape)
+    return ROWS not in shape or (shape[0] == ROWS and ROWS not in shape[1:])
+
+
+def lane_backing(R: int, device, vocab: int, hidden: int, dtype, scratch=(), slots: int = 0) -> dict:
+    """A lane's slab: its outputs at its widest width `R` and the scratch entries `rows_lead` takes, SLOTS `slots`
+    tiles (at least one). A lane runs one width at a time (a block's commit lands before its next pass), so every
+    width's buffers are views of it: one slab a lane, not one a width."""
+    dev = torch.device(device)
+    pin = dev.type == "cuda"
+    return {"M": int(R),
+            "logits": torch.zeros(R, vocab, dtype=torch.float32, device=dev),
+            "next": torch.zeros(R, dtype=torch.long, device=dev),
+            "next_h": torch.zeros(R, dtype=torch.long, pin_memory=pin),
+            "hidden": torch.zeros(R, hidden, dtype=dtype, device=dev),
+            "scratch": {name: torch.zeros(*scratch_shape(shape, R, slots), dtype=dt, device=dev)
+                        for name, shape, dt in scratch if rows_lead(shape)},
+            "slots": max(1, int(slots))}
+
+
+def _lane_entry(backing: dict, name: str, shape, M: int):
+    from engine.methods.ops.base import ROWS
+    t = backing["scratch"][name]
+    return t[:M] if ROWS in tuple(shape) else t
+
+
+def lane_view(cols: list[Column], M: int, device, backing: dict, scratch=()) -> dict:
+    """An M-row call's buffers over its lane's slab (`lane_backing`): the outputs' first M rows, the scratch entries
+    the slab holds as its first M rows (ROWS) or whole (no ROWS), each exactly the shape `row_buffers` gives an M-row
+    call; a scratch entry whose rows do not lead its own tensor; its own control image and workspaces. A one-row
+    call (a decode step) keeps outputs of its own (one row each): a plain step's logits, picks and final rows never
+    alias a block's, whichever ran last."""
+    dev = torch.device(device)
+    if M > backing["M"]:
+        raise ValueError(f"a call of {M} rows over a lane's slab of {backing['M']}")
+    sc = {}
+    for name, shape, dt in scratch:
+        if name in backing["scratch"]:
+            sc[name] = _lane_entry(backing, name, shape, M)
+        else:
+            sc[name] = torch.zeros(*scratch_shape(shape, M, backing["slots"]), dtype=dt, device=dev)
+    if M == 1:
+        pin = dev.type == "cuda"
+        out = {"logits": torch.zeros_like(backing["logits"][:1]), "next": torch.zeros_like(backing["next"][:1]),
+               "next_h": torch.zeros(1, dtype=torch.long, pin_memory=pin),
+               "hidden": torch.zeros_like(backing["hidden"][:1])}
+    else:
+        out = {k: backing[k][:M] for k in ("logits", "next", "next_h", "hidden")}
+    return {**_control(cols, M, dev), **out, "scratch": sc, "slots": backing["slots"], "attn": {}}
+
+
+def grow_backing(backing: dict, scratch, slots: int) -> bool:
+    """The slab's SLOTS entries grown to `slots` tiles when they hold fewer, never shrunk (new tensors: the caller
+    rebinds every view of the lane). True when they grew."""
+    if slots <= backing["slots"]:
+        return False
+    from engine.methods.ops.base import SLOTS
+    dev = backing["logits"].device
+    for name, shape, dt in scratch:
+        if SLOTS in tuple(shape) and name in backing["scratch"]:
+            backing["scratch"][name] = torch.zeros(*scratch_shape(shape, backing["M"], slots), dtype=dt, device=dev)
+    backing["slots"] = int(slots)
+    return True
+
+
+def refit_view(rb: dict, backing: dict, scratch) -> None:
+    """A lane's view rebound to its slab after `grow_backing`: its SLOTS entries the slab's (or its own, grown)."""
+    from engine.methods.ops.base import SLOTS
+    dev = backing["logits"].device
+    for name, shape, dt in scratch:
+        if SLOTS not in tuple(shape):
+            continue
+        if name in backing["scratch"]:
+            rb["scratch"][name] = _lane_entry(backing, name, shape, rb["M"])
+        else:
+            rb["scratch"][name] = torch.zeros(*scratch_shape(shape, rb["M"], backing["slots"]), dtype=dt, device=dev)
+    rb["slots"] = backing["slots"]
+
+
+def _control_bytes(cols: list[Column], M: int) -> int:
+    n64 = sum(M * c.width for c in cols if c.dtype == INT64)
+    n32 = sum(M * c.width for c in cols if c.dtype == INT32)
+    n32 += n32 % 2
+    return 2 * (8 * n64 + 4 * n32)
+
+
+def lane_bytes(cols: list[Column], R: int, vocab: int, hidden: int, dtype, scratch=(), slots: int = 0) -> int:
+    """The bytes a lane's buffers hold once it has run every width 1 .. R: its slab (`lane_backing`) once, the decode
+    step's own one-row outputs, and each width's control image and the scratch entries whose rows do not lead."""
+    h = torch.empty(0, dtype=dtype).element_size()
+    lead = [x for x in scratch if rows_lead(x[1])]
+    rest = [x for x in scratch if not rows_lead(x[1])]
+    return ((R + 1) * (vocab * 4 + 16 + hidden * h) + scratch_bytes(lead, R, slots)
+            + sum(_control_bytes(cols, M) + scratch_bytes(rest, M, slots) for M in range(1, R + 1)))
 
 
 def fit_slots(rb: dict, scratch, slots: int) -> bool:

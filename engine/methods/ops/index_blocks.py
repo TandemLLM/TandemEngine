@@ -140,9 +140,9 @@ class IndexBlocks(Op):
                 return d["sel"]
             own = part.rb[("own", self.layer)]["own"]
             M = x.shape[0]
-            sc = part.rb.setdefault(("sc", cls), None)
-            if sc is None:
-                sc = part.rb[("sc", cls)] = torch.empty(M, cls, dtype=torch.float32, device=x.device)
+            # the scores are the call's own scratch: made a call (a graph's own, in its pool), never kept on the row
+            # buffers a class at a time
+            sc = torch.empty(M, cls, dtype=torch.float32, device=x.device)
             SK.qsa_scores(d["iq"], st[f"pool.{self.layer}"], own.view(M, SK.OWN, -1), d["qctl"], cls, out=sc)
             SK.qsa_select(sc, d["tail"], d["sel"])
             return d["sel"]

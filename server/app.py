@@ -35,6 +35,7 @@ import subprocess
 import sys
 import threading
 import time
+_REAL_SLEEP = time.sleep
 import types
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -2043,7 +2044,18 @@ def _side_view_keep(slot, served: list | None, view: list | None) -> bool:
 def _par_end(pool, side, cid) -> None:
     """A request's end on its slot: its bytes out of the admission and its workspace out of the memory
     policy's prefills in flight (SRV-775: a request that passed the gate and never prefilled too), its slot
-    out of the barrier, the turn and the side slot given back."""
+    out of the barrier, the turn and the side slot given back. Then the graphs' cap (`_graphs_cap_now`): a
+    server that never idles keeps it too."""
+    try:
+        _par_end_slot(pool, side, cid)
+    finally:
+        try:
+            _graphs_cap_now()
+        except Exception:                                          # noqa: BLE001
+            logbuf.print_exc()
+
+
+def _par_end_slot(pool, side, cid) -> None:
     if pool.admission is not None:
         pool.admission.release(cid)
     mem = dict.get(STATE, "mem")
@@ -6276,6 +6288,10 @@ def graphs_once() -> str:
     window and again before each capture in it (a request's own class still captures at its first use)."""
     if STATE.get("draining"):
         return "off"
+    # SRV-795: over the cap, idle slots' graph sets go, the least recently used first. Before anything that returns
+    # early: a family without idle captures, and a server that never idles (a request always waiting or running),
+    # keep the cap too (2026-12: one that never idled grew its graphs' pools to 11 GiB past an 8 GiB cap)
+    _graphs_cap_now()
     pool = STATE.get("pool")
     engines = [(0, STATE.get("engine"), STATE.get("drafter"))] + (
         [(s.index, s.values.get("engine"), s.values.get("drafter")) for s in pool.side()]
@@ -6288,9 +6304,6 @@ def graphs_once() -> str:
             return "busy"
     if time.monotonic() - float(STATE.get("last_end_mono") or 0.0) < GRAPHS_IDLE_S:
         return "recent"
-    # SRV-795: over the cap, idle slots' graph sets go, the least recently used first
-    if _graphs_over_cap() > 0:
-        _graphs_cap()
     # a length where the drafter takes the plain step anyway (260,800 tokens) captures nothing
     engines = [(i, e, d) for i, e, d in engines
                if getattr(d, "wants_graphs", None) is None or d.wants_graphs(int(e.kv.length))]
@@ -7298,10 +7311,17 @@ def _kv_give_back_own() -> int:
     slot = slots_mod.current()
     if res is not None:
         rows, why, t0 = int(res.valid), None, time.perf_counter()
+        info = None
         try:
             if getattr(res, "_stash", None) is not None:
                 res.settle_guest(eng)
-            info, why = _write_rows(res, eng, STATE.get("drafter"), "kv_pool")
+            sp = getattr(res, "spiller", None)
+            cur = sp.current(res) if sp is not None else None
+            if cur is not None:
+                eid = cur["eid"] if isinstance(cur, dict) else cur.eid
+                info, why = {"eid": eid}, "current"
+            else:
+                info, why = _write_rows(res, eng, STATE.get("drafter"), "kv_pool")
         except Exception:                                          # noqa: BLE001
             logbuf.print_exc()
             info = None
@@ -7383,17 +7403,78 @@ def _kv_reclaim_graphs(want: int, owner) -> int:
 #: SRV-795: the graph sets dropped so far (`_drop_slot_graphs`), for /health's memory.graphs
 GRAPH_DROPS: dict = {"drops": 0, "graphs": 0, "bytes": 0, "by_why": {}, "last": None}
 
+#: the holder index of the runtime's joint graph cache (`_JointGraphs`) among the slots' (`_graph_holders`)
+JOINT = "joint"
+
+
+class _JointGraphs:
+    """The runtime's joint graph cache (`<engine>.fn._joint_gc`: one `GraphCache` over a `GraphSet` that every slot's
+    joint round replays) as a graph holder beside the slots' engines: `graph_set`, `graph_count`, `graph_pools`,
+    `drop_graphs`. No slot owns it, so no slot's drop resets it: only `_drop_slot_graphs` does, while no round can
+    replay it (the GPU turn held, no round runner task alive, no slot in a phase), and the cache's own bound."""
+
+    def __init__(self, gc):
+        self.gc = gc
+        self.graph_set = gc.graph_set
+
+    def graph_count(self) -> int:
+        return len(getattr(self.gc, "graphs", None) or ())
+
+    def graph_pools(self) -> set:
+        out = set()
+        for g in list((getattr(self.gc, "graphs", None) or {}).values()):
+            try:
+                out.add(tuple(g.pool()))
+            except (RuntimeError, AttributeError, TypeError):
+                pass
+        return out
+
+    def drop_graphs(self) -> int:
+        return int(self.gc.drop() or 0)                 # the cache's own `on_drop` hooks run inside
+
+
+def _joint_holder(pool=None):
+    """The runtime's joint graph cache as a holder (`_JointGraphs`), None without one: read off slot 0's engine, else
+    the first side slot's (the lanes share one runtime, `fn`)."""
+    engines = [dict.get(STATE, "engine")]
+    side_fn = getattr(pool, "side", None)
+    if callable(side_fn):
+        engines += [(s.values or {}).get("engine") for s in side_fn()]
+    for e in engines:
+        gc = getattr(getattr(e, "fn", None), "_joint_gc", None)
+        if gc is not None and getattr(gc, "graph_set", None) is not None and callable(getattr(gc, "drop", None)):
+            return _JointGraphs(gc)
+    return None
+
+
+def _joint_busy() -> bool:
+    """A round may still replay the joint graphs: the round runner holds a task not done, or a slot is in a phase (a
+    slot's own round, a prefill, a decode)."""
+    rr = _round_runner.RUNNER
+    if rr is not None and any(not t.done for t in list(rr.tasks)):
+        return True
+    pool = dict.get(STATE, "pool")
+    slots_ = getattr(pool, "slots", None)
+    return slots_ is not None and any(getattr(s, "phase", "") for s in list(slots_))
+
 
 def _graph_holders(owner=None) -> list:
     """SRV-795: [(slot index, its pool `Slot` or None, the slot's lock, its engine)] of every slot whose engine keeps
-    a graph set (`graph_set`, `drop_graphs`), but `owner`'s ("slotN"); slot 0's lock is the engine lock's own."""
+    a graph set (`graph_set`, `drop_graphs`), but `owner`'s ("slotN"); slot 0's lock is the engine lock's own. The
+    runtime's joint graph cache is one more, (`JOINT`, None, None, `_JointGraphs`): no slot owns it, so it is never
+    the asker's own."""
     pool = dict.get(STATE, "pool")
+    slots_ = getattr(pool, "slots", None)
+    side_fn = getattr(pool, "side", None)
     out = []
     if owner != "slot0":
-        out.append((0, pool.slots[0] if pool is not None else None, LOCK._lk, dict.get(STATE, "engine")))
-    for s in pool.side() if pool is not None else ():
+        out.append((0, slots_[0] if slots_ else None, LOCK._lk, dict.get(STATE, "engine")))
+    for s in (side_fn() if callable(side_fn) else ()):
         if f"slot{s.index}" != owner:
             out.append((s.index, s, s.lock, (s.values or {}).get("engine")))
+    j = _joint_holder(pool)
+    if j is not None:
+        out.append((JOINT, None, None, j))
     return [h for h in out
             if getattr(h[3], "graph_set", None) is not None and callable(getattr(h[3], "drop_graphs", None))]
 
@@ -7407,7 +7488,9 @@ def _graphs_lru(owner=None) -> list:
 def _slot_in_use(slot, eng) -> bool:
     """SRV-795: a request still works on the slot past its lock: it is in a phase (prefill, decode, the round
     runner's), or the round runner holds a task over its engine (`_runner_decode`'s request may give the slot back
-    before the runner sees its task cancelled)."""
+    before the runner sees its task cancelled). The joint graphs: any round that may replay them (`_joint_busy`)."""
+    if isinstance(eng, _JointGraphs):
+        return _joint_busy()
     if slot is not None and slot.phase:
         return True
     rr = _round_runner.RUNNER
@@ -7422,21 +7505,65 @@ def _pools_bytes(pids: set) -> int:
                if tuple(seg.get("segment_pool_id") or (0, 0)) in pids)
 
 
-def _drop_slot_graphs(idx: int, slot, lk, eng, why: str) -> int | None:
+#: the GPU turn this thread holds as its own slot's (`_par_admit`'s reclaim, `_turn_mine`), else None: a drop that
+#: needs the turn (slot 0's, the joint graphs') runs under it instead of asking for it (`try_acquire` never succeeds
+#: while this very thread is the turn's owner)
+_TURN = threading.local()
+
+
+@contextlib.contextmanager
+def _turn_mine(pool, i: int):
+    """While inside, `_drop_slot_graphs` on this thread counts the GPU turn as held when `pool.turn` is held as `i`:
+    a request's own thread in its admission holds its slot's turn, and no round runs while it does."""
+    was = getattr(_TURN, "who", None)
+    _TURN.who = i if (pool is not None and getattr(pool, "turn", None) is not None and pool.turn.held_by(i)) else None
+    try:
+        yield
+    finally:
+        _TURN.who = was
+
+
+def _reset_graphs(idx, eng, why: str) -> int:
+    """The graph set of holder `idx` reset (`eng.drop_graphs`) and its pools given back; the caller holds what makes
+    it safe (the set's lock, `capture_lock.GUARD`, the slot idle). Counted after the allocator's `empty`
+    (`capture_lock.graphs_reset`), so the policy's next walk sees the pools gone. Returns the bytes back; one line."""
+    pids = eng.graph_pools()
+    before = _pools_bytes(pids)
+    n = int(eng.drop_graphs() or 0)
+    mem = dict.get(STATE, "mem")
+    if mem is not None:
+        mem.empty("graphs")
+    elif torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    capture_lock.graphs_reset()
+    got = max(0, before - _pools_bytes(pids))
+    GRAPH_DROPS["drops"] += 1
+    GRAPH_DROPS["graphs"] += n
+    GRAPH_DROPS["bytes"] += got
+    GRAPH_DROPS["by_why"][why] = GRAPH_DROPS["by_why"].get(why, 0) + 1
+    GRAPH_DROPS["last"] = {"slot": idx, "graphs": n, "bytes": got, "why": why, "ts": round(time.time(), 3)}
+    name = "the joint graphs" if idx == JOINT else f"slot{idx}"
+    print(f"[graphs] dropped {name}: {n} graphs, {_gib(got)} GiB back (why={why})", flush=True)
+    return got
+
+
+def _drop_slot_graphs(idx, slot, lk, eng, why: str) -> int | None:
     """SRV-795: slot `idx`'s graph set dropped (`eng.drop_graphs`) and its pools given back, without waiting for
-    anything: only while its slot is idle (`lk`; slot 0 also the GPU turn) and no request still works on it
-    (`_slot_in_use`), no idle capture step holds its set and no capture runs (`capture_lock.GUARD`). The reset is
-    counted after the allocator's `empty` (`capture_lock.graphs_reset`), so the policy's next walk sees the pools
-    gone. Returns the bytes the set's own pools gave back, None when skipped; one log line."""
+    anything: only while its slot is idle (`lk`; slot 0 and the joint graphs also the GPU turn) and no request still
+    works on it (`_slot_in_use`; the joint graphs: no round that may replay them), no idle capture step holds its set
+    and no capture runs (`capture_lock.GUARD`). The GPU turn this thread holds as its own slot's (`_turn_mine`) counts
+    as taken. Returns the bytes the set's own pools gave back, None when skipped; one log line (`_reset_graphs`)."""
     if _slot_in_use(slot, eng) or (lk is not None and not lk.acquire(blocking=False)):
         return None
-    turn = LOCK.turn if idx == 0 else None
+    turn = LOCK.turn if idx in (0, JOINT) else None
     took = False
     try:
         if turn is not None:
-            took = turn.try_acquire(0)
-            if not took:
-                return None
+            mine = getattr(_TURN, "who", None)
+            if mine is None or not turn.held_by(mine):
+                took = turn.try_acquire(0)
+                if not took:
+                    return None
         gs = eng.graph_set
         if _slot_in_use(slot, eng) or not gs.lock.acquire(blocking=False):
             return None
@@ -7444,16 +7571,7 @@ def _drop_slot_graphs(idx: int, slot, lk, eng, why: str) -> int | None:
             if not capture_lock.GUARD.acquire(blocking=False):
                 return None
             try:
-                pids = eng.graph_pools()
-                before = _pools_bytes(pids)
-                n = int(eng.drop_graphs() or 0)
-                mem = dict.get(STATE, "mem")
-                if mem is not None:
-                    mem.empty("graphs")
-                elif torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-                capture_lock.graphs_reset()
-                got = max(0, before - _pools_bytes(pids))
+                got = _reset_graphs(idx, eng, why)
             finally:
                 capture_lock.GUARD.release()
         finally:
@@ -7463,12 +7581,39 @@ def _drop_slot_graphs(idx: int, slot, lk, eng, why: str) -> int | None:
             turn.release(0)
         if lk is not None:
             lk.release()
-    GRAPH_DROPS["drops"] += 1
-    GRAPH_DROPS["graphs"] += n
-    GRAPH_DROPS["bytes"] += got
-    GRAPH_DROPS["by_why"][why] = GRAPH_DROPS["by_why"].get(why, 0) + 1
-    GRAPH_DROPS["last"] = {"slot": idx, "graphs": n, "bytes": got, "why": why, "ts": round(time.time(), 3)}
-    print(f"[graphs] dropped slot{idx}: {n} graphs, {_gib(got)} GiB back (why={why})", flush=True)
+    return got
+
+
+def _drop_own_graphs(why: str) -> int:
+    """The calling request's OWN slot's graph set dropped, from its own thread while it waits for memory: it holds its
+    slot's lock (the engine lock on slot 0) and the GPU turn already, so neither is asked again (a non-reentrant
+    lock would refuse it, and another slot's reclaim never takes a held slot's set). Only while no work runs on the
+    slot (`_slot_in_use`), no idle capture step holds the set and no capture runs (`capture_lock.GUARD`), each asked
+    without waiting. Never the joint graphs (no slot's own). Returns the bytes back; 0 when nothing was dropped."""
+    eng = STATE.get("engine")
+    gs = getattr(eng, "graph_set", None)
+    if gs is None or not callable(getattr(eng, "drop_graphs", None)):
+        return 0
+    count = getattr(eng, "graph_count", None)
+    if not gs.holding and not (callable(count) and count()):
+        return 0
+    slot = slots_mod.current()
+    pool = dict.get(STATE, "pool")
+    idx = slot.index if slot is not None else 0
+    slots_ = getattr(pool, "slots", None)
+    me = slot if slot is not None else (slots_[0] if slots_ else None)
+    if _slot_in_use(me, eng) or not gs.lock.acquire(blocking=False):
+        return 0
+    try:
+        if not capture_lock.GUARD.acquire(blocking=False):
+            return 0
+        try:
+            got = _reset_graphs(idx, eng, why)
+        finally:
+            capture_lock.GUARD.release()
+    finally:
+        gs.lock.release()
+    _trim_host("own_graphs")
     return got
 
 
@@ -7553,6 +7698,15 @@ def _graphs_cap() -> int:
     return got
 
 
+def _graphs_cap_now() -> int:
+    """SRV-795: `_graphs_cap` when the graphs' pools' growth is over the cap (`_graphs_over_cap`), at every look of
+    the idle loop (busy or not) and at every request's end (`_par_end`), so the cap holds under continuous load and
+    on every family, not only in an idle window of one with idle captures. Returns the bytes back."""
+    if _graphs_over_cap() > 0:
+        return _graphs_cap()
+    return 0
+
+
 def _graphs_capped() -> bool:
     """SRV-795: would the next capture take the graphs' pools over the cap? An idle window captures nothing past
     it; "[graphs] idle captures paused" is said once until they are back under."""
@@ -7621,6 +7775,17 @@ def _trim_host(why: str) -> None:
     _TRIM["ms"] += ms
     print(f"[memory] malloc_trim after the {why} reclaim: RSS {_gib(before)} -> {_gib(after)} GiB "
           f"({ms:.0f} ms)", flush=True)
+
+
+def _short_of(d: dict | None) -> int:
+    """Bytes the admission's shorter check (`Admission.binding`) is under its floor; 0 when it passes or reads
+    nothing."""
+    if not d:
+        return 0
+    after, floor = slots_mod.Admission.binding(d)
+    if after is None or floor is None:
+        return 0
+    return max(0, int(floor) - int(after))
 
 
 def _kv_reclaim_idle(d: dict, owner) -> int:
@@ -9757,6 +9922,7 @@ class Handler(BaseHTTPRequestHandler):
                             held, at = max(0, n - fwd_r), "rows"
                 if held > int(start):
                     start, kind = held, at
+            res_start = int(start)
             if not full and not cold and res_ is not None and int(start) < n - 1:
                 # a conversation the pool's reclaim wrote to the NVMe is read back in place before its prefill
                 # (`_spill_restore`): the rows its entry serves are not forwarded. Asked as the restore asks
@@ -9779,7 +9945,7 @@ class Handler(BaseHTTPRequestHandler):
             # SRV-775: the box's floor counts it by its rows alone, a cold prompt without the line's floor the gate
             # keeps (2026-11-02: 8 short cold prompts counted 8 x 2.75 GiB and the eighth waited 12 s; before, all 8 ran)
             ws_r1 = mem.workspace_rows(n_p, fwd, line=False) if mem is not None else ws
-            est.update(fwd=fwd, ws=ws, ws_r1=ws_r1, kind=kind)
+            est.update(fwd=fwd, ws=ws, ws_r1=ws_r1, kind=kind, start=int(start), res_start=res_start)
             if rec is not None:
                 rec.ws_gib, rec.ws_rows, rec.ws_kind = ws / (1 << 30), fwd, kind
             return fwd
@@ -9837,7 +10003,7 @@ class Handler(BaseHTTPRequestHandler):
                 full = left == 2
             return None
 
-        kv, owner, kv_prompt = 0, None, None
+        owner, pages, kv_rows, kv_prompt_rows = None, None, 0, 0
         if kvpool.POOL is not None:
             eng = STATE.get("engine")
             pages = getattr(getattr(eng, "kv", None), "pages", None)
@@ -9848,22 +10014,76 @@ class Handler(BaseHTTPRequestHandler):
                 if KV_RECOMPUTE and KV_ADMIT_ROWS > 0:
                     grow = min(grow, KV_ADMIT_ROWS)
                 kv_rows = min(int(eng.kv.max_len), kv_n + grow + PLAN_MARGIN + SIDE_MARGIN)
-                kv = pages.need_bytes(kv_rows)
                 owner = pages.owner
                 # SRV-797: the pages its prefill commits (the prompt and the router's notes), under the pool's floor
                 # while it runs; the rest come after it, under the decode floor (`Admission.check`)
-                kv_prompt = pages.need_bytes(min(int(eng.kv.max_len), kv_n + PLAN_MARGIN + SIDE_MARGIN))
+                kv_prompt_rows = min(int(eng.kv.max_len), kv_n + PLAN_MARGIN + SIDE_MARGIN)
+
+        def _kv_need() -> tuple[int, int | None]:
+            """(the KV pages the request may still commit on its slot, those of its prefill), read at every reserve
+            and check: pages its slot gave back while it waits (its own reclaim, a yield to the first in line) are
+            pages to commit again, and a need priced once before the wait would count them as already there."""
+            if pages is None:
+                return 0, None
+            return int(pages.need_bytes(kv_rows)), int(pages.need_bytes(kv_prompt_rows))
 
         def reserve() -> tuple[bool, dict]:
             """The request's bytes at the box's floor. SRV-775: one the gate admitted over the peak counts its
             workspace past the engine's room, in full less the allocator's free default-pool blocks
             (`Admission.check`)."""
+            kv, kv_prompt = _kv_need()
             return adm.reserve(cid, est["ws_r1"] + kv, kv=kv, owner=owner, over_peak=bool(est.get("over_peak")),
                                rows=n, kv_prompt=kv_prompt, fwd=est["fwd"])
 
         def check_now() -> tuple[bool, dict]:
+            kv, kv_prompt = _kv_need()
             return adm.check(est["ws_r1"] + kv, count=False, kv=kv, over_peak=bool(est.get("over_peak")), rows=n,
                              kv_prompt=kv_prompt, fwd=est["fwd"])
+
+        def reclaim_idle(d_: dict) -> int:
+            """The KV pool's ladder for this request (`_kv_reclaim_idle`), the GPU turn it holds counted as held for
+            the drops that need it (`_turn_mine`)."""
+            with _turn_mine(pool, _par_index()):
+                return _kv_reclaim_idle(d_, owner)
+
+        def self_reclaim(d_: dict) -> int:
+            """First in line and still short once the ladder ran: what its own slot holds that it can give back from
+            its own thread (it holds the slot's lock, its state and the GPU turn), cheapest first: its own graph set,
+            the idle joint graphs, then its own KV pages where they are on the NVMe as they are (`current`) or hold
+            another conversation than this prompt's (it resumes nowhere in them: written first). Bytes back."""
+            short = _short_of(d_)
+            if short <= 0:
+                return 0
+            got = _drop_own_graphs("reclaim")
+            if got < short and RECLAIM_GRAPHS:
+                with _turn_mine(pool, _par_index()):
+                    for h in _graph_holders():
+                        if h[0] == JOINT and h[3].graph_set.holding:
+                            got += int(_drop_slot_graphs(*h, "reclaim") or 0)
+            # only when the slot holds MORE committed bytes than `kv_rows` needs (`need_bytes(kv_rows) == 0`): on a
+            # continuation turn (`need_bytes > 0`), trimming gives back C and raises `kv` by +C for 0 B net gain
+            cb_fn = getattr(pages, "committed_bytes", None)
+            if (got >= short or cb_fn is None or int(cb_fn() or 0) <= 0
+                    or int(pages.need_bytes(kv_rows)) > 0 or res_ is None):
+                return got
+            price()
+            sp_ = getattr(res_, "spiller", None)
+            current = False
+            if sp_ is not None:
+                try:
+                    current = sp_.current(res_) is not None
+                except Exception:                                  # noqa: BLE001
+                    logbuf.print_exc()
+            other = int(est.get("res_start", 0) or 0) == 0 and int(getattr(res_, "valid", 0) or 0) > 0
+            if not (current or other):
+                return got
+            print(f"[parallel] {cid} still short {_gib(short)} GiB, first in line: gives back its own slot's KV "
+                  f"({'on the NVMe as it is' if current else 'another conversation'})", flush=True)
+            n_ = _kv_give_back_own()
+            if n_:
+                _trim_host("own_kv")
+            price()                     # its rows went: where the prompt resumes now (the NVMe entry, or nowhere)
+            return got + int(n_ or 0)
         # the chat's priority (`tandem.priority`): the line for memory is by it, and the pool's reclaim takes the
         # idle conversations of lower-priority chats first (`_kv_reclaim_side`)
         slot_now = slots_mod.current()
@@ -9893,7 +10113,7 @@ class Handler(BaseHTTPRequestHandler):
             backoff = hold_s > 0 and ok
         elif not gate_again:
             ok, d = reserve()
-            got = _kv_reclaim_idle(d, owner) if not ok else 0
+            got = reclaim_idle(d) if not ok else 0
             if got:
                 # SRV-307: the pages idle conversations keep come back before anyone waits
                 freed += got
@@ -9924,6 +10144,8 @@ class Handler(BaseHTTPRequestHandler):
         # SRV-775: the prefills in flight and the time at the gate's last refusal (`PEAK_REGATE_S`)
         seen, t_gate = adm.ws_in_flight(), time.monotonic()
         said = -1e9
+        # the waiters' cooperative yield (server/slots.py `Admission`); an admission without it sleeps its slices
+        wait_tick, ask_yield = getattr(adm, "wait_tick", None), getattr(adm, "ask_yield", None)
 
         def admitted() -> bool:
             waited = time.perf_counter() - t0
@@ -10004,10 +10226,49 @@ class Handler(BaseHTTPRequestHandler):
                     pool.turn.release(i)
                 try:
                     left_ = hold_until - time.monotonic()
-                    time.sleep(min(1.0, max(0.01, left_)) if left_ > 0 else 1.0)
+                    tick = min(1.0, max(0.01, left_)) if left_ > 0 else 1.0
+                    # a slice of the wait, cut short when the first in line asks this request to give back what its
+                    # slot holds (`ask_yield`) or a waiter answered this one's own ask (`note_yielded`); when a test
+                    # replaces `time` with a virtual clock, still check for pending asks non-blockingly and advance it
+                    if wait_tick is not None and time.sleep is _REAL_SLEEP:
+                        asked = wait_tick(cid, tick)
+                    else:
+                        asked = wait_tick(cid, 0.0) if wait_tick is not None else 0
+                        if not asked:
+                            time.sleep(tick)
                 finally:
                     if held:
                         pool.turn.acquire(i)
+                if asked:
+                    # asked by the first in line, still short after its own reclaim: on this thread, which holds
+                    # its slot's lock and state, under the GPU turn (taken for it when this wait did not hold it)
+                    gave = 0
+                    took_ = pool.turn is not None and not pool.turn.held_by(i)
+                    if took_:
+                        pool.turn.acquire(i)
+                    try:
+                        cb_fn = getattr(pages, "committed_bytes", None)
+                        if asked == 1:
+                            gave = _drop_own_graphs("waiter_yield")
+                        elif cb_fn is not None and int(cb_fn() or 0) > 0:
+                            # its rows to the NVMe, then its pages back; re-price now so the live view and any
+                            # at-bound check see where the prompt resumes now, and re-gate if forwarded rows grew
+                            gave = int(_kv_give_back_own() or 0)
+                            if gave:
+                                _trim_host("waiter_yield")
+                                if gated and price() > est.get("gated", n):
+                                    gate_again = True
+                                elif not gated:
+                                    price()
+                        print(f"[parallel] {cid} gives way to the first in line: "
+                              f"{'its graphs' if asked == 1 else 'its KV pages'}, {_gib(gave)} GiB back", flush=True)
+                    except Exception:                              # noqa: BLE001
+                        logbuf.print_exc()
+                    finally:
+                        if took_:
+                            pool.turn.release(i)
+                        adm.note_yielded(cid, gave)
+                    freed += gave
                 # the first in line only: arrival order among the requests that wait for memory
                 if place > 1 or time.monotonic() < hold_until:
                     continue
@@ -10025,12 +10286,28 @@ class Handler(BaseHTTPRequestHandler):
                         continue
                     gate_again = False
                 ok, d = reserve()
-                got = _kv_reclaim_idle(d, owner) if not ok else 0
+                got = reclaim_idle(d) if not ok else 0
                 if got:
                     freed += got
                     ok, d = reserve()
                 if ok:
                     return admitted()
+                # still short with the idle memory back: what its own slot holds (its graphs, the idle joint
+                # graphs, its rows where the NVMe holds them or they are another conversation's)
+                got = self_reclaim(d)
+                if got:
+                    freed += got
+                    if gated and price() > est.get("gated", n):
+                        gate_again = True       # its rows went: the memory gate on what it forwards now
+                        continue
+                    ok, d = reserve()
+                    if ok:
+                        return admitted()
+                # still short: the waiters behind it hold their slots' graphs and pages while nothing runs (two
+                # slots each waiting for the other's memory, 2026-12: 3 h with the GPU idle); the last in line
+                # gives them back, its graphs first (`ask_yield`; it answers at once, `wait_tick`)
+                if ask_yield is not None and len(adm.waiting) > 1:
+                    ask_yield(cid, _short_of(d))
             if not gate_again and not STATE.get("draining"):
                 # SRV-797: at its bound, one check more: a request memory is there for is admitted, not refused
                 # (a lane's backoff, or a turn behind others in the line, can run to the bound with memory free)
@@ -10039,6 +10316,9 @@ class Handler(BaseHTTPRequestHandler):
                     return admitted()
         finally:
             adm.unwait(cid)
+            clear = getattr(adm, "clear_yield", None)
+            if clear is not None:
+                clear(cid)                     # no ask stays pending for or by a request that stops waiting
             if STATE.get("verbose"):
                 for line in _empty_last():     # SRV-801: the quiet runs' last counts, with the wait's end
                     print(line, flush=True)

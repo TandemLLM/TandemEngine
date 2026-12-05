@@ -159,85 +159,90 @@ def get_cached_nv4(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.T
     return None
 
 
+#: the rows a global workspace holds (every decode, verify and joint pass: at most 64 rows). A call past it (a prompt
+#: chunk) gets tensors of its own, never a regrown global: a captured graph baked the global's pointers in, and a
+#: regrown one would leave it replaying into freed memory
+WS_ROWS = 64
+
+
+def _ws_new(table: dict, key) -> None:
+    """A global workspace is about to be made: never inside a capture (it would live in that graph's pool, and the
+    next capture into the pool may reuse it)."""
+    try:
+        capturing = bool(torch.cuda.is_current_stream_capturing())
+    except Exception:                                              # noqa: BLE001
+        capturing = False
+    assert not capturing, f"a global workspace {key} made inside a CUDA graph capture (prewarm_workspaces first)"
+
+
+def _ws(table: dict, key, M: int, make):
+    """The workspace of an M-row call: the global one (`make(WS_ROWS)`, made once) for M <= WS_ROWS, else `make(M)`
+    of its own."""
+    if M > WS_ROWS:
+        return make(M)
+    ws = table.get(key)
+    if ws is None:
+        _ws_new(table, key)
+        ws = table[key] = make(WS_ROWS)
+    return ws
+
+
 def get_fp8_ws(dev: torch.device, M: int, K: int, slot: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
     dev = _norm_dev(dev)
-    cap_m = max(64, M)
-    key = (dev, K, slot)
-    ws = _FP8_QUANT_WS.get(key)
-    if ws is None or ws[0].shape[0] < cap_m:
-        ws = _FP8_QUANT_WS[key] = (
-            torch.empty((cap_m, K), dtype=torch.uint8, device=dev),
-            torch.empty((cap_m,), dtype=torch.float32, device=dev),
-        )
+    ws = _ws(_FP8_QUANT_WS, (dev, K, slot), M, lambda c: (
+        torch.empty((c, K), dtype=torch.uint8, device=dev),
+        torch.empty((c,), dtype=torch.float32, device=dev),
+    ))
     return ws[0][:M], ws[1][:M]
 
 
 def get_nv4_ws(dev: torch.device, M: int, K: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     dev = _norm_dev(dev)
-    cap_m = max(64, M)
-    key = (dev, K)
-    ws = _NV4_QUANT_WS.get(key)
-    if ws is None or ws[0].shape[0] < cap_m:
-        ws = _NV4_QUANT_WS[key] = (
-            torch.empty((cap_m, K // 2), dtype=torch.uint8, device=dev),
-            torch.empty((cap_m, K // 16), dtype=torch.uint8, device=dev),
-            torch.empty((cap_m,), dtype=torch.float32, device=dev),
-        )
+    ws = _ws(_NV4_QUANT_WS, (dev, K), M, lambda c: (
+        torch.empty((c, K // 2), dtype=torch.uint8, device=dev),
+        torch.empty((c, K // 16), dtype=torch.uint8, device=dev),
+        torch.empty((c,), dtype=torch.float32, device=dev),
+    ))
     return ws[0][:M], ws[1][:M], ws[2][:M]
 
 
 def get_hc_down_ws(dev: torch.device, M: int, N: int, R: int):
     dev = _norm_dev(dev)
-    cap_m = max(64, M)
-    key = (dev, N, R)
-    ws = _HC_DOWN_WS.get(key)
-    if ws is None or ws[2].shape[0] < cap_m:
-        ws = _HC_DOWN_WS[key] = (
-            torch.empty((16 * cap_m * N,), dtype=torch.float32, device=dev),
-            torch.zeros((max(64, (N + 7) // 8),), dtype=torch.int32, device=dev),
-            torch.empty((cap_m, N), dtype=torch.float32, device=dev),
-            torch.empty((cap_m, R), dtype=torch.bfloat16, device=dev),
-        )
+    ws = _ws(_HC_DOWN_WS, (dev, N, R), M, lambda c: (
+        torch.empty((16 * c * N,), dtype=torch.float32, device=dev),
+        torch.zeros((max(64, (N + 7) // 8),), dtype=torch.int32, device=dev),
+        torch.empty((c, N), dtype=torch.float32, device=dev),
+        torch.empty((c, R), dtype=torch.bfloat16, device=dev),
+    ))
     return ws[0][:16 * M * N], ws[1], ws[2][:M], ws[3][:M]
 
 
 def get_hc_up_ws(dev: torch.device, M: int, H: int) -> torch.Tensor:
     dev = _norm_dev(dev)
-    cap_m = max(64, M)
-    key = (dev, H)
-    t = _HC_UP_WS.get(key)
-    if t is None or t.shape[0] < cap_m:
-        t = _HC_UP_WS[key] = torch.empty((cap_m, H), dtype=torch.bfloat16, device=dev)
+    t = _ws(_HC_UP_WS, (dev, H), M, lambda c: torch.empty((c, H), dtype=torch.bfloat16, device=dev))
     return t[:M]
 
 
 def get_route_ws(dev: torch.device, M: int, E: int = 256):
     dev = _norm_dev(dev)
-    cap_m = max(64, M)
-    key = (dev, E)
-    ws = _ROUTE_WS.get(key)
-    if ws is None or ws[0].shape[0] < cap_m:
-        ws = _ROUTE_WS[key] = (
-            torch.empty((cap_m, E + 1), dtype=torch.float32, device=dev),
-            torch.empty((cap_m, 8), dtype=torch.int32, device=dev),
-            torch.empty((cap_m, 8), dtype=torch.float32, device=dev),
-            torch.empty((cap_m,), dtype=torch.float32, device=dev),
-        )
+    ws = _ws(_ROUTE_WS, (dev, E), M, lambda c: (
+        torch.empty((c, E + 1), dtype=torch.float32, device=dev),
+        torch.empty((c, 8), dtype=torch.int32, device=dev),
+        torch.empty((c, 8), dtype=torch.float32, device=dev),
+        torch.empty((c,), dtype=torch.float32, device=dev),
+    ))
     return ws[0][:M], ws[1][:M], ws[2][:M], ws[3][:M]
 
 
 def get_moe_dec_ws(dev: torch.device, M: int, K_top: int, E: int, H: int, I: int):
     dev = _norm_dev(dev)
-    cap_m = max(64, M)
-    cap_p = max(64 * K_top, M * K_top)
-    cap_ex = max(64, cap_m)
-    key = (dev, E, H, I)
-    ws = _MOE_WS.get(key)
-    if ws is None or ws[1].shape[1] < cap_ex or ws[5].shape[0] < cap_p:
-        ws = _MOE_WS[key] = (
+
+    def make(c):
+        cap_p = c * K_top
+        return (
             torch.empty((E,), dtype=torch.int32, device=dev),          # 0: ex_cnt
-            torch.empty((E, cap_ex), dtype=torch.int32, device=dev),    # 1: ex_tok
-            torch.empty((E, cap_ex), dtype=torch.int32, device=dev),    # 2: ex_ms
+            torch.empty((E, c), dtype=torch.int32, device=dev),        # 1: ex_tok
+            torch.empty((E, c), dtype=torch.int32, device=dev),        # 2: ex_ms
             torch.empty((E,), dtype=torch.int32, device=dev),           # 3: active_ex
             torch.empty((1,), dtype=torch.int32, device=dev),           # 4: active_n
             torch.empty((cap_p, I), dtype=torch.bfloat16, device=dev),  # 5: act_bf16
@@ -245,9 +250,10 @@ def get_moe_dec_ws(dev: torch.device, M: int, K_top: int, E: int, H: int, I: int
             torch.empty((cap_p, I // 16), dtype=torch.uint8, device=dev),  # 7: act_sf
             torch.empty((cap_p,), dtype=torch.float32, device=dev),     # 8: act_rs
             torch.empty((cap_p, H), dtype=torch.bfloat16, device=dev),  # 9: down_bf16
-            torch.empty((cap_m, I), dtype=torch.bfloat16, device=dev),  # 10: shared_act
-            torch.empty((cap_m, H), dtype=torch.bfloat16, device=dev),  # 11: shared_out
+            torch.empty((c, I), dtype=torch.bfloat16, device=dev),      # 10: shared_act
+            torch.empty((c, H), dtype=torch.bfloat16, device=dev),      # 11: shared_out
         )
+    ws = _ws(_MOE_WS, (dev, E, H, I, K_top), M, make)
     n_p = M * K_top
     return (
         ws[0], ws[1], ws[2], ws[3], ws[4],
@@ -266,18 +272,6 @@ def get_qsa_pf_ws(dev: torch.device, tile: int, b_new: int):
         ws["sc"] = torch.empty((max(128, tile), cap_b), dtype=torch.float32, device=dev)
     sc = ws["sc"].view(-1)[:tile * b_new].view(tile, b_new)
     return sc
-
-
-_QSA_DEC_SC_WS: dict[tuple, torch.Tensor] = {}
-
-
-def get_qsa_decode_sc_ws(dev: torch.device, M: int, NB: int) -> torch.Tensor:
-    dev = _norm_dev(dev)
-    key = (dev, int(M), int(NB))
-    t = _QSA_DEC_SC_WS.get(key)
-    if t is None:
-        t = _QSA_DEC_SC_WS[key] = torch.empty((M, NB), dtype=torch.float32, device=dev)
-    return t
 
 
 def get_df2_ws(dev: torch.device, B: int, blk: int = 8, V: int = 248320):
