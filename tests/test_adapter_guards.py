@@ -306,10 +306,11 @@ GOLDEN_FP4 = {
     # pools reset on joint drop + capture-guarded M<=64 decode workspaces (no bit change);
     # shares=(...) added in qwen4_moe/arch.py for loop4hc_qwen4_moe reuse (metadata only, zero arithmetic change).
     "qwen4_moe": "7eb7b0b2ed0bdb777eb58dde0da404858bf708d3f7af5a1637ab6dcfc8cf1e04",
-    # Loop4-HC v3.0: Zero-LoRA unquantized Depth-AttnRes recurrent-depth sidecar over frozen Qwen4-35B-A3B-NVFP4
-    # (72 virtual layers at T=3: L0..11 Prelude, 3x L12..27 Core with isolated QSA KV & GDN states, L28..39 Coda;
-    # row-invariant pure-FP32 Triton bridge kernels for M<=32 decode/verify + BF16-TC chunked prefill + CUDAGraph safety).
-    "loop4hc_qwen4_moe": "89a177a12d253e3a9867c413a5ed4008bdb076d9c02161eebe6cc65d14c1ee8a",
+    # Loop4-HC v3.0/v3.1: Zero-LoRA unquantized Depth-AttnRes recurrent-depth sidecar over frozen Qwen4-35B-A3B-NVFP4
+    # (72 virtual layers at T=3 / 56 at T=2: L0..11 Prelude, Tx L12..27 Core with isolated QSA KV & GDN states, L28..39
+    # Coda; row-invariant pure-FP32 Triton bridge kernels for M<=32 decode/verify + BF16-TC chunked prefill + CUDAGraph
+    # safety; v3.1 optional un-RMS-matched delta & per-token FP32 bailout gate, v3.0 76-tensor sidecar bit-identical).
+    "loop4hc_qwen4_moe": "eda3e57dd00f3cc157b0d978dfb82b74f8f49247aeb7a40b86f3ad7b17ff88ae",
 }
 #: adapters the refactor may move once (the coordinator's OK, 2026-10-22): Flint's knobs leave the shared
 #: table and its kernels take the generic launch option
@@ -326,8 +327,9 @@ MAY_MOVE = {"flint"}
 #: rejection sampling adds engine/sample.py on purpose (sampling runs after logits and computes no stored rows)
 #: SPD-363 adds multimodal end re-read/pend_offer + PersistentSuffixStore recent_max=32 (engine/cache.py) and
 #: optional grid filter in Entry.offer (engine/spill.py): cache policy bookkeeping only, no stored rows change;
-#: Constraint `ban_in_think` adds engine/grammar.py on purpose (a mask on the sampled token, never a stored row)
-SAME_ROWS_SHA256 = "4000757e44c98107a6b17848bceb017ef9e8951c0d3add628101b2a8e6e8ada6"   # 44 entries
+#: Constraint `ban_in_think` adds engine/grammar.py on purpose (a mask on the sampled token, never a stored row);
+#: `InThinkBan` adds engine/grammar.py on purpose (standalone in-think EOS mask, never a stored row)
+SAME_ROWS_SHA256 = "e825b41ff33aae8b66ecee580e913d38ceabc50454e6c26aaadbafcdd4967780"   # 45 entries
 
 
 def _manifest(name: str):

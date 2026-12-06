@@ -122,6 +122,10 @@ SAME_ROWS = {("engine/loader.py", "823f9dd4c230ec45d133b52e0a5edc0343098184526d9
              # unclosed reasoning block under a constraint; a mask on the sampled token, never a stored row
              ("engine/grammar.py", "a7ebcf607cd3dcb61b91e335b3a22eff4fc88dde7b24529be78ea0807957fe71"):
              "c7fbee9ad0f1526b7c30df798e8c178c3a2185244ab7a2b29e44eed5ffe50749",
+             # `InThinkBan`: standalone logit processor forbidding EOS inside an unclosed reasoning block
+             # without a grammar constraint; a mask on the sampled token, never a stored row
+             ("engine/grammar.py", "b7115a7e94e04a529efc3fbd11eefe5b695b049b2981d1d074d9994efc54d238"):
+             "c7fbee9ad0f1526b7c30df798e8c178c3a2185244ab7a2b29e44eed5ffe50749",
              # ENG-476: a drafted block's commit stops at the reasoning cap (ThinkBudget's `cut`, `room` and `watch`,
              # `draft_room`, StallArms' snapshot/restore): which drafted tokens are kept, counted as the plain step
              # counts; a count of tokens, never a stored row

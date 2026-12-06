@@ -1371,6 +1371,184 @@ def test_ban_in_think_masks_eos_and_call_opener_until_close():
     return "ban_in_think masks EOS + call openers in single/chain/tree and activates DFA on </think>"
 
 
+def test_in_think_ban_standalone_and_rollback_safety():
+    eos2 = 91
+    ban = G.InThinkBan((C.EOS, eos2, 90, -1, 999), think_end=90, in_think=True)
+    assert ban.ban_ids == (C.EOS, eos2, 999) and 90 not in ban.ban_ids
+    # Multi-turn prompt containing a prior `</think>` must still start inside thinking.
+    ban.seed([1, 90, 2])
+    assert ban.thinking
+    row = torch.zeros(97)
+    ban.apply_single(row)
+    assert not torch.isfinite(row[C.EOS]) and not torch.isfinite(row[eos2])
+    assert torch.isfinite(row[90]) and torch.isfinite(row[5])
+
+    # Chain crossing `think_end`: rows 0..1 masked, rows 2..3 (after `</think>`) allow EOS.
+    lg = torch.zeros(4, 97)
+    ban.apply_chain(lg, [5, 90, 7])
+    for r in (0, 1):
+        assert not torch.isfinite(lg[r, C.EOS]) and not torch.isfinite(lg[r, eos2])
+        assert torch.isfinite(lg[r, 90]) and torch.isfinite(lg[r, 5])
+    for r in (2, 3):
+        assert torch.isfinite(lg[r, C.EOS]) and torch.isfinite(lg[r, eos2])
+    # Rollback safety: draft evaluation never mutates committed state.
+    assert ban.thinking
+
+    # Tree branching across `think_end`: nodes 0 (anchor), 1 (tok=5), 4 (child of 1) stay masked;
+    # node 2 (tok=90 = think_end) and node 3 (child of 2) allow EOS immediately.
+    tree = type("T", (), {"parents": [-1, 0, 0, 2, 1], "tokens": [1, 5, 90, 8, 8]})()
+    tlg = torch.zeros(5, 97)
+    ban.apply_tree(tlg, tree)
+    for r in (0, 1, 4):
+        assert not torch.isfinite(tlg[r, C.EOS]) and not torch.isfinite(tlg[r, eos2])
+        assert torch.isfinite(tlg[r, 90])
+    for r in (2, 3):
+        assert torch.isfinite(tlg[r, C.EOS]) and torch.isfinite(tlg[r, eos2])
+    assert ban.thinking
+
+    # Partial accept without `</think>` keeps EOS banned.
+    ban.commit([5])
+    assert ban.thinking
+    row2 = torch.zeros(97)
+    ban.apply_single(row2)
+    assert not torch.isfinite(row2[C.EOS])
+
+    # Committing `</think>` immediately unblocks EOS across single/chain/tree.
+    ban.commit([90])
+    assert not ban.thinking
+    row3 = torch.zeros(97)
+    ban.apply_single(row3)
+    assert torch.isfinite(row3[C.EOS]) and torch.isfinite(row3[eos2])
+    lg2 = torch.zeros(3, 97)
+    ban.apply_chain(lg2, [5, 6])
+    assert torch.isfinite(lg2[:, C.EOS]).all()
+    tlg2 = torch.zeros(5, 97)
+    ban.apply_tree(tlg2, tree)
+    assert torch.isfinite(tlg2[:, C.EOS]).all()
+
+    # Re-seeding resets state for another generation.
+    ban.seed([1, 2])
+    assert ban.thinking
+    return "standalone single/chain/tree, rollback safety, multi-turn seed, immediate unblock after </think>"
+
+
+def test_in_think_ban_logit_chain_and_unconditional_handler_attach():
+    from engine.penalty import PenaltySpec, PenaltyState
+    from server import app as srv_app
+
+    # Chained after PenaltyState: even a +50 bias on EOS stays -inf until `</think>` is committed.
+    ps = PenaltyState(PenaltySpec(bias={C.EOS: 50.0, 5: 3.0}), 97, "cpu")
+    ban = G.InThinkBan((C.EOS,), think_end=90, in_think=True)
+    chain = G.LogitChain([ps, ban])
+    chain.seed([1, 2])
+    chain.mask = False
+    assert ps.mask is False and ban.mask is False
+    row = torch.zeros(97)
+    chain.apply_single(row)
+    assert not torch.isfinite(row[C.EOS]) and row[5].item() == 3.0 and row[90].item() == 0.0
+    chain.commit([90])
+    row2 = torch.zeros(97)
+    chain.apply_single(row2)
+    assert row2[C.EOS].item() == 50.0 and row2[5].item() == 3.0
+
+    # Handler attaches InThinkBan unconditionally when gram is None and prompt opens `<think>`,
+    # chains it with PenaltyState when penalties exist, and omits it when thinking is off.
+    class _ThinkTok:
+        unk_token_id = 0
+        eos_token_id = C.EOS
+        _sp = {"<think>": 89, "</think>": 90, "<|im_end|>": C.EOS}
+
+        def convert_tokens_to_ids(self, s):
+            return self._sp.get(s, -1)
+
+        def __call__(self, text, add_special_tokens=False, return_tensors=None):
+            ids = self.encode(text, add_special_tokens=add_special_tokens)
+            return type("R", (), {"input_ids": torch.tensor([ids]) if return_tensors else ids})()
+
+        def encode(self, text, add_special_tokens=False):
+            out, i = [], 0
+            while i < len(text):
+                hit = next((k for k in self._sp if text.startswith(k, i)), None)
+                if hit is not None:
+                    out.append(self._sp[hit])
+                    i += len(hit)
+                else:
+                    out.append(1 + (ord(text[i]) % 80))
+                    i += 1
+            return out
+
+        def apply_chat_template(self, messages, add_generation_prompt=True, return_tensors=None,
+                                return_dict=False, tools=None, enable_thinking=True, **kw):
+            tail = "<think>\n" if enable_thinking else "<think>\n\n</think>\n\n"
+            text = "user:" + str(messages[-1]["content"]) + "\nassistant:" + tail
+            return {"input_ids": torch.tensor([self.encode(text)])}
+
+        def decode(self, seq, skip_special_tokens=True):
+            inv = {v: k for k, v in self._sp.items()}
+            parts = []
+            for t in seq:
+                t = int(t)
+                if t in inv:
+                    if not (skip_special_tokens and t == C.EOS):
+                        parts.append(inv[t])
+                else:
+                    parts.append("a")
+            return "".join(parts)
+
+    class _Eng:
+        cfg = type("C", (), {"vocab_size": 97})()
+
+    srv_app.STATE.clear()
+    srv_app.STATE.update(
+        engine=_Eng(), drafter=None, k=1, tree=False, sampled_tree=False,
+        relax=srv_app.Relax(1.0, 1), verbose=False, state_store=None, prefix_cache=False,
+        prefix_chunk=0, session_cache=False, tok=_ThinkTok(), device="cpu",
+        max_len=4096, default_max_tokens=128, pen_spec=PenaltySpec(), model="t",
+        cfg_eos=C.EOS, think_budget=0, think_stall=False, reasoning_format="tags",
+        request_timeout=0.0, max_queue=8, queue_timeout=5.0, pattern_stop=None,
+        response_cache=None, suffix_store=None, reasoning_effort="low",
+    )
+    seen = []
+    real_gen = srv_app.generate_stream
+
+    def _spy(prompt, *a, **kw):
+        seen.append(kw.get("pen"))
+        return iter([90, 5, C.EOS])
+
+    import io
+    import json
+
+    class _Req(srv_app.Handler):
+        def __init__(self, body):
+            raw = json.dumps(body).encode()
+            self.rfile, self.wfile = io.BytesIO(raw), io.BytesIO()
+            self.headers = {"Content-Length": str(len(raw))}
+            self.path, self.command, self.request_version = "/v1/chat/completions", "POST", "HTTP/1.1"
+            self.requestline, self.client_address = "POST /v1/chat/completions", ("127.0.0.1", 0)
+            self.close_connection = True
+
+    srv_app.generate_stream = _spy
+    try:
+        # 1) Plain unconstrained request with thinking on -> standalone InThinkBan
+        _Req({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 16}).do_POST()
+        assert len(seen) == 1 and isinstance(seen[-1], G.InThinkBan), seen
+        assert seen[-1].think_end == 90 and seen[-1].ban_ids == (C.EOS,) and seen[-1].in_think
+
+        # 2) Same with logit_bias -> LogitChain([PenaltyState, InThinkBan])
+        _Req({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 16,
+              "logit_bias": {"5": 1.5}}).do_POST()
+        assert isinstance(seen[-1], G.LogitChain) and len(seen[-1].procs) == 2, seen[-1]
+        assert isinstance(seen[-1].procs[0], PenaltyState) and isinstance(seen[-1].procs[1], G.InThinkBan)
+
+        # 3) Thinking off -> no InThinkBan attached
+        _Req({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 16,
+              "chat_template_kwargs": {"enable_thinking": False}}).do_POST()
+        assert seen[-1] is None, seen[-1]
+    finally:
+        srv_app.generate_stream = real_gen
+    return "LogitChain + handler unconditional attachment (plain, chained with bias, off when not thinking)"
+
+
 if __name__ == "__main__":
     passed = 0
     for name, fn in sorted(globals().items()):

@@ -111,6 +111,9 @@ _PARAM_OPEN = re.compile(r'<parameter(?:\s*=\s*([^>\s]+)|\s+name\s*=\s*"([^"]*)"
 FUNC_CLOSE = "</function>"
 PARAM_CLOSE = "</parameter>"
 _TRIM = re.compile(r"\s*(.*?)\s*\Z", re.S)
+# Stray unclosed/orphan tool boundary tag at the tail of an XML parameter value:
+# treat as a truncated/corrupt call rather than executing a corrupted payload.
+_ORPHAN_ARG_TAIL = re.compile(r"<arg(?:_key|_value)?\s*>\s*\Z")
 # The keys a call object may carry, the whole-answer JSON gate's (tier 3) and its early exit.
 _CALL_KEYS = frozenset(("name", "arguments", "parameters", "type", "id", "function"))
 _FIRST_KEY = re.compile(r'[\[\s]*\{\s*"((?:[^"\\]|\\.)*)"')
@@ -152,7 +155,7 @@ def _functions(inner: str) -> list[tuple[str, dict]]:
         if m is None:
             return out
         name, params, p = _tag_name(m), {}, m.end()
-        closed = dangling = False
+        closed = dangling = corrupt = False
         while True:
             pm = _PARAM_OPEN.search(inner, p)
             fc = inner.find(FUNC_CLOSE, p)
@@ -166,11 +169,16 @@ def _functions(inner: str) -> list[tuple[str, dict]]:
             vc = inner.find(PARAM_CLOSE, pm.end())
             if vc < 0 or (fc >= 0 and vc > fc):
                 dangling = True
+                if _ORPHAN_ARG_TAIL.search(inner[pm.end():end]):
+                    corrupt = True
                 p = pm.start() + 1                 # not a parameter; look for the next opener
                 continue
-            params[_tag_name(pm)] = _TRIM.match(inner, pm.end(), vc).group(1)
+            val = _TRIM.match(inner, pm.end(), vc).group(1)
+            if _ORPHAN_ARG_TAIL.search(val):
+                corrupt = True
+            params[_tag_name(pm)] = val
             p = vc + len(PARAM_CLOSE)
-        if name and (closed or not dangling):
+        if name and not corrupt and (closed or not dangling):
             # Without its `</function>`, a function whose parameter never closed is a cut-off
             # write, not a call with one parameter fewer. A function with no parameters IS a
             # call: `get_time` takes none, and refusing it left the block in the content as raw
@@ -447,8 +455,11 @@ def diagnose(inner: str, fmt=None) -> str:
         return "the function opener has no tool name"
     rest = inner[m.end():]
     for pm in _PARAM_OPEN.finditer(rest):
-        if rest.find(PARAM_CLOSE, pm.end()) < 0:
+        vc = rest.find(PARAM_CLOSE, pm.end())
+        if vc < 0:
             return f"parameter '{_tag_name(pm)}' has no </parameter>"
+        if _ORPHAN_ARG_TAIL.search(rest[pm.end():vc]):
+            return f"parameter '{_tag_name(pm)}' ends with a stray boundary tag"
     return "the tool call does not parse"
 
 
@@ -689,11 +700,13 @@ class ToolCallBuffer:
         self._next_index = 0
         self._pos = 0              # how far into the open block the stream machine has read
         self._block_streamed = False
+        self._corrupt_live = False
         self._streamed: list[dict] = []   # {id, name, args} per function streamed in this block
         self._hold = False         # stop streaming this block; it goes out at closure instead
         self._stream_name: str | None = None
         self._stream_index: int | None = None
         self._in_param = False
+        self._param_start = 0
         self._value_started = False
         self._pending_ws = ""
         self._first_param = True
@@ -822,8 +835,10 @@ class ToolCallBuffer:
                     "function": {"name": rec["name"], "arguments": rec["args"]}}
             self.calls.append(call)
             self.streamed_ids.add(rec["id"])
-        self.discarded += 1
+        if not self._corrupt_live:
+            self.discarded += 1
         self.cut_live = True
+        self._corrupt_live = False
         self._buf, self._open, self._close_scan = "", False, 0
         self._end_function()
         self._hold = False
@@ -861,6 +876,7 @@ class ToolCallBuffer:
         """`</function>`: the next `<function=` in the same block starts a new call."""
         self._stream_name = None
         self._in_param = False
+        self._param_start = 0
         self._value_started = False
         self._pending_ws = ""
         self._first_param = True
@@ -981,6 +997,7 @@ class ToolCallBuffer:
                 if tag is not None:
                     key, k = tag
                     self._pos += lead + k
+                    self._param_start = self._pos
                     self._open_param(key)
                     continue
                 if stripped.startswith("</function>"):
@@ -1019,6 +1036,15 @@ class ToolCallBuffer:
                 self._value(rest[:lt])
                 return
             if tail.startswith("</parameter>"):
+                if _ORPHAN_ARG_TAIL.search(self._buf[self._param_start:self._pos + lt]):
+                    # Corrupt/truncated parameter tail: never close the JSON string or object
+                    # on the live stream; let block closure reject the call consistently.
+                    self._hold = True
+                    if self._block_streamed and not self._corrupt_live:
+                        self._corrupt_live = True
+                        self.cut_live = True
+                        self.discarded += 1
+                    return
                 self._value(rest[:lt])
                 self._close_param()          # the collector's trim, then `_typed`'s conversion
                 self._pos += lt + len("</parameter>")
@@ -1147,11 +1173,13 @@ class ToolCallBuffer:
                 self._event("open", None)
                 self._pos = 0
                 self._block_streamed = False
+                self._corrupt_live = False
                 self._streamed = []
                 self._hold = False
                 self._stream_name = None
                 self._stream_index = None
                 self._in_param = False
+                self._param_start = 0
                 self._value_started = False
                 self._pending_ws = ""
                 self._first_param = True
@@ -1184,6 +1212,9 @@ class ToolCallBuffer:
                 self.held.append({"bad": inner, "closed": True})   # the checks decide
             elif not self._block_streamed:
                 out.append(OPEN + inner + CLOSE)     # honest fallback
+            elif not self._corrupt_live:
+                self.discarded += 1
+                self.cut_live = True
 
     def _credit_streamed(self, parsed: list[dict]) -> None:
         """Give the calls that WERE streamed live their streamed id, so the end-of-stream sweep

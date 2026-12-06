@@ -408,6 +408,119 @@ def test_large_tool_call_streaming_advances_close_scan_monotonically():
     return f"multi-KB tool call streamed with monotonic _close_scan ({len(big_body)} chars), all {len(CLOSE) - 1} splits & resets exact"
 
 
+def test_xml_orphan_arg_tail_guard():
+    """XML `<parameter=...>` values ending with stray `<arg>`/`<arg_key>`/`<arg_value>` are
+    rejected as truncated/corrupt calls across `parse_tool_calls`, `answer_items`, `diagnose`,
+    `repair`, and `ToolCallBuffer` (live, buffered, and held), while mid-text `<arg>` stays valid."""
+    from server.api.toolcall import answer_items, repair
+
+    corrupt_cases = [
+        ("write", "content",
+         "Updating.\n<tool_call>\n<function=write>\n<parameter=filePath>\n/tmp/app.js\n</parameter>\n"
+         "<parameter=content>\nfor (let i = <arg>\n</parameter>\n</function>\n</tool_call>"),
+        ("write", "content",
+         "<tool_call>\n<function=write>\n<parameter=filePath>\n/tmp/app.js\n</parameter>\n"
+         "<parameter=content>\nfor (let i = <arg>   \n  </parameter>\n</function>\n</tool_call>"),
+        ("shell", "command",
+         "<tool_call>\n<function=shell>\n<parameter=command>\nls -la <arg_key>\n</parameter>\n"
+         "</function>\n</tool_call>"),
+        ("shell", "command",
+         "<tool_call>\n<function=shell>\n<parameter=command>\npytest <arg_value> \n</parameter>\n"
+         "</function>\n</tool_call>"),
+        ("write", "content",
+         "<tool_call>\n<function=write>\n<parameter=filePath>\n/tmp/app.js\n</parameter>\n"
+         "<parameter=content>\nfor (let i = <arg>\n</function>\n</tool_call>"),
+    ]
+    for tool_name, param_name, text in corrupt_cases:
+        content, calls = parse_tool_calls(text, names=["write", "shell"], eos=True)
+        assert calls == [] and content == text, (tool_name, calls, content)
+        items = answer_items(text, names=["write", "shell"], eos=True)
+        assert len(items) == 1 and "bad" in items[0] and items[0]["closed"] is True, items
+        inner = items[0]["bad"]
+        assert "stray boundary tag" in diagnose(inner) or "has no </parameter>" in diagnose(inner), diagnose(inner)
+        assert repair(inner) is None, (tool_name, repair(inner))
+
+        # Unclosed block at EOS (tier 2) must also reject
+        unclosed = text.replace("</tool_call>", "")
+        u_content, u_calls = parse_tool_calls(unclosed, names=["write", "shell"], eos=True)
+        assert u_calls == [] and u_content == unclosed, (tool_name, u_calls)
+
+        for size in (1, 3, 7, len(text)):
+            # 1) hold=True: held as bad, zero deltas, zero calls
+            bh = ToolCallBuffer(names=["write", "shell"], hold=True)
+            for i in range(0, len(text), size):
+                bh.feed(text[i:i + size])
+            _, d_h = bh.finish(eos=True)
+            assert bh.calls == [] and d_h == [] and bh.drain_deltas() == []
+            held = bh.take_held()
+            assert len(held) == 1 and "bad" in held[0], (size, held)
+
+            # 2) live=False: zero deltas, zero calls, content fallback equals parse_tool_calls
+            bn = ToolCallBuffer(names=["write", "shell"], live=False)
+            out_n = ""
+            deltas_n = []
+            for i in range(0, len(text), size):
+                out_n += "".join(bn.feed(text[i:i + size]))
+                deltas_n.extend(bn.drain_deltas())
+            left_n, tail_n = bn.finish(eos=True)
+            assert bn.calls == [] and deltas_n == [] and tail_n == []
+            assert out_n + left_n == text, (size, out_n + left_n)
+            assert not bn.cut_live and bn.discarded == 0
+
+            # 3) live=True (default): zero parsed calls, telemetry records cut_live + discarded == 1,
+            # and no streamed delta completes valid JSON
+            bl = ToolCallBuffer(names=["write", "shell"], live=True)
+            assembled = {}
+            for i in range(0, len(text), size):
+                bl.feed(text[i:i + size])
+                for d in bl.drain_deltas():
+                    assembled[d["index"]] = assembled.get(d["index"], "") + d["function"].get("arguments", "")
+            _, tail_l = bl.finish(eos=True)
+            for d in tail_l:
+                assembled[d["index"]] = assembled.get(d["index"], "") + d["function"].get("arguments", "")
+            assert bl.calls == [], (size, bl.calls)
+            assert bl.cut_live is True and bl.discarded == 1, (size, bl.cut_live, bl.discarded)
+            for idx, arg_s in assembled.items():
+                try:
+                    json.loads(arg_s)
+                    raise AssertionError(f"live stream closed corrupt call into valid JSON (size={size}): {arg_s!r}")
+                except ValueError:
+                    pass
+
+        # Unclosed block at EOS with live=True must also record cut_live=True and discarded==1 (no double-count)
+        blu = ToolCallBuffer(names=["write", "shell"], live=True)
+        for i in range(0, len(unclosed), 5):
+            blu.feed(unclosed[i:i + 5])
+            blu.drain_deltas()
+        blu.finish(eos=True)
+        assert blu.calls == [] and blu.cut_live is True and blu.discarded == 1, (blu.cut_live, blu.discarded)
+
+    # Legitimate mid-text or closed `<arg>...</arg>` values still parse identically in both paths
+    ok_cases = [
+        ("shell", {"command": "echo 'Usage: cmd <arg> value'"},
+         "<tool_call>\n<function=shell>\n<parameter=command>\necho 'Usage: cmd <arg> value'\n"
+         "</parameter>\n</function>\n</tool_call>"),
+        ("write", {"filePath": "/tmp/doc.xml", "content": "<arg>hello</arg>"},
+         "<tool_call>\n<function=write>\n<parameter=filePath>\n/tmp/doc.xml\n</parameter>\n"
+         "<parameter=content>\n<arg>hello</arg>\n</parameter>\n</function>\n</tool_call>"),
+    ]
+    for name, want_args, text in ok_cases:
+        content, calls = parse_tool_calls(text, names=["write", "shell"], eos=True)
+        assert content == "" and len(calls) == 1
+        assert calls[0]["function"]["name"] == name
+        assert json.loads(calls[0]["function"]["arguments"]) == want_args
+        for size in (1, 5, len(text)):
+            b = ToolCallBuffer(names=["write", "shell"])
+            out = ""
+            for i in range(0, len(text), size):
+                out += "".join(b.feed(text[i:i + size]))
+                b.drain_deltas()
+            left, _ = b.finish(eos=True)
+            assert out + left == "" and len(b.calls) == 1
+            assert json.loads(b.calls[0]["function"]["arguments"]) == want_args
+    return f"{len(corrupt_cases)} corrupt <arg>-tail cases rejected across all modes; {len(ok_cases)} valid cases preserved"
+
+
 if __name__ == "__main__":
     from scriptmode import run
     run(globals())

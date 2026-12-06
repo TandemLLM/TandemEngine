@@ -3459,7 +3459,7 @@ def _generate_stream(prompt: torch.Tensor, max_new: int, eos: set[int], think=No
                             if pen is not None:
                                 pen.mask = bool(think is not None and think.inside)
                             wspec = {"sampler": sampler if sampler is not None and sampler.on else None,
-                                     "pen": pen, "start": len(ctx), "q": tree.q, "tree": tree}
+                                     "pen": pen if _pen_active(pen) else None, "start": len(ctx), "q": tree.q, "tree": tree}
                         tree_full = tree
                         lg, vms, tree = _verify_tree(par, eng, block, tree.parents, pos, tree, q=nq,
                                                      walk=wspec)
@@ -3496,9 +3496,9 @@ def _generate_stream(prompt: torch.Tensor, max_new: int, eos: set[int], think=No
                         path, new = sampler.tree_walk_logits(lg, tree.tokens, tree.parents,
                                                              start=len(ctx), q=tree.q)
                     else:
-                        # a graphed verify took the argmax itself; a penalty changed the
-                        # logits after it, so then the loop takes it
-                        picks_d = eng.picks if eng.picks is not None and pen is None else None
+                        # a graphed verify took the argmax itself; an active logit processor changed
+                        # the logits after it, so then the loop takes it
+                        picks_d = eng.picks if eng.picks is not None and not _pen_active(pen) else None
                         picks_t = (picks_d if picks_d is not None else lg.argmax(-1)).tolist()
                         path, new = walk.accept_tree(tree, picks_t)
                     accepted = len(path) - 1
@@ -7344,6 +7344,25 @@ def _give_way_hold(streak: int, long: bool = True) -> float:
     return min(float(hi), float(lo) * 2 ** min(max(0, int(streak) - 1), 30))
 
 
+def _pen_active(pen) -> bool:
+    """Whether `pen` can still modify logits on the next step (`InThinkBan` turns inactive once `</think>` commits)."""
+    return pen is not None and bool(getattr(pen, "active", True))
+
+
+def _keep_pen(pen) -> None:
+    """SRV-709: logit-processor state (`InThinkBan`, `Constraint`, `LogitChain`, `PenaltyState`)
+    survives a lane's continuation: the resumed `generate_stream` calls `pen.seed(prompt + produced)`,
+    which would reset `thinking` / DFA state back to start. Suppress that single `seed` call so
+    committed state across `produced` is preserved while later fresh runs still seed normally."""
+    if pen is None or not hasattr(pen, "seed"):
+        return
+
+    def seed(_ids):
+        del pen.seed
+        return None
+    pen.seed = seed
+
+
 def _keep_think(think) -> None:
     """SRV-709: the thinking budget's count and state survive a lane's continuation: the generation
     that reads prompt + text again arms it with `start`, which would count the thinking from 0 and
@@ -10343,7 +10362,7 @@ class Handler(BaseHTTPRequestHandler):
         return False
 
     def _recomputing(self, pool, cid: str, rec, stream: bool, prompt, max_new: int, think, make,
-                     admit: dict | None = None, deadline=None):
+                     admit: dict | None = None, deadline=None, pen=None):
         """SRV-709: the tokens of `make(prompt, max_new)`; when the KV pool refuses this lane's next
         pages and other lanes run, the lane gives its memory back (`_kv_give_back_own`), waits at
         the head of the admission's line (`Admission.first`) and goes on with `make(prompt + its
@@ -10435,6 +10454,7 @@ class Handler(BaseHTTPRequestHandler):
                         from None
                 if produced:
                     _keep_think(think)
+                    _keep_pen(pen)
                 st["resumed"] += 1
                 print(f"[kv-pool] {cid} goes on: reads its {int(cur.numel()):,} tokens again",
                       flush=True)
@@ -12413,15 +12433,20 @@ class Handler(BaseHTTPRequestHandler):
             if STATE.get("disk_cache") is not None and not micro:
                 diskcache_mod.refresh(STATE)
                 disk_tag = diskcache_mod.request_tag(plan, rec.client_kind, prompt_ids, tok)
+            te = _think_end_id(think)
+            ban_think = _ban_in_think_ids(tok, eos, ac, te) if (in_think and te is not None) else ()
             if gram is not None:
                 # the constraint joins the penalties as the last logit processor: every decision
                 # site already calls `pen`, so the loop is unchanged
-                te = _think_end_id(think)
-                ban_think = _ban_in_think_ids(tok, eos, ac, te) if (in_think and te is not None) else ()
                 cons = grammar_mod.Constraint(gram, eos, STATE.get("device", "cuda"),
                                               think_end=te, in_think=in_think,
                                               ban_in_think=ban_think)
                 pen = cons if pen is None else grammar_mod.LogitChain([pen, cons])
+            elif ban_think:
+                # Unconditional in-<think> EOS ban: prevent terminating inside an unclosed
+                # reasoning block even without an active grammar constraint; think_end stays legal.
+                ban = grammar_mod.InThinkBan(ban_think, think_end=te, in_think=True)
+                pen = ban if pen is None else grammar_mod.LogitChain([pen, ban])
 
             # The exact-prompt response cache. Greedy decoding is a function of (prompt, params),
             # so an identical request has an identical answer and this is memoisation rather than
@@ -12508,7 +12533,7 @@ class Handler(BaseHTTPRequestHandler):
                         lambda p, n: generate_stream(p, n, eos, budget_state, disk_id, deadline,
                                                      pen=pen, pstop=guard, sampler=samp,
                                                      on_prefill=watch, **kw),
-                        admit=admit_kw, deadline=deadline))
+                        admit=admit_kw, deadline=deadline, pen=pen))
                 return rec.track(generate_stream(prompt, max_new, eos, budget_state, disk_id,
                                                  deadline, pen=pen, pstop=guard, sampler=samp,
                                                  on_prefill=watch, **kw))

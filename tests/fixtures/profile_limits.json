@@ -142,6 +142,11 @@
    "MEM_PEAK_GIB": "94",
    "QSE_ENGINE_ALLOC_CONF": "expandable_segments:True"
   },
+  "loop4hc-v31-qwen4-35b-a3b-nvfp4": {
+   "MEM_CEILING_GIB": "84",
+   "MEM_PEAK_GIB": "94",
+   "QSE_ENGINE_ALLOC_CONF": "expandable_segments:True"
+  },
   "minicpm5-15b-a2.5b-bf16": {
    "MEM_CEILING_GIB": "64",
    "MEM_PEAK_GIB": "72",

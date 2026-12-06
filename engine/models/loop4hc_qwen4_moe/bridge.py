@@ -280,13 +280,45 @@ if _HAVE_TRITON:
             _tl.store(OUT_ptr + m * s_om + h * s_oh + offs, acc, mask=mask)
 
     @_triton.jit
+    def _row_invariant_bailout_gate_kernel(
+        BASE_ptr, TILDE_ptr, W_ptr, B_ptr, OUT_ptr,
+        HC, H, s_bm, s_bh, s_tm, s_th, eps, bailout_max,
+        BLOCK_D: _tl.constexpr,
+    ):
+        """1-program-per-row FP32 per-token bailout gate with per-stream RMSNorm over `H`."""
+        pid_m = _tl.program_id(0)
+        acc_z = 0.0
+        for h in range(HC):
+            sq_vec = _tl.zeros((BLOCK_D,), dtype=_tl.float32)
+            dot_vec = _tl.zeros((BLOCK_D,), dtype=_tl.float32)
+            b_base = BASE_ptr + pid_m * s_bm + h * s_bh
+            t_base = TILDE_ptr + pid_m * s_tm + h * s_th
+            w_base = W_ptr + h * H
+            for d0 in range(0, H, BLOCK_D):
+                offs = d0 + _tl.arange(0, BLOCK_D)
+                mask = offs < H
+                bv = _tl.load(b_base + offs, mask=mask, other=0.0).to(_tl.float32)
+                tv = _tl.load(t_base + offs, mask=mask, other=0.0).to(_tl.float32)
+                wv = _tl.load(w_base + offs, mask=mask, other=0.0).to(_tl.float32)
+                dv = tv - bv
+                sq_vec += dv * dv
+                dot_vec += dv * wv
+            inv_rms = _tl.rsqrt(_tl.sum(sq_vec, axis=0) / H + eps)
+            acc_z += _tl.sum(dot_vec, axis=0) * inv_rms
+        bias = _tl.load(B_ptr).to(_tl.float32)
+        z = acc_z + bias
+        ez = _tl.exp(-_tl.abs(z))
+        sig = _tl.where(z >= 0.0, 1.0 / (1.0 + ez), ez / (1.0 + ez))
+        _tl.store(OUT_ptr + pid_m, bailout_max * sig)
+
+    @_triton.jit
     def _row_invariant_bridge_blend_kernel(
-        BASE_ptr, TILDE_ptr, DELTA_ptr, G1_ptr, G2_ptr, OUT_ptr,
+        BASE_ptr, TILDE_ptr, DELTA_ptr, G1_ptr, G2_ptr, BAIL_ptr, OUT_ptr,
         HC, H,
         s_bm, s_bh, s_tm, s_th, s_dm, s_dh, s_gh, s_om, s_oh,
-        OUT_DTYPE: _tl.constexpr, BLOCK_D: _tl.constexpr,
+        HAS_BAIL: _tl.constexpr, OUT_DTYPE: _tl.constexpr, BLOCK_D: _tl.constexpr,
     ):
-        """Fused FP32 bridge residual blend `(base + g1*(tilde - base) + g2*delta).to(orig_dtype)`."""
+        """Fused FP32 bridge residual blend `(base + b_t*(g1*(tilde - base) + g2*delta)).to(orig_dtype)`."""
         pid_mh = _tl.program_id(0)
         pid_d = _tl.program_id(1)
         m = pid_mh // HC
@@ -298,7 +330,11 @@ if _HAVE_TRITON:
         dv = _tl.load(DELTA_ptr + m * s_dm + h * s_dh + offs, mask=mask, other=0.0).to(_tl.float32)
         g1 = _tl.load(G1_ptr + h * s_gh + offs, mask=mask, other=0.0).to(_tl.float32)
         g2 = _tl.load(G2_ptr + h * s_gh + offs, mask=mask, other=0.0).to(_tl.float32)
-        out = bv + g1 * (tv - bv) + g2 * dv
+        if HAS_BAIL:
+            bt = _tl.load(BAIL_ptr + m).to(_tl.float32)
+            out = bv + bt * (g1 * (tv - bv) + g2 * dv)
+        else:
+            out = bv + g1 * (tv - bv) + g2 * dv
         if OUT_DTYPE == 1:
             _tl.store(OUT_ptr + m * s_om + h * s_oh + offs, out.to(_tl.bfloat16), mask=mask)
         elif OUT_DTYPE == 2:
@@ -553,6 +589,32 @@ def _row_invariant_depth_attn(
     return out
 
 
+def _row_invariant_bailout_gate(
+    base: torch.Tensor,
+    tilde: torch.Tensor,
+    w: torch.Tensor,
+    b: torch.Tensor,
+    bailout_max: float,
+    eps: float,
+) -> torch.Tensor:
+    """Row-invariant FP32 per-token bailout gate with per-stream RMSNorm over `H` -> `[M]`."""
+    M, hc, H = int(base.shape[0]), int(base.shape[1]), int(base.shape[2])
+    if M == 0:
+        return torch.empty((0,), dtype=torch.float32, device=base.device)
+    bc = base.contiguous()
+    tc = tilde.contiguous()
+    wc = w.contiguous()
+    bias_c = b.contiguous()
+    out = torch.empty((M,), dtype=torch.float32, device=bc.device)
+    _row_invariant_bailout_gate_kernel[(M,)](
+        bc, tc, wc, bias_c, out,
+        hc, H, bc.stride(0), bc.stride(1), tc.stride(0), tc.stride(1),
+        float(eps), float(bailout_max),
+        BLOCK_D=1024, num_warps=4,
+    )
+    return out
+
+
 def _row_invariant_bridge_blend(
     base: torch.Tensor,
     tilde: torch.Tensor,
@@ -560,8 +622,9 @@ def _row_invariant_bridge_blend(
     g1: torch.Tensor,
     g2: torch.Tensor,
     out_dtype: torch.dtype,
+    bailout: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Row-invariant FP32 bridge blend `(base + g1*(tilde - base) + g2*delta).to(out_dtype)`."""
+    """Row-invariant FP32 bridge blend `(base + b_t*(g1*(tilde - base) + g2*delta)).to(out_dtype)`."""
     M, hc, H = int(base.shape[0]), int(base.shape[1]), int(base.shape[2])
     if M == 0:
         return torch.empty((0, hc, H), dtype=out_dtype, device=base.device)
@@ -570,16 +633,17 @@ def _row_invariant_bridge_blend(
     dc = delta.contiguous()
     g1c = g1.contiguous()
     g2c = g2.contiguous()
+    bailc = bailout.contiguous() if bailout is not None else bc
     out = torch.empty((M, hc, H), dtype=out_dtype, device=bc.device)
     bd = 256
     _row_invariant_bridge_blend_kernel[(M * hc, (H + bd - 1) // bd)](
-        bc, tc, dc, g1c, g2c, out, hc, H,
+        bc, tc, dc, g1c, g2c, bailc, out, hc, H,
         bc.stride(0), bc.stride(1),
         tc.stride(0), tc.stride(1),
         dc.stride(0), dc.stride(1),
         g1c.stride(0),
         out.stride(0), out.stride(1),
-        OUT_DTYPE=_dtype_code(out_dtype), BLOCK_D=bd, num_warps=4,
+        HAS_BAIL=(bailout is not None), OUT_DTYPE=_dtype_code(out_dtype), BLOCK_D=bd, num_warps=4,
     )
     return out
 
@@ -602,6 +666,50 @@ def _rms_match_per_stream_fp32(src: torch.Tensor, ref: torch.Tensor, eps: float 
     src_rms = torch.sqrt(torch.mean(sf * sf, dim=-1, keepdim=True) + eps)
     ref_rms = torch.sqrt(torch.mean(rf * rf, dim=-1, keepdim=True) + eps)
     return sf * (ref_rms / src_rms)
+
+
+def _bailout_gate_fp32(
+    base: torch.Tensor,
+    tilde: torch.Tensor,
+    w: torch.Tensor,
+    b: torch.Tensor,
+    bailout_max: float,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """FP32 per-token bailout gate `g_max * sigmoid(w^T flatten(RMSNorm_per_stream(tilde - base)) + b)` -> `[M, 1, 1]`."""
+    M = int(base.shape[0])
+    d_norm = _unweighted_rmsnorm_fp32(tilde.float() - base.float(), eps=eps).reshape(M, -1)
+    z = torch.mm(d_norm, w.float().unsqueeze(-1)) + b.float().reshape(1, 1)
+    return (float(bailout_max) * torch.sigmoid(z)).unsqueeze(-1)
+
+
+def _extract_bailout_tensors(
+    tensors: Dict[str, torch.Tensor],
+    pfx: str,
+    stream_dim: int,
+    default_max: float,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, float]:
+    """Read optional `(bailout_w, bailout_b, bailout_max)` from a Loop4-HC sidecar dict."""
+    wk, bk = f"{pfx}bailout_w", f"{pfx}bailout_b"
+    has_w, has_b = wk in tensors, bk in tensors
+    if has_w != has_b:
+        raise ValueError(f"partial bailout gate under {pfx!r}: expected both {wk!r} and {bk!r}")
+    if not has_w:
+        return None, None, float(default_max)
+    bw = tensors[wk].float().reshape(-1)
+    bb = tensors[bk].float().reshape(-1)
+    if int(bw.numel()) != int(stream_dim):
+        raise ValueError(f"{wk!r} has {bw.numel()} elements, expected {stream_dim}")
+    if int(bb.numel()) != 1:
+        raise ValueError(f"{bk!r} has {bb.numel()} elements, expected 1")
+    bmax = float(default_max)
+    for mk in (f"{pfx}bailout_max", f"{pfx}bailout_gate_max", "bailout_max", "bailout_gate_max"):
+        if mk in tensors:
+            bmax = float(tensors[mk].float().reshape(-1)[0].item())
+            break
+    if not math.isfinite(bmax) or bmax < 0.0:
+        raise ValueError(f"bailout_max must be finite and >= 0, got {bmax!r}")
+    return bw, bb, bmax
 
 
 def apply_loop_cd_hidden(
@@ -665,6 +773,8 @@ class Loop4HCPreFoldedWorkspaceEntry(nn.Module):
         query_dim: int = 64,
         num_candidates: int = 2,
         eps: float = 1e-6,
+        use_rms_match_delta: bool = True,
+        bailout_max: float = 0.15,
     ) -> None:
         super().__init__()
         self.hc_count = int(hc_count)
@@ -674,6 +784,8 @@ class Loop4HCPreFoldedWorkspaceEntry(nn.Module):
         self.query_dim = int(query_dim)
         self.num_candidates = int(num_candidates)
         self.eps = float(eps)
+        self.use_rms_match_delta = bool(use_rms_match_delta)
+        self.bailout_max = float(bailout_max)
 
         self.register_buffer("q_proj", torch.zeros(self.hc_count, self.hidden_size, self.query_dim, dtype=torch.float32))
         self.register_buffer("k_proj", torch.zeros(self.hc_count, self.hidden_size, self.query_dim, dtype=torch.float32))
@@ -685,6 +797,12 @@ class Loop4HCPreFoldedWorkspaceEntry(nn.Module):
         self.register_buffer("entry_b_t", torch.zeros(self.rank, self.stream_dim, dtype=torch.float32))
         self.register_buffer("g_open_eff", torch.zeros(self.hc_count, self.hidden_size, dtype=torch.float32))
         self.register_buffer("g_mix_eff", torch.zeros(self.hc_count, self.hidden_size, dtype=torch.float32))
+        self.register_buffer("bailout_w", None)
+        self.register_buffer("bailout_b", None)
+
+    @property
+    def has_bailout(self) -> bool:
+        return self.bailout_w is not None and self.bailout_b is not None
 
     @torch.no_grad()
     def zero_identity_(self) -> None:
@@ -733,6 +851,8 @@ class Loop4HCPreFoldedWorkspaceEntry(nn.Module):
             return got
 
         self.rank = int(tensors[f"{pfx}entry_a"].shape[0])
+        bw, bb, bmax = _extract_bailout_tensors(tensors, pfx, self.stream_dim, self.bailout_max)
+        self.bailout_max = bmax
         if shared is not None:
             self.q_proj = _shared_buf("we.q_proj", lambda: tensors[f"{pfx}q_proj"].float().contiguous().to(dev))
             self.k_proj = _shared_buf("we.k_proj", lambda: tensors[f"{pfx}k_proj"].float().contiguous().to(dev))
@@ -744,6 +864,12 @@ class Loop4HCPreFoldedWorkspaceEntry(nn.Module):
             self.slot_biases = slot_biases.contiguous().to(dev)
             self.g_open_eff = g_open.contiguous().to(dev)
             self.g_mix_eff = g_mix.contiguous().to(dev)
+            if bw is not None and bb is not None:
+                self.bailout_w = _shared_buf("we.bailout_w", lambda: bw.contiguous().to(dev))
+                self.bailout_b = _shared_buf("we.bailout_b", lambda: bb.contiguous().to(dev))
+            else:
+                self.bailout_w = None
+                self.bailout_b = None
         else:
             if self.q_proj.is_meta:
                 self.to_empty(device=dev)
@@ -759,6 +885,12 @@ class Loop4HCPreFoldedWorkspaceEntry(nn.Module):
             self.slot_biases.copy_(slot_biases.to(dev))
             self.g_open_eff.copy_(g_open.to(dev))
             self.g_mix_eff.copy_(g_mix.to(dev))
+            if bw is not None and bb is not None:
+                self.bailout_w = bw.contiguous().to(dev)
+                self.bailout_b = bb.contiguous().to(dev)
+            else:
+                self.bailout_w = None
+                self.bailout_b = None
         self._bf16_shared = shared
         self._bf16_cache: tuple | None = None
 
@@ -813,9 +945,14 @@ class Loop4HCPreFoldedWorkspaceEntry(nn.Module):
         na = _row_invariant_rmsnorm(af, self.norm_a_w1, self.eps, out_dtype=torch.bfloat16).reshape(M, self.stream_dim)
         mid = (torch.mm(ns, ea_s_bf16).float() + torch.mm(na, ea_a_bf16).float()).to(torch.bfloat16)
         delta4 = torch.mm(mid, eb_bf16).reshape(M, hc, H).contiguous()
-        delta_matched = _row_invariant_rms_match(delta4, af, self.eps, out_dtype=io_dt)
+        delta_eff = _row_invariant_rms_match(delta4, af, self.eps, out_dtype=io_dt) if self.use_rms_match_delta else delta4
+        bailout = (
+            _row_invariant_bailout_gate(af, s_tilde, self.bailout_w, self.bailout_b, self.bailout_max, self.eps)
+            if self.has_bailout
+            else None
+        )
 
-        out4 = _row_invariant_bridge_blend(af, s_tilde, delta_matched, self.g_open_eff, self.g_mix_eff, orig_dtype)
+        out4 = _row_invariant_bridge_blend(af, s_tilde, delta_eff, self.g_open_eff, self.g_mix_eff, orig_dtype, bailout=bailout)
         return out4.reshape(M, self.stream_dim)
 
     def _forward_torch_2d(self, anchor_2d: torch.Tensor, prev_2d: List[torch.Tensor]) -> torch.Tensor:
@@ -843,9 +980,13 @@ class Loop4HCPreFoldedWorkspaceEntry(nn.Module):
         na = (_unweighted_rmsnorm_fp32(af, eps=self.eps) * self.norm_a_w1).flatten(-2)
         cat_flat = torch.cat([ns, na], dim=-1)
         delta4 = (torch.mm(torch.mm(cat_flat, self.entry_a_t), self.entry_b_t)).reshape_as(af)
-        delta_matched = _rms_match_per_stream_fp32(delta4, af, eps=self.eps)
+        delta_eff = _rms_match_per_stream_fp32(delta4, af, eps=self.eps) if self.use_rms_match_delta else delta4
 
-        out4 = af + self.g_open_eff * (s_tilde - af) + self.g_mix_eff * delta_matched
+        if self.has_bailout:
+            bt = _bailout_gate_fp32(af, s_tilde, self.bailout_w, self.bailout_b, self.bailout_max, eps=self.eps)
+            out4 = af + bt * (self.g_open_eff * (s_tilde - af) + self.g_mix_eff * delta_eff)
+        else:
+            out4 = af + self.g_open_eff * (s_tilde - af) + self.g_mix_eff * delta_eff
         return out4.flatten(-2).to(orig_dtype)
 
     def _forward_cuda_rowinv_2d(self, anchor_2d: torch.Tensor, prev_2d: List[torch.Tensor]) -> torch.Tensor:
@@ -871,9 +1012,14 @@ class Loop4HCPreFoldedWorkspaceEntry(nn.Module):
         cat_flat = torch.cat([ns, na], dim=-1)
         mid = _row_invariant_fp32_mm(cat_flat, self.entry_a_t)
         delta4 = _row_invariant_fp32_mm(mid, self.entry_b_t).reshape(M, self.hc_count, self.hidden_size)
-        delta_matched = _row_invariant_rms_match(delta4, af, self.eps)
+        delta_eff = _row_invariant_rms_match(delta4, af, self.eps) if self.use_rms_match_delta else delta4
+        bailout = (
+            _row_invariant_bailout_gate(af, s_tilde, self.bailout_w, self.bailout_b, self.bailout_max, self.eps)
+            if self.has_bailout
+            else None
+        )
 
-        out4 = _row_invariant_bridge_blend(af, s_tilde, delta_matched, self.g_open_eff, self.g_mix_eff, orig_dtype)
+        out4 = _row_invariant_bridge_blend(af, s_tilde, delta_eff, self.g_open_eff, self.g_mix_eff, orig_dtype, bailout=bailout)
         return out4.reshape(M, self.stream_dim)
 
     def forward(self, anchor: torch.Tensor, prev_states: List[torch.Tensor]) -> torch.Tensor:
@@ -921,6 +1067,8 @@ class Loop4HCPreFoldedCrossPassMixer(nn.Module):
         query_dim: int = 64,
         num_candidates: int = 2,
         eps: float = 1e-6,
+        use_rms_match_delta: bool = True,
+        bailout_max: float = 0.15,
     ) -> None:
         super().__init__()
         self.hc_count = int(hc_count)
@@ -930,6 +1078,8 @@ class Loop4HCPreFoldedCrossPassMixer(nn.Module):
         self.query_dim = int(query_dim)
         self.num_candidates = int(num_candidates)
         self.eps = float(eps)
+        self.use_rms_match_delta = bool(use_rms_match_delta)
+        self.bailout_max = float(bailout_max)
 
         self.register_buffer("q_proj", torch.zeros(self.hc_count, self.hidden_size, self.query_dim, dtype=torch.float32))
         self.register_buffer("k_proj", torch.zeros(self.hc_count, self.hidden_size, self.query_dim, dtype=torch.float32))
@@ -940,6 +1090,12 @@ class Loop4HCPreFoldedCrossPassMixer(nn.Module):
         self.register_buffer("mix_b_t", torch.zeros(self.rank, self.stream_dim, dtype=torch.float32))
         self.register_buffer("g_state_eff", torch.zeros(self.hc_count, self.hidden_size, dtype=torch.float32))
         self.register_buffer("gamma_eff", torch.zeros(self.hc_count, self.hidden_size, dtype=torch.float32))
+        self.register_buffer("bailout_w", None)
+        self.register_buffer("bailout_b", None)
+
+    @property
+    def has_bailout(self) -> bool:
+        return self.bailout_w is not None and self.bailout_b is not None
 
     @torch.no_grad()
     def zero_identity_(self) -> None:
@@ -989,6 +1145,8 @@ class Loop4HCPreFoldedCrossPassMixer(nn.Module):
             return got
 
         self.rank = int(tensors[f"{pfx}mix_a"].shape[0])
+        bw, bb, bmax = _extract_bailout_tensors(tensors, pfx, self.stream_dim, self.bailout_max)
+        self.bailout_max = bmax
         if shared is not None:
             self.q_proj = _shared_buf(f"mx.{layer_id}.q_proj", lambda: tensors[f"{pfx}q_proj"].float().contiguous().to(dev))
             self.k_proj = _shared_buf(f"mx.{layer_id}.k_proj", lambda: tensors[f"{pfx}k_proj"].float().contiguous().to(dev))
@@ -999,6 +1157,12 @@ class Loop4HCPreFoldedCrossPassMixer(nn.Module):
             self.slot_biases = slot_biases.contiguous().to(dev)
             self.g_state_eff = g_state.contiguous().to(dev)
             self.gamma_eff = gamma.contiguous().to(dev)
+            if bw is not None and bb is not None:
+                self.bailout_w = _shared_buf(f"mx.{layer_id}.bailout_w", lambda: bw.contiguous().to(dev))
+                self.bailout_b = _shared_buf(f"mx.{layer_id}.bailout_b", lambda: bb.contiguous().to(dev))
+            else:
+                self.bailout_w = None
+                self.bailout_b = None
         else:
             if self.q_proj.is_meta:
                 self.to_empty(device=dev)
@@ -1013,6 +1177,12 @@ class Loop4HCPreFoldedCrossPassMixer(nn.Module):
             self.slot_biases.copy_(slot_biases.to(dev))
             self.g_state_eff.copy_(g_state.to(dev))
             self.gamma_eff.copy_(gamma.to(dev))
+            if bw is not None and bb is not None:
+                self.bailout_w = bw.contiguous().to(dev)
+                self.bailout_b = bb.contiguous().to(dev)
+            else:
+                self.bailout_w = None
+                self.bailout_b = None
         self._bf16_shared = shared
         self._bf16_cache: tuple | None = None
 
@@ -1065,9 +1235,14 @@ class Loop4HCPreFoldedCrossPassMixer(nn.Module):
         u_flat = _row_invariant_rmsnorm(m_tilde, self.norm_w1, self.eps, out_dtype=torch.bfloat16).reshape(M, self.stream_dim)
         mid = torch.mm(u_flat, ma_bf16)
         delta4 = torch.mm(mid, mb_bf16).reshape(M, hc, H).contiguous()
-        delta_matched = _row_invariant_rms_match(delta4, xf, self.eps, out_dtype=io_dt)
+        delta_eff = _row_invariant_rms_match(delta4, xf, self.eps, out_dtype=io_dt) if self.use_rms_match_delta else delta4
+        bailout = (
+            _row_invariant_bailout_gate(xf, m_tilde, self.bailout_w, self.bailout_b, self.bailout_max, self.eps)
+            if self.has_bailout
+            else None
+        )
 
-        out4 = _row_invariant_bridge_blend(xf, m_tilde, delta_matched, self.g_state_eff, self.gamma_eff, orig_dtype)
+        out4 = _row_invariant_bridge_blend(xf, m_tilde, delta_eff, self.g_state_eff, self.gamma_eff, orig_dtype, bailout=bailout)
         return out4.reshape(M, self.stream_dim)
 
     def _forward_torch_2d(self, x_2d: torch.Tensor, prev_2d: List[torch.Tensor]) -> torch.Tensor:
@@ -1093,9 +1268,13 @@ class Loop4HCPreFoldedCrossPassMixer(nn.Module):
 
         u_flat = (_unweighted_rmsnorm_fp32(m_tilde, eps=self.eps) * self.norm_w1).flatten(-2)
         delta4 = (torch.mm(torch.mm(u_flat, self.mix_a_t), self.mix_b_t)).reshape_as(xf)
-        delta_matched = _rms_match_per_stream_fp32(delta4, xf, eps=self.eps)
+        delta_eff = _rms_match_per_stream_fp32(delta4, xf, eps=self.eps) if self.use_rms_match_delta else delta4
 
-        out4 = xf + self.g_state_eff * (m_tilde - xf) + self.gamma_eff * delta_matched
+        if self.has_bailout:
+            bt = _bailout_gate_fp32(xf, m_tilde, self.bailout_w, self.bailout_b, self.bailout_max, eps=self.eps)
+            out4 = xf + bt * (self.g_state_eff * (m_tilde - xf) + self.gamma_eff * delta_eff)
+        else:
+            out4 = xf + self.g_state_eff * (m_tilde - xf) + self.gamma_eff * delta_eff
         return out4.flatten(-2).to(orig_dtype)
 
     def _forward_cuda_rowinv_2d(self, x_2d: torch.Tensor, prev_2d: List[torch.Tensor]) -> torch.Tensor:
@@ -1119,9 +1298,14 @@ class Loop4HCPreFoldedCrossPassMixer(nn.Module):
         u_flat = _row_invariant_rmsnorm(m_tilde, self.norm_w1, self.eps).reshape(M, self.stream_dim)
         mid = _row_invariant_fp32_mm(u_flat, self.mix_a_t)
         delta4 = _row_invariant_fp32_mm(mid, self.mix_b_t).reshape(M, self.hc_count, self.hidden_size)
-        delta_matched = _row_invariant_rms_match(delta4, xf, self.eps)
+        delta_eff = _row_invariant_rms_match(delta4, xf, self.eps) if self.use_rms_match_delta else delta4
+        bailout = (
+            _row_invariant_bailout_gate(xf, m_tilde, self.bailout_w, self.bailout_b, self.bailout_max, self.eps)
+            if self.has_bailout
+            else None
+        )
 
-        out4 = _row_invariant_bridge_blend(xf, m_tilde, delta_matched, self.g_state_eff, self.gamma_eff, orig_dtype)
+        out4 = _row_invariant_bridge_blend(xf, m_tilde, delta_eff, self.g_state_eff, self.gamma_eff, orig_dtype, bailout=bailout)
         return out4.reshape(M, self.stream_dim)
 
     def forward(self, x: torch.Tensor, prev_taps: List[torch.Tensor]) -> torch.Tensor:
@@ -1197,6 +1381,10 @@ class LoopAction:
             out["mixer_cands"] = self.mixer.num_candidates
             out["mixer_rank"] = self.mixer.rank
             out["mixer_qdim"] = self.mixer.query_dim
+            if not self.mixer.use_rms_match_delta:
+                out["mixer_rms_match_delta"] = False
+            if self.mixer.has_bailout:
+                out["mixer_bailout_max"] = repr(float(self.mixer.bailout_max))
         if self.save_tap_layer is not None:
             out["save_tap_layer"] = self.save_tap_layer
         if self.clear_tap_layer is not None:
@@ -1207,6 +1395,10 @@ class LoopAction:
             out["we_cands"] = self.workspace_entry.num_candidates
             out["we_rank"] = self.workspace_entry.rank
             out["we_qdim"] = self.workspace_entry.query_dim
+            if not self.workspace_entry.use_rms_match_delta:
+                out["we_rms_match_delta"] = False
+            if self.workspace_entry.has_bailout:
+                out["we_bailout_max"] = repr(float(self.workspace_entry.bailout_max))
         if self.loop_cd_omega_buf is not None:
             out["loop_cd_omega"] = repr(float(self.loop_cd_omega))
         if self.clear_lbuf:

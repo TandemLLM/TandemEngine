@@ -364,6 +364,8 @@ def _build_bridges(
             query_dim=cfg.query_dim,
             num_candidates=p + 1,
             eps=cfg.rms_norm_eps,
+            use_rms_match_delta=cfg.use_rms_match_delta,
+            bailout_max=cfg.bailout_max,
         )
         if sidecar_tensors is not None:
             we.load_from_ckpt(sidecar_tensors, p_idx=p_idx, rem_idx=rem_idx, dev=dev, shared=shared_bufs)
@@ -382,6 +384,8 @@ def _build_bridges(
                 query_dim=cfg.query_dim,
                 num_candidates=p + 1,
                 eps=cfg.rms_norm_eps,
+                use_rms_match_delta=cfg.use_rms_match_delta,
+                bailout_max=cfg.bailout_max,
             )
             if sidecar_tensors is not None:
                 mx.load_from_ckpt(sidecar_tensors, layer_id=mlid, p_idx=p_idx, rem_idx=rem_idx, dev=dev, shared=shared_bufs)
@@ -611,11 +615,12 @@ def _head_hook(srv):
 
 def _profile_of(path: str) -> str:
     low = os.path.basename(os.path.abspath(path)).lower()
+    ver = "v31" if ("v31" in low or "v3.1" in low) else "v30"
     if "nvfp4" in low:
-        return "loop4hc-v30-qwen4-35b-a3b-nvfp4"
+        return f"loop4hc-{ver}-qwen4-35b-a3b-nvfp4"
     if "fp8" in low:
-        return "loop4hc-v30-qwen4-35b-a3b-fp8"
-    return f"loop4hc-v30-qwen4-35b-a3b-{low}"
+        return f"loop4hc-{ver}-qwen4-35b-a3b-fp8"
+    return f"loop4hc-{ver}-qwen4-35b-a3b-{low}"
 
 
 def _cost_model(srv) -> CostModel:

@@ -869,11 +869,108 @@ class Constraint:
         self._apply(lg, [self._row_mask(s, th, lg[j]) for j, (s, th) in enumerate(at)])
 
 
+class InThinkBan:
+    """Lightweight logit processor forbidding selected tokens while a reasoning block is open.
+
+    Implements the same `PenaltyState` / `Constraint` / `LogitChain` protocol (`seed`, `commit`,
+    `apply_single`, `apply_chain`, `apply_tree`, `.mask`): while `thinking` is True, every id in
+    `ban_ids` is masked to `-inf` while `think_end` stays unmasked. Once `think_end` is stepped in
+    a chain/tree path or committed via `commit()`, masking turns off so EOS is allowed immediately
+    after reasoning closes. Draft evaluations never mutate `self.thinking`, so speculative
+    rollbacks leave state intact.
+    """
+
+    def __init__(self, ban_ids, think_end: int | None = None, in_think: bool = True):
+        self.think_end = int(think_end) if think_end is not None else None
+        self.in_think = bool(in_think)
+        self.ban_ids = tuple(sorted({
+            int(t) for t in ban_ids
+            if int(t) >= 0 and int(t) != self.think_end
+        }))
+        self.thinking = self.in_think
+        self.mask = True                                # PenaltyState's flag; unused here
+        self._idx = None
+        self._idx_key = None
+
+    def key(self) -> tuple:
+        return ("in_think_ban", self.think_end, self.ban_ids)
+
+    @property
+    def active(self) -> bool:
+        return bool(self.thinking and self.think_end is not None and self.ban_ids)
+
+    def seed(self, ids) -> None:
+        self.thinking = self.in_think
+
+    def commit(self, ids) -> None:
+        if not self.thinking or self.think_end is None:
+            return
+        for t in ids:
+            if int(t) == self.think_end:
+                self.thinking = False
+                break
+
+    def _ban_index(self, device, vocab: int):
+        key = (device, int(vocab))
+        if self._idx_key != key:
+            import torch
+            valid = [t for t in self.ban_ids if 0 <= t < vocab]
+            self._idx = torch.tensor(valid, dtype=torch.long, device=device) if valid else None
+            self._idx_key = key
+        return self._idx
+
+    def _mask_rows(self, lg, rows: list[int]) -> None:
+        if not rows:
+            return
+        idx = self._ban_index(lg.device, lg.shape[-1])
+        if idx is None:
+            return
+        if len(rows) == lg.shape[0]:
+            lg.index_fill_(1, idx, float("-inf"))
+            return
+        if rows[-1] == len(rows) - 1 and rows[0] == 0:
+            lg[:len(rows)].index_fill_(1, idx, float("-inf"))
+            return
+        for r in rows:
+            lg[r].index_fill_(0, idx, float("-inf"))
+
+    def apply_single(self, row) -> None:
+        if not self.thinking or self.think_end is None or not self.ban_ids:
+            return
+        idx = self._ban_index(row.device, row.shape[-1])
+        if idx is not None:
+            row.index_fill_(0, idx, float("-inf"))
+
+    def apply_chain(self, lg, draft) -> None:
+        if not self.thinking or self.think_end is None or not self.ban_ids:
+            return
+        thinking = self.thinking
+        rows: list[int] = []
+        for i in range(lg.shape[0]):
+            if thinking:
+                rows.append(i)
+            if i < len(draft) and thinking and int(draft[i]) == self.think_end:
+                thinking = False
+        self._mask_rows(lg, rows)
+
+    def apply_tree(self, lg, tree) -> None:
+        if not self.thinking or self.think_end is None or not self.ban_ids:
+            return
+        at = [self.thinking]
+        for j in range(1, lg.shape[0]):
+            at.append(at[tree.parents[j]] and int(tree.tokens[j]) != self.think_end)
+        self._mask_rows(lg, [j for j, th in enumerate(at) if th])
+
+
 class LogitChain:
     """Several logit processors called as one, in order (the penalties, then a constraint)."""
 
     def __init__(self, procs):
         self.procs = list(procs)
+
+    @property
+    def active(self) -> bool:
+        return any(getattr(p, "active", True) for p in self.procs)
 
     @property
     def mask(self):

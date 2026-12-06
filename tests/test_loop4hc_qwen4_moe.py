@@ -58,6 +58,20 @@ def _ref_clamp(idx: int, n_slots: int) -> int:
     return 0 if n_slots <= 0 else max(0, min(int(idx), n_slots - 1))
 
 
+def _ref_bailout_gate(
+    base: torch.Tensor,
+    tilde: torch.Tensor,
+    w: torch.Tensor,
+    b: torch.Tensor,
+    bailout_max: float,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    prefix = base.shape[:-2]
+    d_norm = _ref_unweighted_rmsnorm(tilde.float() - base.float(), eps=eps).reshape(*prefix, -1)
+    z = (d_norm @ w.float().unsqueeze(-1)) + b.float().reshape(1)
+    return (float(bailout_max) * torch.sigmoid(z)).unsqueeze(-1)
+
+
 def _ref_workspace_entry(
     tensors: dict[str, torch.Tensor],
     anchor: torch.Tensor,
@@ -69,6 +83,8 @@ def _ref_workspace_entry(
     hidden_size: int,
     query_dim: int,
     eps: float = 1e-6,
+    use_rms_match_delta: bool = True,
+    bailout_max: float = 0.15,
 ) -> torch.Tensor:
     """Verbatim standalone FP32 reference for Depth-AttnRes WorkspaceEntry."""
     pfx = "workspace_entry."
@@ -118,8 +134,24 @@ def _ref_workspace_entry(
     ns = (_ref_unweighted_rmsnorm(s_tilde, eps) * norm_s_w1).flatten(-2)
     na = (_ref_unweighted_rmsnorm(af, eps) * norm_a_w1).flatten(-2)
     delta4 = ((torch.cat([ns, na], dim=-1) @ entry_a_t) @ entry_b_t).reshape_as(af)
-    delta_matched = _ref_rms_match(delta4, af, eps)
-    out4 = af + g_open * (s_tilde - af) + g_mix * delta_matched
+    delta_eff = _ref_rms_match(delta4, af, eps) if use_rms_match_delta else delta4
+    if f"{pfx}bailout_w" in tensors:
+        bmax = (
+            float(tensors[f"{pfx}bailout_max"].float().reshape(-1)[0].item())
+            if f"{pfx}bailout_max" in tensors
+            else float(tensors["bailout_max"].float().reshape(-1)[0].item())
+            if "bailout_max" in tensors
+            else float(bailout_max)
+        )
+        bt = _ref_bailout_gate(
+            af, s_tilde,
+            tensors[f"{pfx}bailout_w"].float().to(dev),
+            tensors[f"{pfx}bailout_b"].float().to(dev),
+            bmax, eps=eps,
+        )
+        out4 = af + bt * (g_open * (s_tilde - af) + g_mix * delta_eff)
+    else:
+        out4 = af + g_open * (s_tilde - af) + g_mix * delta_eff
     return out4.flatten(-2).to(orig_dtype)
 
 
@@ -135,6 +167,8 @@ def _ref_cross_pass_mixer(
     hidden_size: int,
     query_dim: int,
     eps: float = 1e-6,
+    use_rms_match_delta: bool = True,
+    bailout_max: float = 0.15,
 ) -> torch.Tensor:
     """Verbatim standalone FP32 reference for Depth-AttnRes CrossPassMixer."""
     pfx = f"cross_pass_mixers.{layer_id}."
@@ -182,8 +216,24 @@ def _ref_cross_pass_mixer(
 
     u_flat = (_ref_unweighted_rmsnorm(m_tilde, eps) * norm_w1).flatten(-2)
     delta4 = ((u_flat @ mix_a_t) @ mix_b_t).reshape_as(xf)
-    delta_matched = _ref_rms_match(delta4, xf, eps)
-    out4 = xf + g_state * (m_tilde - xf) + gamma * delta_matched
+    delta_eff = _ref_rms_match(delta4, xf, eps) if use_rms_match_delta else delta4
+    if f"{pfx}bailout_w" in tensors:
+        bmax = (
+            float(tensors[f"{pfx}bailout_max"].float().reshape(-1)[0].item())
+            if f"{pfx}bailout_max" in tensors
+            else float(tensors["bailout_max"].float().reshape(-1)[0].item())
+            if "bailout_max" in tensors
+            else float(bailout_max)
+        )
+        bt = _ref_bailout_gate(
+            xf, m_tilde,
+            tensors[f"{pfx}bailout_w"].float().to(dev),
+            tensors[f"{pfx}bailout_b"].float().to(dev),
+            bmax, eps=eps,
+        )
+        out4 = xf + bt * (g_state * (m_tilde - xf) + gamma * delta_eff)
+    else:
+        out4 = xf + g_state * (m_tilde - xf) + gamma * delta_eff
     return out4.flatten(-2).to(orig_dtype)
 
 
@@ -648,6 +698,8 @@ def _ref_loop4hc_forward_full(
                 sidecar, anchor, exits,
                 p_idx=p_idx, rem_idx=rem_idx,
                 hc_count=hc, hidden_size=H, query_dim=cfg.query_dim, eps=eps,
+                use_rms_match_delta=cfg.use_rms_match_delta,
+                bailout_max=cfg.bailout_max,
             )
         else:
             h = anchor
@@ -659,6 +711,8 @@ def _ref_loop4hc_forward_full(
                         sidecar, h, taps[lid],
                         layer_id=lid, p_idx=p_idx, rem_idx=rem_idx,
                         hc_count=hc, hidden_size=H, query_dim=cfg.query_dim, eps=eps,
+                        use_rms_match_delta=cfg.use_rms_match_delta,
+                        bailout_max=cfg.bailout_max,
                     )
                 taps[lid].append(h)
         exits.append(h)
@@ -769,8 +823,7 @@ def test_bridge_numerical_parity_against_reference():
 
 
 # ------------------------------------------------------------------ Test 2: Host E2E (6-layer synthetic)
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-def test_host_e2e_t1_and_zero_init_match_stock_bitwise(dtype: torch.dtype):
+def _run_host_e2e_t1_and_zero_init_match_stock_bitwise(dtype: torch.dtype) -> None:
     raw_stock = _tiny_6layer_raw_config(num_passes=1, as_loop4hc_arch=False)
     cfg_stock = q4_config_from_dict(raw_stock)
     raw_t1 = _tiny_6layer_raw_config(num_passes=1, as_loop4hc_arch=True)
@@ -821,8 +874,12 @@ def test_host_e2e_t1_and_zero_init_match_stock_bitwise(dtype: torch.dtype):
         assert torch.equal(o_3, o_s), f"T=3 zero-init decode != stock ({dtype})"
 
 
-@pytest.mark.parametrize("omega", [0.0, 0.15])
-def test_host_e2e_t3_nonzero_sidecar_reference_parity_and_twin_selfcheck(omega: float):
+def test_host_e2e_t1_and_zero_init_match_stock_bitwise():
+    for dt in (torch.bfloat16, torch.float32):
+        _run_host_e2e_t1_and_zero_init_match_stock_bitwise(dt)
+
+
+def _run_host_e2e_t3_nonzero_sidecar_reference_parity_and_twin_selfcheck(omega: float) -> None:
     raw_t3 = _tiny_6layer_raw_config(num_passes=3, loop_cd_omega=omega, as_loop4hc_arch=True)
     cfg_t3 = l4_config_from_dict(raw_t3)
     raw_t1 = _tiny_6layer_raw_config(num_passes=1, as_loop4hc_arch=False)
@@ -882,6 +939,11 @@ def test_host_e2e_t3_nonzero_sidecar_reference_parity_and_twin_selfcheck(omega: 
     with Recorder() as rec2:
         rt_bf16.decode(extra[0], st_tr, trace=rec2)
     assert rec2.outside() == [], f"ops outside bound Steps during decode: {rec2.outside()[:4]}"
+
+
+def test_host_e2e_t3_nonzero_sidecar_reference_parity_and_twin_selfcheck():
+    for om in (0.0, 0.15):
+        _run_host_e2e_t3_nonzero_sidecar_reference_parity_and_twin_selfcheck(om)
 
 
 # ------------------------------------------------------------------ Test 3: Arch registry, knobs & bundled load()
@@ -973,6 +1035,8 @@ def test_arch_registry_knobs_and_bundled_load(monkeypatch):
 # ------------------------------------------------------------------ Test 4: CUDA row-invariance & CUDA Graph safety
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA GPU")
 def test_cuda_row_invariance_and_cudagraph_safety():
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA GPU")
     from safetensors.torch import load_file
 
     dev = torch.device("cuda")
@@ -1140,3 +1204,257 @@ def test_config_validation_profile_and_bf16_cache_sharing(tmp_path):
     we1.load_from_ckpt(tensors, p_idx=0, rem_idx=1, dev=torch.device("cpu"), shared=shared)
     we2.load_from_ckpt(tensors, p_idx=1, rem_idx=0, dev=torch.device("cpu"), shared=shared)
     assert we1._get_bf16_projs() is we2._get_bf16_projs()
+
+
+# ------------------------------------------------------------------ Test 5: v3.0 compat + v3.1 bailout & delta mode
+def _add_bailout_tensors(
+    sidecar: dict[str, torch.Tensor],
+    *,
+    hc_count: int,
+    hidden_size: int,
+    mixer_layers: tuple[int, ...],
+    bailout_max: float | None = None,
+    seed: int = 909,
+) -> dict[str, torch.Tensor]:
+    g = torch.Generator().manual_seed(seed)
+    out = {k: v.clone() for k, v in sidecar.items()}
+    sd = hc_count * hidden_size
+    out["workspace_entry.bailout_w"] = _rand((sd,), g, 0.2)
+    out["workspace_entry.bailout_b"] = _rand((1,), g, 0.5)
+    if bailout_max is not None:
+        out["workspace_entry.bailout_max"] = torch.tensor([float(bailout_max)], dtype=torch.float32)
+    for lid in mixer_layers:
+        mp = f"cross_pass_mixers.{lid}."
+        out[f"{mp}bailout_w"] = _rand((sd,), g, 0.2)
+        out[f"{mp}bailout_b"] = _rand((1,), g, 0.5)
+        if bailout_max is not None:
+            out[f"{mp}bailout_max"] = torch.tensor([float(bailout_max)], dtype=torch.float32)
+    return out
+
+
+def test_v30_exact_compat_and_v31_bailout_step0_and_row_invariance(tmp_path):
+    from safetensors.torch import save_file
+
+    hc, H, rank, qdim = 4, 64, 16, 8
+    dev = torch.device("cpu")
+    g = torch.Generator().manual_seed(3131)
+
+    # 1) v3.0 exact compatibility (76-tensor sidecar across 4 mixer layers: 16 + 4*15 = 76)
+    v30_layers = (15, 19, 23, 27)
+    v30 = _make_synthetic_sidecar(
+        hc_count=hc, hidden_size=H, entry_rank=rank, mixer_rank=rank,
+        query_dim=qdim, mixer_layers=v30_layers, max_ep=3, seed=77,
+    )
+    assert len(v30) == 76, len(v30)
+
+    for dt in (torch.bfloat16, torch.float32):
+        a4 = _rand((4, hc * H), g, 0.4, dt)
+        s0 = _rand((4, hc * H), g, 0.4, dt)
+        s1 = _rand((4, hc * H), g, 0.4, dt)
+
+        we30 = BR.Loop4HCPreFoldedWorkspaceEntry(hc, H, rank, qdim, num_candidates=3)
+        we30.load_from_ckpt(v30, p_idx=1, rem_idx=0, dev=dev)
+        assert we30.use_rms_match_delta is True and not we30.has_bailout
+        got_we30 = we30(a4[:1], [s0[:1], s1[:1]])
+        ref_we30 = _ref_workspace_entry(
+            v30, a4[:1], [s0[:1], s1[:1]],
+            p_idx=1, rem_idx=0, hc_count=hc, hidden_size=H, query_dim=qdim,
+            use_rms_match_delta=True,
+        )
+        assert torch.equal(got_we30, ref_we30), f"v3.0 WE parity mismatch ({dt})"
+
+        mx30 = BR.Loop4HCPreFoldedCrossPassMixer(hc, H, rank, qdim, num_candidates=3)
+        mx30.load_from_ckpt(v30, layer_id=15, p_idx=1, rem_idx=0, dev=dev)
+        assert mx30.use_rms_match_delta is True and not mx30.has_bailout
+        got_mx30 = mx30(a4[:1], [s0[:1], s1[:1]])
+        ref_mx30 = _ref_cross_pass_mixer(
+            v30, a4[:1], [s0[:1], s1[:1]],
+            layer_id=15, p_idx=1, rem_idx=0, hc_count=hc, hidden_size=H, query_dim=qdim,
+            use_rms_match_delta=True,
+        )
+        assert torch.equal(got_mx30, ref_mx30), f"v3.0 MX parity mismatch ({dt})"
+
+        sc30 = BR.LoopAction(workspace_entry=we30, mixer=mx30, mixer_layer=15).scalars()
+        assert "we_rms_match_delta" not in sc30 and "we_bailout_max" not in sc30
+        assert "mixer_rms_match_delta" not in sc30 and "mixer_bailout_max" not in sc30
+
+        # 2) v3.1 Step-0 identity: use_rms_match_delta=False + non-zero bailout gate + zero-init delta/open
+        v31_step0 = _add_bailout_tensors(v30, hc_count=hc, hidden_size=H, mixer_layers=v30_layers, bailout_max=0.15)
+        for k in ("workspace_entry.g_open_base", "workspace_entry.g_open_pass", "workspace_entry.g_open_rem",
+                  "workspace_entry.entry_b"):
+            v31_step0[k].zero_()
+        for lid in v30_layers:
+            mp = f"cross_pass_mixers.{lid}."
+            for k in ("g_state_base", "g_state_pass", "g_state_rem", "mix_b"):
+                v31_step0[mp + k].zero_()
+        # Keep g_mix_* and gamma_* non-zero: with use_rms_match_delta=False and zero entry_b/mix_b,
+        # delta stays identically 0.0 -> exact Step-0 identity (max_diff == 0.0).
+        we_z = BR.Loop4HCPreFoldedWorkspaceEntry(hc, H, rank, qdim, num_candidates=2, use_rms_match_delta=False)
+        we_z.load_from_ckpt(v31_step0, p_idx=0, rem_idx=0, dev=dev)
+        assert we_z.has_bailout and not we_z.use_rms_match_delta
+        out_we_z = we_z(a4, [s0])
+        assert (out_we_z.float() - a4.float()).abs().max().item() == 0.0 and torch.equal(out_we_z, a4)
+
+        mx_z = BR.Loop4HCPreFoldedCrossPassMixer(hc, H, rank, qdim, num_candidates=2, use_rms_match_delta=False)
+        mx_z.load_from_ckpt(v31_step0, layer_id=15, p_idx=0, rem_idx=0, dev=dev)
+        assert mx_z.has_bailout and not mx_z.use_rms_match_delta
+        out_mx_z = mx_z(a4, [s0])
+        assert (out_mx_z.float() - a4.float()).abs().max().item() == 0.0 and torch.equal(out_mx_z, a4)
+
+        # 3) v3.1 non-zero bridge parity + CPU row-invariance (M=1 vs M=4 bitwise torch.equal) + shared buffers
+        v31 = _add_bailout_tensors(v30, hc_count=hc, hidden_size=H, mixer_layers=v30_layers, bailout_max=0.22)
+        shared: dict[str, torch.Tensor] = {}
+        we1 = BR.Loop4HCPreFoldedWorkspaceEntry(hc, H, rank, qdim, num_candidates=2, use_rms_match_delta=False)
+        we2 = BR.Loop4HCPreFoldedWorkspaceEntry(hc, H, rank, qdim, num_candidates=3, use_rms_match_delta=False)
+        we1.load_from_ckpt(v31, p_idx=0, rem_idx=1, dev=dev, shared=shared)
+        we2.load_from_ckpt(v31, p_idx=1, rem_idx=0, dev=dev, shared=shared)
+        assert we1.bailout_w is we2.bailout_w and we1.bailout_b is we2.bailout_b
+        assert we2.bailout_max == pytest.approx(0.22)
+
+        got_we1 = we2(a4[:1], [s0[:1], s1[:1]])
+        ref_we1 = _ref_workspace_entry(
+            v31, a4[:1], [s0[:1], s1[:1]],
+            p_idx=1, rem_idx=0, hc_count=hc, hidden_size=H, query_dim=qdim,
+            use_rms_match_delta=False, bailout_max=0.22,
+        )
+        assert torch.equal(got_we1, ref_we1), f"v3.1 WE M=1 mismatch ({dt})"
+        assert not torch.equal(got_we1, got_we30), "v3.1 bailout + un-matched delta must differ from v3.0"
+        got_we4 = we2(a4, [s0, s1])
+        for r in range(4):
+            assert torch.equal(got_we4[r], we2(a4[r:r + 1], [s0[r:r + 1], s1[r:r + 1]])[0]), (
+                f"v3.1 WE CPU row-invariance broken at r={r} ({dt})"
+            )
+
+        mx1 = BR.Loop4HCPreFoldedCrossPassMixer(hc, H, rank, qdim, num_candidates=2, use_rms_match_delta=False)
+        mx2 = BR.Loop4HCPreFoldedCrossPassMixer(hc, H, rank, qdim, num_candidates=3, use_rms_match_delta=False)
+        mx1.load_from_ckpt(v31, layer_id=15, p_idx=0, rem_idx=1, dev=dev, shared=shared)
+        mx2.load_from_ckpt(v31, layer_id=15, p_idx=1, rem_idx=0, dev=dev, shared=shared)
+        assert mx1.bailout_w is mx2.bailout_w and mx1.bailout_b is mx2.bailout_b
+        got_mx1 = mx2(a4[:1], [s0[:1], s1[:1]])
+        ref_mx1 = _ref_cross_pass_mixer(
+            v31, a4[:1], [s0[:1], s1[:1]],
+            layer_id=15, p_idx=1, rem_idx=0, hc_count=hc, hidden_size=H, query_dim=qdim,
+            use_rms_match_delta=False, bailout_max=0.22,
+        )
+        assert torch.equal(got_mx1, ref_mx1), f"v3.1 MX M=1 mismatch ({dt})"
+        assert not torch.equal(got_mx1, got_mx30), "v3.1 MX bailout + un-matched delta must differ from v3.0"
+        got_mx4 = mx2(a4, [s0, s1])
+        for r in range(4):
+            assert torch.equal(got_mx4[r], mx2(a4[r:r + 1], [s0[r:r + 1], s1[r:r + 1]])[0]), (
+                f"v3.1 MX CPU row-invariance broken at r={r} ({dt})"
+            )
+
+        sc31 = BR.LoopAction(workspace_entry=we2, mixer=mx2, mixer_layer=15).scalars()
+        assert sc31["we_rms_match_delta"] is False and sc31["mixer_rms_match_delta"] is False
+        assert "we_bailout_max" in sc31 and "mixer_bailout_max" in sc31
+
+    # 3b) Per-stream RMSNorm axis check: deliberately distinct stream RMS scales [1.0, 10.0, 0.1, 5.0]
+    scales = torch.tensor([1.0, 10.0, 0.1, 5.0], dtype=torch.float32).view(1, 4, 1)
+    g_ax = torch.Generator().manual_seed(4242)
+    base_ax = _rand((4, hc, H), g_ax, 0.5, torch.float32) * scales
+    tilde_ax = base_ax + _rand((4, hc, H), g_ax, 0.5, torch.float32) * scales
+    bw_ax = _rand((hc * H,), g_ax, 0.4, torch.float32)
+    bb_ax = _rand((1,), g_ax, 0.2, torch.float32)
+    got_bt = BR._bailout_gate_fp32(base_ax, tilde_ax, bw_ax, bb_ax, 0.15, eps=1e-6)
+    # Exact training formula: F.linear(unweighted_rmsnorm_fp32(cand_diff, eps).flatten(-2), bw.unsqueeze(0), bb)
+    train_norm = _ref_unweighted_rmsnorm(tilde_ax - base_ax, eps=1e-6).flatten(-2)
+    train_bt = (0.15 * torch.sigmoid(F.linear(train_norm, bw_ax.unsqueeze(0), bb_ax))).unsqueeze(-1)
+    assert (got_bt - train_bt).abs().max().item() < 1e-6, (got_bt - train_bt).abs().max().item()
+    # Must differ meaningfully from an incorrect flat RMSNorm over HC * H
+    wrong_flat = _ref_unweighted_rmsnorm((tilde_ax - base_ax).flatten(-2), eps=1e-6)
+    wrong_bt = (0.15 * torch.sigmoid(F.linear(wrong_flat, bw_ax.unsqueeze(0), bb_ax))).unsqueeze(-1)
+    assert (got_bt - wrong_bt).abs().max().item() > 1e-3, "per-stream RMSNorm should differ from flat RMSNorm"
+
+    # Partial bailout gate (missing bailout_b) must raise ValueError
+    bad_v31 = dict(v30)
+    bad_v31["workspace_entry.bailout_w"] = torch.zeros(hc * H)
+    we_bad = BR.Loop4HCPreFoldedWorkspaceEntry(hc, H, rank, qdim, num_candidates=2)
+    with pytest.raises(ValueError, match="partial bailout gate"):
+        we_bad.load_from_ckpt(bad_v31, p_idx=0, rem_idx=0, dev=dev)
+
+    # 4) Full 6-layer host E2E T=2: v3.1 Step-0 matches stock bitwise, v3.1 non-zero matches FP32 ref + passes self_check
+    raw_stock = _tiny_6layer_raw_config(num_passes=1, as_loop4hc_arch=False)
+    cfg_stock = q4_config_from_dict(raw_stock)
+    raw_v31 = _tiny_6layer_raw_config(num_passes=2, as_loop4hc_arch=True)
+    raw_v31["loop4hc"]["use_rms_match_delta"] = False
+    raw_v31["loop4hc"]["bailout_max"] = 0.15
+    cfg_v31 = l4_config_from_dict(raw_v31)
+    assert cfg_v31.use_rms_match_delta is False and cfg_v31.bailout_max == pytest.approx(0.15)
+    assert cfg_v31.num_virtual_layers == 6 + 1 * 2
+
+    sd_f32 = _make_tiny_state_dict(cfg_v31, seed=41, dtype=torch.float32)
+    sc_base = _make_synthetic_sidecar(
+        hc_count=cfg_v31.hc_count, hidden_size=cfg_v31.hidden_size,
+        entry_rank=cfg_v31.entry_rank, mixer_rank=cfg_v31.mixer_rank,
+        query_dim=cfg_v31.query_dim, mixer_layers=cfg_v31.mixer_layers, seed=88,
+    )
+    sc_step0 = _add_bailout_tensors(sc_base, hc_count=cfg_v31.hc_count, hidden_size=cfg_v31.hidden_size,
+                                    mixer_layers=cfg_v31.mixer_layers)
+    for k in ("workspace_entry.g_open_base", "workspace_entry.g_open_pass", "workspace_entry.g_open_rem",
+              "workspace_entry.entry_b", "cross_pass_mixers.3.g_state_base", "cross_pass_mixers.3.g_state_pass",
+              "cross_pass_mixers.3.g_state_rem", "cross_pass_mixers.3.mix_b"):
+        sc_step0[k].zero_()
+
+    prompt = [10, 21, 5, 42, 17, 3, 88, 19, 7, 33, 64, 12, 91]
+    extra = [23, 3, 77]
+    rt_stock = Runtime(Q4D.describe(cfg_stock, Q4N.host_loaded(cfg_stock, sd_f32, dtype=torch.float32),
+                                    device="cpu", max_len=128, dtype=torch.float32), "cpu", 128)
+    rt_step0 = Runtime(L4D.describe(cfg_v31, Q4N.host_loaded(cfg_v31, sd_f32, dtype=torch.float32),
+                                    device="cpu", max_len=128, dtype=torch.float32, sidecar_tensors=sc_step0), "cpu", 128)
+    st_s, st_0 = rt_stock.new_state(128), rt_step0.new_state(128)
+    lg_s, lg_0 = rt_stock.prompt(st_s, prompt, head="all"), rt_step0.prompt(st_0, prompt, head="all")
+    assert (lg_0 - lg_s).abs().max().item() == 0.0 and torch.equal(lg_0, lg_s)
+
+    sc_nz = _add_bailout_tensors(sc_base, hc_count=cfg_v31.hc_count, hidden_size=cfg_v31.hidden_size,
+                                 mixer_layers=cfg_v31.mixer_layers)
+    rt_v31 = Runtime(L4D.describe(cfg_v31, Q4N.host_loaded(cfg_v31, sd_f32, dtype=torch.float32),
+                                  device="cpu", max_len=128, dtype=torch.float32, sidecar_tensors=sc_nz), "cpu", 128)
+    ref_v31 = _ref_loop4hc_forward_full(cfg_v31, sd_f32, sc_nz, prompt + extra)
+    st_nz = rt_v31.new_state(128)
+    lg_pf = rt_v31.prompt(st_nz, prompt, head="all")
+    pf_diff = (lg_pf - ref_v31[:len(prompt)]).abs().max().item()
+    assert pf_diff < 1e-5, f"v3.1 FP32 prefill diff {pf_diff:.3e} >= 1e-5"
+    for j, tok in enumerate(extra):
+        lg_d = rt_v31.decode(tok, st_nz)["logits"][0]
+        st_nz.length += 1
+        d_diff = (lg_d - ref_v31[len(prompt) + j]).abs().max().item()
+        assert d_diff < 1e-5, f"v3.1 FP32 decode[{j}] diff {d_diff:.3e} >= 1e-5"
+
+    sd_bf16 = _make_tiny_state_dict(cfg_v31, seed=41, dtype=torch.bfloat16)
+    rt_v31_bf16 = Runtime(L4D.describe(cfg_v31, Q4N.host_loaded(cfg_v31, sd_bf16, dtype=torch.bfloat16),
+                                       device="cpu", max_len=128, dtype=torch.bfloat16, sidecar_tensors=sc_nz), "cpu", 128)
+    res = self_check(rt_v31_bf16, prompt, steps=6, widths=(2, 4, 8), log=None)
+    assert res["ok"], res
+    with Recorder() as rec:
+        rt_v31_bf16.prompt(rt_v31_bf16.new_state(128), prompt[:6], head="last", trace=rec)
+    assert rec.outside() == [], rec.outside()[:4]
+
+    # 5) Auto-detection from safetensors __metadata__, sidecar .json, bailout_gate_max, v31 filenames & _profile_of
+    assert L4D._profile_of("/models/loop4hc-v31-qwen4-35b-a3b-nvfp4") == "loop4hc-v31-qwen4-35b-a3b-nvfp4"
+    assert L4D._profile_of("/models/Loop4-HC-v3.1-Qwen4-35B-A3B-NVFP4") == "loop4hc-v31-qwen4-35b-a3b-nvfp4"
+    l4_dir = tmp_path / "loop4hc"
+    l4_dir.mkdir()
+    sc_file = l4_dir / "loop4hc_v31_qwen4_35b_fp32.safetensors"
+    save_file(sc_nz, str(sc_file), metadata={"use_rms_match_delta": "false", "bailout_gate_max": "0.18"})
+    raw_auto = _tiny_6layer_raw_config(num_passes=2, as_loop4hc_arch=True)
+    cfg_meta = l4_config_from_dict(raw_auto, path=str(tmp_path))
+    assert cfg_meta.sidecar_path == str(sc_file)
+    assert cfg_meta.use_rms_match_delta is False and cfg_meta.bailout_max == pytest.approx(0.18)
+
+    # Sidecar .json overrides safetensors __metadata__ (including `bailout_gate_max` alias)
+    (l4_dir / "loop4hc_v31_qwen4_35b_fp32.json").write_text(
+        json.dumps({"use_rms_match_delta": True, "bailout_gate_max": 0.25}), encoding="utf-8"
+    )
+    cfg_json = l4_config_from_dict(raw_auto, path=str(tmp_path))
+    assert cfg_json.use_rms_match_delta is True and cfg_json.bailout_max == pytest.approx(0.25)
+
+    # config.json['loop4hc']['bailout_gate_max'] overrides sidecar metadata
+    raw_bgm = _tiny_6layer_raw_config(num_passes=2, as_loop4hc_arch=True)
+    raw_bgm["loop4hc"]["bailout_gate_max"] = 0.30
+    cfg_bgm = l4_config_from_dict(raw_bgm, path=str(tmp_path))
+    assert cfg_bgm.bailout_max == pytest.approx(0.30)
+
+
+if __name__ == "__main__":
+    import scriptmode
+    scriptmode.run(globals())

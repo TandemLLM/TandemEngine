@@ -94,6 +94,27 @@ profiles:
   note: 'Served at 262,144 tokens on DGX Spark GB10 across 8 lanes with GPU-resident FP8 PLE, FP32 ViT, SM121a CUDA/Triton kernels, and unquantized FP32 Loop4-HC T=3 bridges (52.67 GiB allocated at 8 lanes x 262K, leaving ~59 GiB free; 17.2 s cold load). Live plain-decode GB10 measurements (--drafter none): cold prefill 2,965 tok/s (2.9k), 2,882 tok/s (11.6k), 2,787 tok/s (46.1k); plain decode 30.4 tok/s; prefix cache 2.6x prefill speedup.'
   hf_revision: d85b9ef133c51af8e35a3e2c9aa6b720a4cebb06
   max_window: 262144
+- id: loop4hc-v31-qwen4-35b-a3b-nvfp4
+  label: NVFP4 + Loop4-HC v3.1 (T=2 FP32 Sidecar, FP8 KV)
+  format: nvfp4
+  bpw: 4.5
+  disk_gb: 47.03
+  weights_gib: 42.90
+  drafters_gib: 0.0
+  hf_repo: 0xBakeer/Loop4-HC-v3.1-Qwen4-35B-A3B-NVFP4
+  hf_private: false
+  made_by: {kind: ours, name: 0xBakeer, github: 0xBakeer}
+  recommended: false
+  badges: []
+  quality:
+    kl_vs_bf16: null
+    top1_pct: null
+    ppl: null
+    date: '2026-12-06'
+    source: 'Unmodified RadixArk/Qwen4-35B-A3B-NVFP4 base weights paired with unquantized FP32 Loop4-HC v3.1 Depth-AttnRes sidecar (T=2, optional per-token bailout gate, un-RMS-matched low-rank delta, FP8 KV cache).'
+  assets_required: []
+  note: '256k-ready Loop4-HC v3.1 profile (T=2, 56 virtual layers, FP8 KV cache, FP32 sidecar, omega=0.0).'
+  max_window: 262144
 measurements:
   build: 0.20.0
   date: '2026-12-05'

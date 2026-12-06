@@ -11,6 +11,7 @@ import glob
 import json
 import math
 import os
+import struct
 from dataclasses import dataclass, fields
 
 from engine.config import resolve_snapshot
@@ -32,11 +33,19 @@ _DEFAULT_SIDECAR_BY_PREC: dict[str, tuple[str, ...]] = {
     "fp32": (
         "loop4hc/loop4hc_v30_qwen4_35b_zero_lora_fp32.safetensors",
         "loop4hc_v30_qwen4_35b_zero_lora_fp32.safetensors",
+        "loop4hc/loop4hc_v31_qwen4_35b_fp32.safetensors",
+        "loop4hc_v31_qwen4_35b_fp32.safetensors",
+        "loop4hc/loop4hc_v31_qwen4_35b_zero_lora_fp32.safetensors",
+        "loop4hc_v31_qwen4_35b_zero_lora_fp32.safetensors",
         "loop4hc/sidecar_fp32.safetensors",
     ),
     "bf16": (
         "loop4hc/loop4hc_v30_qwen4_35b_zero_lora_bf16.safetensors",
         "loop4hc_v30_qwen4_35b_zero_lora_bf16.safetensors",
+        "loop4hc/loop4hc_v31_qwen4_35b_bf16.safetensors",
+        "loop4hc_v31_qwen4_35b_bf16.safetensors",
+        "loop4hc/loop4hc_v31_qwen4_35b_zero_lora_bf16.safetensors",
+        "loop4hc_v31_qwen4_35b_zero_lora_bf16.safetensors",
         "loop4hc/sidecar_bf16.safetensors",
     ),
 }
@@ -44,7 +53,7 @@ _DEFAULT_SIDECAR_BY_PREC: dict[str, tuple[str, ...]] = {
 
 @dataclass
 class Loop4HCQwen4MoeConfig(Qwen4MoeConfig):
-    """Qwen4-MoE config extended with Loop4-HC v3.0 recurrent-depth sidecar parameters."""
+    """Qwen4-MoE config extended with Loop4-HC v3.0/v3.1 recurrent-depth sidecar parameters."""
 
     core_start: int = 12
     core_end: int = 28
@@ -57,6 +66,8 @@ class Loop4HCQwen4MoeConfig(Qwen4MoeConfig):
     sidecar_prec: str = "fp32"
     sidecar_path: str | None = None
     explicit_sidecar: bool = False
+    use_rms_match_delta: bool = True
+    bailout_max: float = 0.15
 
     @property
     def num_virtual_layers(self) -> int:
@@ -151,19 +162,54 @@ def _normalize_raw_for_base(raw: dict) -> dict:
     return patched
 
 
+def _parse_bool(val, default: bool = True) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    s = str(val).strip().lower()
+    if s in ("0", "false", "no", "off"):
+        return False
+    if s in ("1", "true", "yes", "on"):
+        return True
+    raise ValueError(f"invalid boolean value {val!r}")
+
+
+def _read_safetensors_meta(sidecar_path: str) -> dict:
+    """Read `__metadata__` from a `.safetensors` header without loading tensors."""
+    if not os.path.isfile(sidecar_path):
+        return {}
+    try:
+        if os.path.getsize(sidecar_path) < 8:
+            return {}
+        with open(sidecar_path, "rb") as f:
+            hdr_len = struct.unpack("<Q", f.read(8))[0]
+            if hdr_len == 0 or hdr_len > 16 * 1024 * 1024:
+                return {}
+            hdr = json.loads(f.read(hdr_len).decode("utf-8"))
+        meta = hdr.get("__metadata__") if isinstance(hdr, dict) else None
+        return meta if isinstance(meta, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
 def _read_sidecar_meta(sidecar_path: str | None) -> dict:
     if not sidecar_path:
         return {}
+    out = _read_safetensors_meta(sidecar_path)
     stem, _ = os.path.splitext(sidecar_path)
     jp = stem + ".json"
-    if not os.path.isfile(jp):
-        return {}
-    try:
-        with open(jp, encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except Exception:  # noqa: BLE001
-        return {}
+    if os.path.isfile(jp):
+        try:
+            with open(jp, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                out.update(data)
+        except Exception:  # noqa: BLE001
+            pass
+    return out
 
 
 def config_from_dict(
@@ -175,6 +221,8 @@ def config_from_dict(
     loop_cd_omega: float | None = None,
     sidecar_prec: str | None = None,
     ckpt_path: str | None = None,
+    use_rms_match_delta: bool | None = None,
+    bailout_max: float | None = None,
 ) -> Loop4HCQwen4MoeConfig:
     """Parse and strictly validate a Loop4-HC Qwen4-MoE `config.json` mapping."""
     base_cfg = _base_config_from_dict(_normalize_raw_for_base(raw), path=path, gen_raw=gen_raw)
@@ -234,6 +282,30 @@ def config_from_dict(
             f"invalid Loop4-HC dimensions entry_rank={entry_rank}, mixer_rank={mixer_rank}, query_dim={query_dim}"
         )
 
+    if use_rms_match_delta is not None:
+        eff_use_rms_match_delta = bool(use_rms_match_delta)
+    elif "use_rms_match_delta" in l4 and l4["use_rms_match_delta"] is not None:
+        eff_use_rms_match_delta = _parse_bool(l4["use_rms_match_delta"], True)
+    elif "use_rms_match_delta" in meta and meta["use_rms_match_delta"] is not None:
+        eff_use_rms_match_delta = _parse_bool(meta["use_rms_match_delta"], True)
+    else:
+        eff_use_rms_match_delta = True
+
+    if bailout_max is not None:
+        eff_bailout_max = float(bailout_max)
+    else:
+        raw_bmax = None
+        for src in (l4, meta):
+            for bk in ("bailout_max", "bailout_gate_max"):
+                if bk in src and src[bk] is not None:
+                    raw_bmax = src[bk]
+                    break
+            if raw_bmax is not None:
+                break
+        eff_bailout_max = float(raw_bmax) if raw_bmax is not None else 0.15
+    if not math.isfinite(eff_bailout_max) or eff_bailout_max < 0.0:
+        raise ValueError(f"bailout_max must be finite and >= 0, got {eff_bailout_max!r}")
+
     base_kw = {f.name: getattr(base_cfg, f.name) for f in fields(Qwen4MoeConfig)}
     top_mt = str(raw.get("model_type") or "")
     if top_mt in FAMILY_TYPES:
@@ -252,6 +324,8 @@ def config_from_dict(
         sidecar_prec=actual_prec,
         sidecar_path=resolved_path,
         explicit_sidecar=explicit_sidecar,
+        use_rms_match_delta=eff_use_rms_match_delta,
+        bailout_max=eff_bailout_max,
     )
 
 

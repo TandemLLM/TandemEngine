@@ -1,7 +1,7 @@
 {
   "model": "loop4hc-qwen4-35b-a3b",
   "label": "Loop4-HC v3.0 Qwen4-35B-A3B",
-  "packs": ["loop4hc-v30-qwen4-35b-a3b-*"],
+  "packs": ["loop4hc-v30-qwen4-35b-a3b-*", "loop4hc-v31-qwen4-35b-a3b-*"],
   "context_limit": 262144,
   "max_output": 32768,
   "capabilities": {
