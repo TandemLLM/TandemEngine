@@ -82,6 +82,11 @@
    "MEM_PEAK_GIB": "56",
    "QSE_ENGINE_ALLOC_CONF": "<unset>"
   },
+  "hc-cascade-v40-qwen4-35b-a3b-nvfp4": {
+   "MEM_CEILING_GIB": "84",
+   "MEM_PEAK_GIB": "94",
+   "QSE_ENGINE_ALLOC_CONF": "expandable_segments:True"
+  },
   "hy4-3.08": {
    "MEM_CEILING_GIB": "85",
    "MEM_PEAK_GIB": "92",

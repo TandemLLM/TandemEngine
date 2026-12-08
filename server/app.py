@@ -2854,6 +2854,7 @@ def _runner_back(back: dict, eng, drafter, think, ctx, pos, device, pen, pstop, 
             return None
         if think is not None and take:
             think.observe(take)
+            _sync_reasoning_phase(eng, bool(think.inside), think)
     if why == "budget":
         for t in _force_close(eng, drafter, think, ctx, pos, device, pen=pen, pstop=pstop,
                               sampler=sampler, sup=sup, eos=eos, start=start, n_out=n_out):
@@ -3097,6 +3098,17 @@ def _head_mark(prompt, mm) -> int | None:
     return int(i)
 
 
+def _sync_reasoning_phase(eng, active: bool, think=None) -> None:
+    """Notify an engine that supports reasoning-phase gating (`set_reasoning_phase`); no-op otherwise."""
+    fn = getattr(eng, "set_reasoning_phase", None)
+    if fn is None:
+        return
+    if think is not None:
+        fn(bool(active), end_id=getattr(think, "end_id", None), end_text=getattr(think, "end_text", ()))
+    else:
+        fn(bool(active))
+
+
 def generate_stream(*args, **kw):
     """`_generate_stream`; with side slots (`--parallel N`), its slot leaves the round's barrier
     the moment the generation ends, however it ends (the handler may abandon it half way)."""
@@ -3256,6 +3268,7 @@ def _generate_stream(prompt: torch.Tensor, max_new: int, eos: set[int], think=No
             keys = [COLD_KEY] + list((ctx if keys is None else keys)[1:])
         if REQ_PEAK:
             _req_peak_start()                   # SRV-773: the `[req]` line's `peak_gib=`
+        _sync_reasoning_phase(eng, False, think)
         # SRV-763: the other slots' estimates see it; SRV-801: its first forward asks the admission as this request
         with _prefill_mark(len(ctx)), _forward_ask(
                 getattr(getattr(on_prefill, "rec", None), "request_id", None), len(ctx)):
@@ -3333,6 +3346,7 @@ def _generate_stream(prompt: torch.Tensor, max_new: int, eos: set[int], think=No
                 # as reasoning (E1's close in the answer). Any other first token of a block the prompt opened is
                 # not observed: it counts from the second token, as before
                 think.observe([tok])
+            _sync_reasoning_phase(eng, bool(think is not None and think.inside), think)
             yield tok
             if tok in eos:
                 return
@@ -3565,6 +3579,7 @@ def _generate_stream(prompt: torch.Tensor, max_new: int, eos: set[int], think=No
                         ctx.extend(new)
                         if think is not None:
                             think.observe(new)
+                        _sync_reasoning_phase(eng, bool(think is not None and think.inside), think)
                         if sup is not None:
                             close = _sp1(sup, think, n_out + len(new), eng.max_len - pos,
                                          len(ctx))
@@ -3600,6 +3615,7 @@ def _generate_stream(prompt: torch.Tensor, max_new: int, eos: set[int], think=No
                         tok = ctx[-1]
                         if think is not None:
                             think.observe(new)
+                        _sync_reasoning_phase(eng, bool(think is not None and think.inside), think)
                         if sup is not None and fin is None:
                             close = _sp1(sup, think, n_out, eng.max_len - pos, len(ctx))
                     if fin is not None or close is not None:
@@ -3688,6 +3704,7 @@ def _generate_stream(prompt: torch.Tensor, max_new: int, eos: set[int], think=No
                         return
                     if think is not None:
                         think.observe([tok])
+                        _sync_reasoning_phase(eng, bool(think.inside), think)
                         if sup is not None:
                             close = _sp1(sup, think, n_out, eng.max_len - pos, len(ctx))
                 if fin is not None or close is not None:
@@ -3807,6 +3824,7 @@ def _generate_stream(prompt: torch.Tensor, max_new: int, eos: set[int], think=No
             close = None
             if think is not None:
                 think.observe(new)
+                _sync_reasoning_phase(eng, bool(think.inside), think)
                 if sup is not None and fin is None:
                     close = _sp1(sup, think, n_out, eng.max_len - pos, len(ctx))
             if fin is not None or close is not None:
@@ -3934,6 +3952,7 @@ def _context_prefill(ids: list[int], at: int, conv_id, on_chunk, images):
         mem.gate(len(ids))
     if drafter is not None:
         drafter.reset()           # as a request's start: its caches resume from the rows
+    _sync_reasoning_phase(eng, False)
     logits, reused, forwarded = _stage_prefill(
         eng, drafter, ids, STATE.get("device", "cuda"), store=STATE.get("state_store"),
         chunk=STATE.get("prefix_chunk", 0), conv_id=conv_id,
@@ -3959,12 +3978,16 @@ def _ask_in_place(eng, pos: int, device, ids: list[int], letters: list[int]) -> 
     eng.settle()                      # as `cache.capture`: a walked state that is not in yet
     saved, length = cache.state_clone(eng), eng.kv.length
     tap, eng.tap = getattr(eng, "tap", None), None      # the probe's prefill tap reads no question
+    prev_phase = getattr(eng, "reasoning_phase", None)
     try:
+        _sync_reasoning_phase(eng, False)
         with torch.no_grad():
             lg = eng.forward(h2d(ids, torch.long, device), start=pos, last_only=True)
             row = lg[0, -1].float()
             return [float(x) for x in row[torch.tensor(letters, device=row.device)].tolist()]
     finally:
+        if prev_phase is not None:
+            _sync_reasoning_phase(eng, bool(prev_phase))
         eng.tap = tap
         cache.state_load(eng, saved)
         eng.resume_at(length)
@@ -4025,6 +4048,7 @@ def _force_close(eng, drafter, think, ctx, pos, device, pen=None, pstop=None, sa
         if act is not None:
             sup.forwarding = act                           # the live view's `supervising`
         forced = [int(t) for t in ctx[pos:]] + closing
+        _sync_reasoning_phase(eng, False, think)
         lg = eng.forward(h2d(forced, torch.long, device), start=pos, last_only=True)
         if act is not None:
             sup.forwarding, sup.forwarded_at = None, time.perf_counter()
@@ -4052,6 +4076,7 @@ def _force_close(eng, drafter, think, ctx, pos, device, pen=None, pstop=None, sa
                 think.inside, think.done = False, True
                 if think.t_closed is None:
                     think.t_closed = time.perf_counter()
+        _sync_reasoning_phase(eng, bool(think is not None and think.inside), think)
         if lpr is not None:
             lpr.forced(shown)
         if pstop is not None and pstop.observe(shown):

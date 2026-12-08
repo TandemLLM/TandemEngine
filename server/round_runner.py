@@ -363,8 +363,20 @@ class Runner:
             from engine.methods import busy as busy_mod
             busy_mod.HOOK = self._busy
 
+    @staticmethod
+    def _sync_reasoning_phase(t: Task) -> None:
+        fn = getattr(t.eng, "set_reasoning_phase", None)
+        if fn is None:
+            return
+        th = t.think
+        if th is not None:
+            fn(bool(th.inside), end_id=getattr(th, "end_id", None), end_text=getattr(th, "end_text", ()))
+        else:
+            fn(False)
+
     # ---- registration (the slot's thread) ---------------------------------------------------
     def add(self, task: Task) -> None:
+        self._sync_reasoning_phase(task)
         js = getattr(task.eng, "joint_stats", None)
         if callable(js):
             self._joint_stats = js                # SPD-249: the family's joint-pass shape, for the report
@@ -1439,6 +1451,7 @@ class Runner:
             t.end("eos" if any(x in t.eos for x in new) else "length")
         elif t.think is not None:
             t.think.observe(new)            # the slot loop looks at a block it goes on after
+            self._sync_reasoning_phase(t)
             t.next = self._next_stop(t)
             if t.next is None and t.sup is not None and t.think.inside:
                 self.app._watch_sync(t.sup, t.think)
@@ -1486,6 +1499,7 @@ class Runner:
         t.tok = t.ctx[-1]
         if end is None and t.think is not None:
             t.think.observe(new)
+            self._sync_reasoning_phase(t)
             t.next = self._next_stop(t)     # SPD-249: no draft ahead for a block that goes back or waits
             if t.next is None and t.sup is not None and t.think.inside:
                 self.app._watch_sync(t.sup, t.think)
@@ -1546,6 +1560,7 @@ class Runner:
         stop_now = t.pstop is not None and t.pstop.observe([tok])
         if t.think is not None and not stop_now and tok not in t.eos and t.n_out < t.max_new and t.pos < eng.max_len - 1:
             t.think.observe([tok])          # the slot loop's plain step: past a stop, length or end token, not
+            self._sync_reasoning_phase(t)
             t.next = self._next_stop(t)
             if t.next is None and t.sup is not None and t.think.inside:
                 self.app._watch_sync(t.sup, t.think)

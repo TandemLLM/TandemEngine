@@ -311,6 +311,10 @@ GOLDEN_FP4 = {
     # Coda; row-invariant pure-FP32 Triton bridge kernels for M<=32 decode/verify + BF16-TC chunked prefill + CUDAGraph
     # safety; v3.1 optional un-RMS-matched delta & per-token FP32 bailout gate, v3.0 76-tensor sidecar bit-identical).
     "loop4hc_qwen4_moe": "eda3e57dd00f3cc157b0d978dfb82b74f8f49247aeb7a40b86f3ad7b17ff88ae",
+    # HC-Cascade v4.0: 40 physical layers (1.00x KV/GDN) over frozen Qwen4-35B-A3B-NVFP4 with unquantized FP32
+    # FourStreamHCRouterRefine (L12..39) + StatelessTwoHopMoECascade (L12..27, orthogonal HC lanes 2,3), dual-plan
+    # phase-gated execution, per-row staged phase_mask, native DFlash2 block-8 speculation, and row-invariant kernels.
+    "hc_cascade_qwen4_moe": "34b85a34c6813e1fbcd9bb7622efb35e9b172aa18e405aa45c4b7ca81d5082dd",
 }
 #: adapters the refactor may move once (the coordinator's OK, 2026-10-22): Flint's knobs leave the shared
 #: table and its kernels take the generic launch option
