@@ -521,6 +521,29 @@ def test_a_frozen_drafter_keeps_its_start_state():
     assert live.answer > 256.0 and not live.cut.frozen
     return "frozen: calibration, prices and answer length unchanged"
 
+
+def test_nonfinite_draft_probs_degrade_safely():
+    """Non-finite draft probabilities (NaN/Inf) must return q=0.0, skip calibration, and fall back to anchor."""
+    from engine.methods.staircut import DepthDeciles, ProbDeciles
+
+    pd = ProbDeciles()
+    assert pd.q("spine", float("nan")) == 0.0
+    assert pd.q("spine", float("inf")) == 0.0
+    assert pd.q("spine", float("-inf")) == 0.0
+    before = json.dumps(pd.cal)
+    pd.learn("spine", float("nan"), True)
+    pd.learn("spine", float("inf"), False)
+    assert json.dumps(pd.cal) == before
+
+    dd = DepthDeciles({"spine": [[0.5] * 10]})
+    assert dd.q("spine", float("nan"), 0) == 0.0
+
+    cut = StairCut(PriceModel.load(FN_PRICES, log=lambda s: None))
+    toks, parents = cut.cut(42, [(10, 11), (12, 13)], [(float("nan"), float("nan")), (0.9, 0.1)], None, 0)
+    assert toks == [42] and parents == [-1]
+    return "NaN/Inf draft probs -> q=0.0, anchor fallback, calibration untouched"
+
+
 if __name__ == "__main__":
     fails = 0
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]

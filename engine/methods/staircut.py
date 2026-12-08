@@ -41,6 +41,7 @@ further strategy in ENG-257.
 from __future__ import annotations
 
 import json
+import math
 import os
 
 
@@ -254,10 +255,16 @@ class ProbDeciles:
         self.cal = {k: [[0.0, 0.0] for _ in range(10)] for k in kinds}
 
     def q(self, kind: str, p: float, depth: int | None = None) -> float:
+        if not math.isfinite(p):
+            return 0.0
+        p = 0.0 if p < 0.0 else (1.0 if p > 1.0 else p)
         hits, n = self.cal[kind][min(int(p * 10), 9)]
         return (hits + self.prior_n * p) / (n + self.prior_n)
 
     def learn(self, kind: str, p: float, hit: bool) -> None:
+        if not math.isfinite(p):
+            return
+        p = 0.0 if p < 0.0 else (1.0 if p > 1.0 else p)
         b = self.cal[kind][min(int(p * 10), 9)]
         b[0] += float(hit)
         b[1] += 1.0
@@ -277,6 +284,9 @@ class DepthDeciles(ProbDeciles):
         self.table = {k: [list(row) for row in rows] for k, rows in (table or {}).items()}
 
     def q(self, kind: str, p: float, depth: int | None = None) -> float:
+        if not math.isfinite(p):
+            return 0.0
+        p = 0.0 if p < 0.0 else (1.0 if p > 1.0 else p)
         rows = self.table.get(kind)
         if rows and depth is not None:
             row = rows[min(int(depth), len(rows) - 1)]
