@@ -1591,12 +1591,35 @@ def test_cuda_triton_row_invariance_and_dual_plan_cudagraphs():
         gi, gw = CS._row_invariant_softmax_topk_fp32(lg_sm[:m], 8, round_w_dtype=torch.bfloat16)
         assert torch.equal(gi, ref_ids[:m]) and torch.equal(gw, ref_wts[:m]), f"Triton softmax_topk failed at M={m}"
 
-    # 2) Full 6-layer dual-plan CUDA Graph capture & replay on ONE shared GraphCache (stock + cascade)
+    # 2) Full 6-layer NVFP4 dual-plan CUDA Graph capture & replay on ONE shared GraphCache (stock + cascade)
     raw_pg = _tiny_6layer_raw_config(as_hc_cascade=True, phase_gated=True)
+    # Use SM121a kernel-valid dims (R % 32 == 0, GDN K=V=128, QSA D=256, indexer D=128, NVFP4 I=512, top_k=8)
+    tc = raw_pg["text_config"]
+    tc["hidden_size"] = 256
+    tc["hc_lowrank"] = 32
+    tc["head_dim"] = 256
+    tc["indexer_head_dim"] = 128
+    tc["linear_key_head_dim"] = 128
+    tc["linear_value_head_dim"] = 128
+    tc["ple_embed_dim"] = 256
+    tc["num_experts"] = 16
+    tc["num_experts_per_tok"] = 8
+    tc["moe_intermediate_size"] = 512
+    tc["shared_expert_intermediate_size"] = 256
+    raw_pg["hc_cascade"]["hidden_size"] = 256
+    raw_pg["hc_cascade"]["num_experts"] = 16
+    raw_pg["hc_cascade"]["top_k"] = 8
     cfg_pg = hc_config_from_dict(raw_pg)
     sd = {k: v.to(dev) for k, v in _make_tiny_state_dict(cfg_pg, seed=61, dtype=torch.bfloat16).items()}
     sc = _make_synthetic_sidecar(cfg_pg.cascade_cfg, seed=62, zero_identity=False)
-    m_pg = HCD.describe(cfg_pg, Q4N.host_loaded(cfg_pg, sd, dtype=torch.bfloat16), device="cuda", max_len=128, dtype=torch.bfloat16, sidecar_tensors=sc)
+    m_pg = HCD.describe(
+        cfg_pg,
+        Q4N.host_loaded(cfg_pg, sd, dtype=torch.bfloat16, experts_fmt="nvfp4"),
+        device="cuda",
+        max_len=128,
+        dtype=torch.bfloat16,
+        sidecar_tensors=sc,
+    )
     rt = Runtime(m_pg, "cuda", 128)
     HCD.attach_dual_plan(rt)
 

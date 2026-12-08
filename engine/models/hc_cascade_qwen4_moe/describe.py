@@ -586,12 +586,18 @@ def attach_phase_api(srv) -> None:
     attach_dual_plan(srv.fn)
     if not hasattr(srv, "set_reasoning_phase"):
         srv.set_reasoning_phase = _make_set_reasoning_phase(srv)
+    srv.set_reasoning_phase(False)
+    if getattr(srv, "gc", None) is not None:
+        srv.gc.max_graphs = max(int(getattr(srv.gc, "max_graphs", 64)), 128)
     if hasattr(srv, "side_slot") and not getattr(srv, "_hc_side_slot_wrapped", False):
         orig_side_slot = srv.side_slot
 
         def _side_slot_with_phase(max_len: int, drafter0=None):
             e2, d2 = orig_side_slot(max_len, drafter0)
             e2.set_reasoning_phase = _make_set_reasoning_phase(e2)
+            e2.set_reasoning_phase(False)
+            if getattr(e2, "gc", None) is not None:
+                e2.gc.max_graphs = max(int(getattr(e2.gc, "max_graphs", 64)), 128)
             if d2 is not None and getattr(d2, "head", None) is not None and getattr(d2, "cut", None) is not None:
                 d2.head._cut_ref = d2.cut
             return e2, d2
@@ -753,7 +759,7 @@ def serve(a, ctx):
         from engine.methods.passes.graphs import GraphCache
         from engine.models.graph_set import GraphSet
         rt._joint_graphs = True
-        rt._joint_gc = rt.joint_graphs = GraphCache(GraphSet(), warmups=0, max_graphs=64)
+        rt._joint_gc = rt.joint_graphs = GraphCache(GraphSet(), warmups=0, max_graphs=128)
         rt._joint_gc.add_on_drop(Q4D.reset_multi_pools)
         rt._joint_prefill = bool(getattr(rt.model, "_hc_phase_gated", True))
         rt._short_prompt_graphs = True

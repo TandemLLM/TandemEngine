@@ -16,8 +16,6 @@ import os
 import struct
 from dataclasses import asdict, dataclass, fields
 
-import torch
-
 from engine.config import resolve_snapshot
 from engine.models.hc_cascade_qwen4_moe import knobs as _knobs  # noqa: F401
 from engine.models.qwen4_moe.config import (
@@ -351,7 +349,7 @@ def expected_adapter_keys(cfg: HCCascadeV4Config) -> list[str]:
     return keys
 
 
-def load_hc_cascade_adapter_tensors(sidecar_path: str, cfg: HCCascadeV4Config | None = None) -> dict[str, torch.Tensor]:
+def load_hc_cascade_adapter_tensors(sidecar_path: str, cfg: HCCascadeV4Config | None = None) -> dict[str, "torch.Tensor"]:
     """Load and validate an HC-Cascade v4.0 adapter `.safetensors` file onto CPU."""
     from safetensors.torch import load_file
 
