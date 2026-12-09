@@ -1374,7 +1374,7 @@ def test_ban_in_think_masks_eos_and_call_opener_until_close():
 def test_in_think_ban_standalone_and_rollback_safety():
     eos2 = 91
     ban = G.InThinkBan((C.EOS, eos2, 90, -1, 999), think_end=90, in_think=True)
-    assert ban.ban_ids == (C.EOS, eos2, 999) and 90 not in ban.ban_ids
+    assert ban.ban_ids == tuple(sorted((C.EOS, eos2, 999))) and 90 not in ban.ban_ids
     # Multi-turn prompt containing a prior `</think>` must still start inside thinking.
     ban.seed([1, 90, 2])
     assert ban.thinking

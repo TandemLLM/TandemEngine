@@ -9,7 +9,7 @@ recommended: false
 order: 16
 pitch: 'Phase-gated HC-Cascade v4.0 adapter over frozen Qwen4-35B-A3B (40 physical layers, strict 1.00x KV cache and
   1.00x GDN state, 262K context, 25 KiB/tok KV) with 4-stream HC router refinement (L12..39), stateless two-hop MoE
-  cascade into orthogonal HC lanes (2, 3) (L12..27), native causal DFlash2 block-8 speculation, FP8 KV cache, and
+  cascade into orthogonal HC lanes (2, 3) (L12..27), native causal DFlash2 block-8 speculation, native BF16 KV cache, and
   bundled 27-layer ViT.'
 architecture: '40 physical hybrid decoder layers (10 x [3 GDN + 1 QSA]) on 4-stream Hyper-Connections with strict 1.00x
   QSA KV cache and 1.00x GDN recurrent state; 18.21M unquantized FP32 adapter weights (200 tensors, 72.83 MB) attaching
@@ -17,7 +17,7 @@ architecture: '40 physical hybrid decoder layers (10 x [3 GDN + 1 QSA]) on 4-str
   orthogonal HC lanes 2 and 3) on L12..27; dual-plan phase-gated execution dispatches prefill, non-thinking, and answer
   rows to the zero-overhead stock plan while applying per-row cascade during thinking; paired with
   RadixArk/Qwen4-35B-A3B-Dflash2 (5 causal sliding-window layers, block_size 8, window 2,048, rank-256 top-16
-  candidate selector), FP8 KV cache, and bundled 27-layer FP32 ViT.'
+  candidate selector), native BF16 KV cache, and bundled 27-layer FP32 ViT.'
 license: Apache-2.0 (see 0xBakeer/HC-Cascade-v4.0-Qwen4-35B-A3B-NVFP4 and Qwen/Qwen4-35B-A3B on Hugging Face; TandemEngine is AGPL-3.0 or commercial).
 icon: null
 links:
@@ -90,7 +90,7 @@ assets:
   source: Public on Hugging Face; downloads the three classifiers when Laya is on.
 profiles:
 - id: hc-cascade-v40-qwen4-35b-a3b-nvfp4
-  label: NVFP4 + HC-Cascade v4.0 (DFlash2, FP8 KV, Phase-Gated)
+  label: NVFP4 + HC-Cascade v4.0 (DFlash2, BF16 KV, Phase-Gated)
   format: nvfp4
   bpw: 4.5
   disk_gb: 47.0
@@ -107,10 +107,10 @@ profiles:
     top1_pct: null
     ppl: null
     date: '2026-12-08'
-    source: 'Unmodified RadixArk/Qwen4-35B-A3B-NVFP4 base weights paired with unquantized FP32 HC-Cascade v4.0 adapter (200 tensors, 72.83 MB), phase-gated dual-plan execution, FP8 KV cache, and causal DFlash2 block-8 drafter.'
+    source: 'Unmodified RadixArk/Qwen4-35B-A3B-NVFP4 base weights paired with unquantized FP32 HC-Cascade v4.0 adapter (200 tensors, 72.83 MB), phase-gated dual-plan execution, native BF16 KV cache, and causal DFlash2 block-8 drafter.'
   assets_required:
   - qwen4-35b-a3b-dflash2
-  note: '256k-ready phase-gated HC-Cascade v4.0 profile (40 physical layers, 1.00x KV/GDN, FP32 sidecar, FP8 KV cache, native causal DFlash2 block-8 speculation, static CUDA Graphs, and 8-lane joint serving).'
+  note: '256k-ready phase-gated HC-Cascade v4.0 profile (40 physical layers, 1.00x KV/GDN, FP32 sidecar, native BF16 KV cache, native causal DFlash2 block-8 speculation, static CUDA Graphs, and 8-lane joint serving).'
   max_window: 262144
 measurements:
   build: 0.20.0
