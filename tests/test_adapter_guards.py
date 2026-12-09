@@ -313,8 +313,9 @@ GOLDEN_FP4 = {
     "loop4hc_qwen4_moe": "eda3e57dd00f3cc157b0d978dfb82b74f8f49247aeb7a40b86f3ad7b17ff88ae",
     # HC-Cascade v4.0: 40 physical layers (1.00x KV/GDN) over frozen Qwen4-35B-A3B-NVFP4 with unquantized FP32
     # FourStreamHCRouterRefine (L12..39) + StatelessTwoHopMoECascade (L12..27, orthogonal HC lanes 2,3), dual-plan
-    # phase-gated execution, per-row staged phase_mask, native DFlash2 block-8 speculation, and row-invariant kernels.
-    "hc_cascade_qwen4_moe": "7e4515f4fe77921221c31b75cb97ebeb47206b60d8c27dc7cd9df08c1ed9c8a1",
+    # phase-gated execution, per-row staged phase_mask, native DFlash2 block-8 speculation, row-invariant kernels,
+    # and capture-unique _MonotonicMultiEntPool slots sized past max_graphs (zero cross-cls pointer aliasing).
+    "hc_cascade_qwen4_moe": "36e5fb8c87b216761cb3d783279aa3f4403c31bf1989f71595d5e71b755d794d",
 }
 #: adapters the refactor may move once (the coordinator's OK, 2026-10-22): Flint's knobs leave the shared
 #: table and its kernels take the generic launch option

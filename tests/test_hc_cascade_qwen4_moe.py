@@ -1649,6 +1649,95 @@ def test_cuda_triton_row_invariance_and_dual_plan_cudagraphs():
     assert len(gc.graphs) >= 2, "stock and cascade plans must namespace distinct CUDA graphs via plan.digest()"
     gc.drop()
 
+    # 3) Multi-lane joint CUDA Graph `cls` transition regression (`cls=(0, 1024)` -> `(1024, 1024)` -> replay `(0, 1024)`)
+    # Verifies `_MonotonicMultiEntPool` assigns capture-unique slots and never aliases G1/G2 `GraphSet.pool()` pointers.
+    raw_ml = _tiny_6layer_raw_config(as_hc_cascade=True, phase_gated=True)
+    tc_ml = raw_ml["text_config"]
+    tc_ml["hidden_size"] = 256
+    tc_ml["hc_lowrank"] = 32
+    tc_ml["head_dim"] = 256
+    tc_ml["indexer_head_dim"] = 128
+    tc_ml["indexer_budget"] = 2048  # top_blocks=512 (SK.qsa_select TOPK=512) -> cls=0 for n<=2048, cls=1024 for n>2048
+    tc_ml["linear_key_head_dim"] = 128
+    tc_ml["linear_value_head_dim"] = 128
+    tc_ml["ple_embed_dim"] = 256
+    tc_ml["num_experts"] = 16
+    tc_ml["num_experts_per_tok"] = 8
+    tc_ml["moe_intermediate_size"] = 512
+    tc_ml["shared_expert_intermediate_size"] = 256
+    raw_ml["hc_cascade"]["hidden_size"] = 256
+    raw_ml["hc_cascade"]["num_experts"] = 16
+    raw_ml["hc_cascade"]["top_k"] = 8
+    cfg_ml = hc_config_from_dict(raw_ml)
+    sd_ml = {k: v.to(dev) for k, v in _make_tiny_state_dict(cfg_ml, seed=71, dtype=torch.bfloat16).items()}
+    sc_ml = _make_synthetic_sidecar(cfg_ml.cascade_cfg, seed=72, zero_identity=False)
+    m_ml = HCD.describe(
+        cfg_ml,
+        Q4N.host_loaded(cfg_ml, sd_ml, dtype=torch.bfloat16, experts_fmt="nvfp4"),
+        device="cuda",
+        max_len=2560,
+        dtype=torch.bfloat16,
+        sidecar_tensors=sc_ml,
+    )
+    rt_ml = Runtime(m_ml, "cuda", 2560)
+    HCD.attach_dual_plan(rt_ml)
+    jgc = GraphCache(GraphSet(), warmups=0, max_graphs=64)
+    jgc.add_on_drop(Q4D.reset_multi_pools)
+    HCD._harden_multi_pools(257)
+
+    st0 = rt_ml.new_state(2560)
+    st1 = rt_ml.new_state(2560)
+    st0._hc_phase_in_think = False
+    st1._hc_phase_in_think = False
+    p_short = [10, 21, 5, 42, 17, 3, 88, 19]
+    p_long = [11 + (i * 7) % 90 for i in range(2064)]
+    rt_ml.prompt(st0, p_short, head="last")
+    rt_ml.prompt(st1, p_long, head="last")
+    st0._hc_phase_in_think = True
+    st1._hc_phase_in_think = True
+
+    blk0, blk1 = [23, 24, 25, 26], [31, 32, 33, 34]
+    pars = [-1, 0, 1, 2]
+
+    def _run_joint(graphs_arg):
+        parts = [
+            rt_ml.stage(st0, blk0, pars, key=("ml0", 4)),
+            rt_ml.stage(st1, blk1, pars, key=("ml1", 4)),
+        ]
+        rt_ml.rows(parts, write=False, graphs=graphs_arg)
+        rt_ml._sync()
+        return [p.rb["logits"][:4].clone() for p in parts], [dict(p.cls) for p in parts]
+
+    # Step A: capture G1 at cls=(0, 1024)
+    eager_g1, cls_g1 = _run_joint(None)
+    assert cls_g1[0]["qsa"] == 0 and cls_g1[1]["qsa"] == 1024, cls_g1
+    cap_g1, _ = _run_joint(jgc)
+    assert torch.equal(cap_g1[0], eager_g1[0]) and torch.equal(cap_g1[1], eager_g1[1])
+
+    # Step B: advance st0 past 2048 tokens -> capture G2 at cls=(1024, 1024) (same states/M/slots, different cls!)
+    st0._hc_phase_in_think = False
+    rt_ml.prompt(st0, [50 + (i % 40) for i in range(2056)], head="last")
+    st0._hc_phase_in_think = True
+    eager_g2, cls_g2 = _run_joint(None)
+    assert cls_g2[0]["qsa"] == 1024 and cls_g2[1]["qsa"] == 1024, cls_g2
+    cap_g2, _ = _run_joint(jgc)
+    assert torch.equal(cap_g2[0], eager_g2[0]) and torch.equal(cap_g2[1], eager_g2[1])
+    assert len(jgc.graphs) == 2
+
+    # Step C: reset st0 back to cls=0 -> replay still-live G1; must remain finite & bitwise equal to eager!
+    st0.reset_inplace()
+    st0._hc_phase_in_think = False
+    rt_ml.prompt(st0, p_short, head="last")
+    st0._hc_phase_in_think = True
+    eager_g1_again, cls_g1_again = _run_joint(None)
+    assert cls_g1_again[0]["qsa"] == 0 and cls_g1_again[1]["qsa"] == 1024
+    replay_g1, _ = _run_joint(jgc)
+    assert len(jgc.graphs) == 2, "must replay cached G1 rather than recapping"
+    assert torch.isfinite(replay_g1[0]).all() and torch.isfinite(replay_g1[1]).all()
+    assert torch.equal(replay_g1[0], eager_g1_again[0]) and torch.equal(replay_g1[1], eager_g1_again[1])
+    jgc.drop()
+    assert all(p._next_cap == 1 for p in list(Q4D._MULTI_POOLS))
+
 
 if __name__ == "__main__":
     import scriptmode

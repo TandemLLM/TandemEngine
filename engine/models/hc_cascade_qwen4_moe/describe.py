@@ -515,6 +515,46 @@ class _DualPlanDict(dict):
         return default
 
 
+class _MonotonicMultiEntPool(Q4D._MultiEntPool):
+    """Capture-unique `_MultiEntPool` eliminating cross-`cls` `_cap_map` aliasing and silent wrap-around."""
+
+    def write(self, _key, arr) -> torch.Tensor:
+        n = int(arr.shape[0])
+        cap = bool(torch.cuda.is_current_stream_capturing())
+        if cap:
+            s = self._next_cap
+            if s >= self.slots:
+                raise RuntimeError(f"_MultiEntPool capture slot overflow ({s} >= {self.slots})")
+            self._next_cap = s + 1
+        else:
+            self.ev.synchronize()
+            s = 0
+        self.h.numpy()[s, :n] = arr
+        dst = self.d[s, :n]
+        dst.copy_(self.h[s, :n], non_blocking=True)
+        if not cap:
+            self.ev.record()
+        return dst
+
+
+def _harden_multi_pools(min_slots: int = 257) -> None:
+    """Upgrade every live `Q4D._MultiEntPool` to capture-unique slots sized past `max_graphs`."""
+    want = int(min_slots)
+    for pool in list(Q4D._MULTI_POOLS):
+        pool.ev.synchronize()
+        if type(pool) is not _MonotonicMultiEntPool:
+            pool.__class__ = _MonotonicMultiEntPool
+        if int(pool.slots) < want:
+            dev = pool.d.device
+            shape = (want, pool.max_lanes, pool.width) if pool.width > 1 else (want, pool.max_lanes)
+            pool.slots = want
+            pool.h = torch.zeros(shape, dtype=pool.dtype, pin_memory=True)
+            pool.d = torch.zeros(shape, dtype=pool.dtype, device=dev)
+            pool.ev = torch.cuda.Event()
+            pool.ev.record()
+            pool.reset()
+
+
 def attach_dual_plan(rt) -> None:
     """Wire dual-plan (`stock` vs `cascade`) dispatch and per-state `phase_mask` staging onto `rt`."""
     if getattr(rt, "_hc_dual_plan_attached", False):
@@ -565,6 +605,8 @@ def attach_dual_plan(rt) -> None:
     rt.rows = _hc_rows
     rt.chunks = _hc_chunks
     rt._hc_dual_plan_attached = True
+    if rt.device.type == "cuda":
+        _harden_multi_pools()
 
 
 def _make_set_reasoning_phase(srv):
@@ -761,6 +803,7 @@ def serve(a, ctx):
         rt._joint_graphs = True
         rt._joint_gc = rt.joint_graphs = GraphCache(GraphSet(), warmups=0, max_graphs=128)
         rt._joint_gc.add_on_drop(Q4D.reset_multi_pools)
+        _harden_multi_pools(max(257, 2 * int(rt._joint_gc.max_graphs) + 1))
         rt._joint_prefill = bool(getattr(rt.model, "_hc_phase_gated", True))
         rt._short_prompt_graphs = True
         rt._joint_policy = {
