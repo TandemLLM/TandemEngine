@@ -1234,6 +1234,15 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#hc-cascade-v40-standalone-adapter-hc-cascade-v40-qwen4-35b-a3b-nvfp4" class="md-nav__link">
+    <span class="md-ellipsis">
+      HC-Cascade v4.0 standalone adapter (hc-cascade-v40-qwen4-35b-a3b-nvfp4)
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#what-is-not-measured-yet" class="md-nav__link">
     <span class="md-ellipsis">
       What is not measured yet
@@ -1662,6 +1671,15 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#hc-cascade-v40-standalone-adapter-hc-cascade-v40-qwen4-35b-a3b-nvfp4" class="md-nav__link">
+    <span class="md-ellipsis">
+      HC-Cascade v4.0 standalone adapter (hc-cascade-v40-qwen4-35b-a3b-nvfp4)
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#what-is-not-measured-yet" class="md-nav__link">
     <span class="md-ellipsis">
       What is not measured yet
@@ -1920,6 +1938,13 @@
 <li><strong>XML tool calling:</strong> <code>/v1/chat/completions</code> with <code>tools</code> and <code>tool_choice="auto"</code> / <code>"required"</code> returned structured OpenAI <code>tool_calls</code> cleanly under both batch and streaming responses.</li>
 <li><strong>Multi-turn prefix cache past QSA boundary:</strong> 2,594-token system prompt turn 1 (<code>cached=0</code>) resumed from the resident cache on turn 2 (<code>cached=2,596/2,621</code>) with exact codeword recall (<code>COBALT-7741</code>), and 128k NIAH (<code>131,115</code> tokens, <code>cached=0</code>) prefilled at 4,794.6 tok/s and decoded at 44.6 tok/s with exact recall.</li>
 <li><strong>Multimodal vision:</strong> bundled 27-layer FP32 ViT + 3D M-RoPE verified across single-image, multi-image, and multi-turn cached vision requests with zero NaNs.</li>
+</ul>
+<h2 id="hc-cascade-v40-standalone-adapter-hc-cascade-v40-qwen4-35b-a3b-nvfp4">HC-Cascade v4.0 standalone adapter (<code>hc-cascade-v40-qwen4-35b-a3b-nvfp4</code>)<a class="headerlink" href="#hc-cascade-v40-standalone-adapter-hc-cascade-v40-qwen4-35b-a3b-nvfp4" title="Permanent link">&para;</a></h2>
+<p><a href="https://huggingface.co/0xBakeer/HC-Cascade-v4.0-Qwen4-35B-A3B"><code>0xBakeer/HC-Cascade-v4.0-Qwen4-35B-A3B</code></a> ships as a standalone unquantized FP32 adapter (<code>72.83 MB</code>, 18.20M / <code>18,202,640</code> parameters, 200 tensors; BF16 variant <code>36.69 MB</code>) that attaches directly on top of unmodified <code>RadixArk/Qwen4-35B-A3B-NVFP4</code> (<code>${HOME}/models/qwen4-35b-a3b-nvfp4</code>) with zero duplicate 47 GB weight download. Keeping the adapter in a separate directory (<code>${HOME}/models/hc-cascade-v40-qwen4-35b-a3b</code>) and activating it via <code>QWEN38_HCCASCADE_ADAPTER_PATH</code> (set by <code>ops/profiles/hc-cascade-v40-qwen4-35b-a3b-nvfp4.env</code>, unset by <code>ops/profiles/_qwen4.env</code>) leaves stock <code>qwen4-35b-a3b-nvfp4</code> untouched whenever you switch back.</p>
+<ul>
+<li><strong>Architecture &amp; runtime (<code>engine/models/hc_cascade_qwen4_moe</code>):</strong> Preserves all 40 physical layers (<code>1.00x</code> QSA KV, <code>1.00x</code> GDN, <code>1.00x</code> prefix cache, shared DFlash2 drafter, and 27-layer ViT) while adding <code>FourStreamHCRouterRefine</code> on layers 12 to 39 and <code>StatelessTwoHopMoECascade</code> on layers 12 to 27 (injecting orthogonally into HC lanes 2 and 3). Dual-plan phase gating (<code>QWEN38_HCCASCADE_PHASE_GATED=1</code>) routes chunk prefill, non-thinking requests, and post-<code>&lt;/think&gt;</code> answer tokens through the <code>stock</code> plan (<code>0.00 ms</code> cascade overhead, bitwise stock <code>T=1</code>) and activates the cascade only inside <code>&lt;think&gt;...&lt;/think&gt;</code>.</li>
+<li><strong>Verified DGX Spark live measurements (2026-12-08, <a href="https://github.com/TandemLLM/TandemEngine/blob/main/models/hc-cascade-qwen4-35b-a3b/measurements/2026-12-08-spark-verification.json"><code>2026-12-08-spark-verification.json</code></a>):</strong> <code>53.86 GiB</code> allocated / <code>54.12 GiB</code> reserved (<code>27.93 s</code> cold load), <code>35/35</code> bit-exact load-time <code>self_check</code>, cold prefill <code>5,440 tok/s</code> (<code>2k</code>) to <code>4,673 tok/s</code> (<code>221k</code>) and <code>4,369.1 tok/s</code> (<code>230k</code>), non-think decode <code>63.8 tok/s</code> prose / <code>91.4 tok/s</code> code, <code>xhigh</code> thinking decode <code>81.5–97.1 tok/s</code>, multi-lane aggregate <code>89.3–108.1</code> (<code>C=1</code>), <code>135.5</code> (<code>C=4</code>), and <code>205.2 tok/s</code> (<code>C=8</code>), <code>456/456</code> stress requests with <code>0</code> errors, and <code>91 / 100</code> (<code>126 / 138</code> points, <code>60/69</code> pass, <code>6</code> partial, <code>3</code> fail) on the full 69-scenario <code>tool-eval-bench</code> suite (<code>xhigh</code>, <code>--parallel 1</code>, <a href="https://github.com/TandemLLM/TandemEngine/blob/main/models/hc-cascade-qwen4-35b-a3b/measurements/2026-12-08-tool-eval-bench.json"><code>2026-12-08-tool-eval-bench.json</code></a>).</li>
+<li><strong>Trade-off note:</strong> Under budget-capped <code>4k–6k</code> BF16 paired runs, HC-Cascade v4.0 reached <code>23/30</code> on <code>AIME 2024</code> (<code>+3.33 pp</code>), <code>18/30</code> on <code>AIME 2025</code> (<code>+6.67 pp</code>; combined <code>AIME 24/25</code> <code>41/60</code>, <code>+5.00 pp</code>), <code>33/60</code> on <code>LiveCodeBench v6 @ 4k</code> (<code>+1.67 pp</code>), and <code>80/80</code> (<code>100%</code>) on <code>BFCL</code> (<code>+3.34 pp</code> macro across 120 problems; non-thinking <code>IFEval</code> <code>72/120</code>, bitwise stock identity). Under uncapped <code>32,768</code>-token <code>xhigh</code> paired DGX Spark NVFP4 (<code>C=4</code>) runs, <code>AIME 24/25</code> tied stock at <code>56/60</code> (<code>93.3%</code>, <code>0.00 pp</code>, <code>+2/-2</code> flips), <code>LiveCodeBench v6</code> scored <code>43/60</code> (<code>71.7%</code>, <code>-5.00 pp</code> vs stock <code>46/60</code>), and <code>tool-eval-bench</code> scored <code>91/100</code> (<code>126/138</code>) vs stock <code>93/100</code> (<code>128/138</code>). Standard <code>tools/parallel_card.py</code> (<code>card-v1</code>) runs for <code>hc-cascade-v40-qwen4-35b-a3b-nvfp4</code> are pending.</li>
 </ul>
 <h2 id="what-is-not-measured-yet">What is not measured yet<a class="headerlink" href="#what-is-not-measured-yet" title="Permanent link">&para;</a></h2>
 <ul>

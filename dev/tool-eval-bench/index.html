@@ -1470,6 +1470,15 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#hc-cascade-v40-qwen4-35b-a3b-on-0200-2026-12-08" class="md-nav__link">
+    <span class="md-ellipsis">
+      HC-Cascade v4.0 Qwen4-35B-A3B on 0.20.0, 2026-12-08
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -1696,6 +1705,15 @@
   <a href="#qwen4-35b-a3b-on-0190-fb6c5b1f-2026-12-04" class="md-nav__link">
     <span class="md-ellipsis">
       Qwen4-35B-A3B on 0.19.0 (fb6c5b1f), 2026-12-04
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#hc-cascade-v40-qwen4-35b-a3b-on-0200-2026-12-08" class="md-nav__link">
+    <span class="md-ellipsis">
+      HC-Cascade v4.0 Qwen4-35B-A3B on 0.20.0, 2026-12-08
     </span>
   </a>
   
@@ -2303,6 +2321,17 @@
 <td>2026-12-04</td>
 <td><a href="https://github.com/TandemLLM/TandemEngine/blob/main/models/qwen4-35b-a3b/measurements/2026-12-04-tool-eval-bench.json"><code>2026-12-04-tool-eval-bench.json</code></a></td>
 </tr>
+<tr>
+<td>HC-Cascade v4.0 Qwen4-35B-A3B</td>
+<td><code>hc-cascade-v40-qwen4-35b-a3b-nvfp4</code></td>
+<td><code>raw-xhigh-69</code></td>
+<td>69</td>
+<td><code>xhigh</code></td>
+<td>91</td>
+<td>126 / 138</td>
+<td>2026-12-08</td>
+<td><a href="https://github.com/TandemLLM/TandemEngine/blob/main/models/hc-cascade-qwen4-35b-a3b/measurements/2026-12-08-tool-eval-bench.json"><code>2026-12-08-tool-eval-bench.json</code></a></td>
+</tr>
 </tbody>
 </table>
 <h3 id="flint-on-0141-2026-10-22">Flint on 0.14.1, 2026-10-22<a class="headerlink" href="#flint-on-0141-2026-10-22" title="Permanent link">&para;</a></h3>
@@ -2401,6 +2430,36 @@
 <td>78</td>
 <td>1,276.6 ms</td>
 <td>none</td>
+</tr>
+</tbody>
+</table>
+<h3 id="hc-cascade-v40-qwen4-35b-a3b-on-0200-2026-12-08">HC-Cascade v4.0 Qwen4-35B-A3B on 0.20.0, 2026-12-08<a class="headerlink" href="#hc-cascade-v40-qwen4-35b-a3b-on-0200-2026-12-08" title="Permanent link">&para;</a></h3>
+<p>Raw data: <a href="https://github.com/TandemLLM/TandemEngine/blob/main/models/hc-cascade-qwen4-35b-a3b/measurements/2026-12-08-tool-eval-bench.json"><code>models/hc-cascade-qwen4-35b-a3b/measurements/2026-12-08-tool-eval-bench.json</code></a> (bench 2.8.0, <code>--header X-Tandem=raw --backend-kwargs '{"reasoning_effort":"xhigh"}' --seed 42 --temperature 0 --parallel 1</code>, 8 lanes, 262,144 window, DFlash2 MTP drafter, standalone FP32 HC-Cascade v4.0 adapter on unmodified <code>RadixArk/Qwen4-35B-A3B-NVFP4</code> with <code>QWEN38_HCCASCADE_PHASE_GATED=1</code>).</p>
+<table>
+<thead>
+<tr>
+<th>row</th>
+<th>scenarios</th>
+<th>parallel</th>
+<th>score</th>
+<th>points</th>
+<th>deployability</th>
+<th>responsiveness</th>
+<th>median turn</th>
+<th>not passed</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>raw-xhigh-69</code></td>
+<td>69</td>
+<td>1</td>
+<td>91</td>
+<td>126 / 138</td>
+<td>79</td>
+<td>51</td>
+<td>2,957.2 ms</td>
+<td>TC-22, TC-38, TC-57, TC-58, TC-62, TC-63 partial; TC-29, TC-51, TC-68 failed</td>
 </tr>
 </tbody>
 </table>
