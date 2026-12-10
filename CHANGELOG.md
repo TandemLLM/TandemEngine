@@ -2,6 +2,24 @@
 
 Releases of TandemEngine, TandemLLM's inference engine (TandemLLM up to 0.15.4; TandemApp's releases are in its own repository). Speed numbers are the benchmark row `serve-single-i256-o256-v1` (one request at a time, 256 prompt tokens, 256 generated, thinking off, greedy), mean tok/s with the lookup store off unless noted. [docs/measurement.md](docs/measurement.md) explains the row. Every release produces the same text as the one before it, except where an entry says otherwise.
 
+## 0.21.0, 2026-12-10
+
+### Models and standalone adapters
+
+- HC-Cascade v4.0 standalone adapter over Qwen4-35B-A3B (`engine/models/hc_cascade_qwen4_moe`, [docs/qwen4-35b-a3b.md](docs/qwen4-35b-a3b.md)): attaches the published `72.83 MB` unquantized FP32 adapter (`0xBakeer/HC-Cascade-v4.0-Qwen4-35B-A3B`, 18.20M parameters across 200 tensors; BF16 variant `36.69 MB`) directly on top of unmodified `RadixArk/Qwen4-35B-A3B-NVFP4` (`${HOME}/models/qwen4-35b-a3b-nvfp4`, 46.92 GB, no duplicate 47 GB mirror required) via `QWEN38_HCCASCADE_ADAPTER_PATH` and a generic `Arch.detect` hook in `engine/models/__init__.py`. Keeps all 40 physical layers at 1.00x QSA KV cache and 1.00x GDN recurrent state, adds `FourStreamHCRouterRefine` (layers 12 to 39) and `StatelessTwoHopMoECascade` (layers 12 to 27, orthogonal writeback into Hyper-Connection lanes 2 and 3), uses dual-plan phase-gated execution (`QWEN38_HCCASCADE_PHASE_GATED=1`) so prefill, non-thinking turns, and post-`</think>` answers run the bitwise stock fast path with zero cascade overhead, and pairs with the shared causal DFlash2 block-8 drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`) and bundled 27-layer FP32 ViT.
+- Clean stock/adapter profile switching (`ops/profiles/hc-cascade-v40-qwen4-35b-a3b-nvfp4.env`, `ops/profiles/_qwen4.env`, `models/hc-cascade-qwen4-35b-a3b/model.yaml`): downloads only the pinned `0.07 GB` adapter into `${HOME}/models/hc-cascade-v40-qwen4-35b-a3b` when base NVFP4 weights are already on disk, unsets `QWEN38_HCCASCADE_*` variables when switching back to stock `qwen4-35b-a3b-nvfp4`, and ships a calibrated DGX Spark StairCut price table (`ops/prices/hc-cascade-qwen4-35b-a3b/hc-cascade-v40-qwen4-35b-a3b-nvfp4.dgx-spark.json`).
+- Measured on one NVIDIA DGX Spark (`hc-cascade-v40-qwen4-35b-a3b-nvfp4`, 8 lanes, 262,144 window, vision on, standalone adapter over unmodified `RadixArk/Qwen4-35B-A3B-NVFP4`, [`2026-12-08-spark-verification.json`](models/hc-cascade-qwen4-35b-a3b/measurements/2026-12-08-spark-verification.json)): `54.02 GiB` allocated / `54.30 GiB` reserved (`17.38 s` weight load), `35/35` bit-exact load-time CUDA `self_check` (`first difference None`), cold HTTP prefill `5,440 tok/s` at 2k to `4,673 tok/s` at 221k and `4,369.1 tok/s` at 230k, non-think decode `63.8 tok/s` prose / `91.4 tok/s` code, `xhigh` thinking decode `81.5` to `97.1 tok/s`, multi-lane aggregate `89.3` to `108.1` (`C=1`), `135.5` (`C=4`), and `205.2 tok/s` (`C=8`), `456/456` stress requests with 0 errors, and `91 / 100` (`126 / 138` points, 60/69 pass, 6 partial, 3 fail) on the full 69-scenario `tool-eval-bench` suite (`xhigh`, `--parallel 1`, [`2026-12-08-tool-eval-bench.json`](models/hc-cascade-qwen4-35b-a3b/measurements/2026-12-08-tool-eval-bench.json)).
+
+### Reliability and test suite
+
+- Capture-unique `_MonotonicMultiEntPool` slots across class buckets (`engine/models/hc_cascade_qwen4_moe`) and non-finite probability guards in StairCut `ProbDeciles` and `DepthDeciles`.
+- Added scriptmode `pytest` fallback shims to `tests/test_hc_cascade_qwen4_moe.py` and `tests/test_loop4hc_qwen4_moe.py` so both suites execute directly under `tests/script_suite.py` in headless serving environments.
+
+### Known limits
+
+- Standard `tools/parallel_card.py` (`card-v1`) tables for `hc-cascade-v40-qwen4-35b-a3b-nvfp4` are not populated yet; verified DGX Spark live measurements and the 69-scenario `tool-eval-bench` record are stored under `models/hc-cascade-qwen4-35b-a3b/measurements/`.
+- Under uncapped `32,768`-token `xhigh` DGX Spark NVFP4 paired runs (`C=4`), HC-Cascade v4.0 tied stock on `AIME 24/25` (`56/60`, `93.3%`) and trailed stock on `LiveCodeBench v6` (`43/60`, `71.7%` vs `46/60`, `76.7%`) and `tool-eval-bench` (`91/100` vs `93/100`), while improving budget-capped `4k` to `6k` BF16 reasoning (`AIME 24/25` `41/60`, `+5.00 pp`; `LiveCodeBench v6 @ 4k` `33/60`, `+1.67 pp`; `BFCL` `80/80`).
+
 ## 0.20.0, 2026-12-04
 
 ### Models
