@@ -4,26 +4,31 @@ id: hc-cascade-qwen4-35b-a3b
 name: HC-Cascade v4.0 Qwen4-35B-A3B
 family: Qwen4
 engine: hc_cascade_qwen4_moe
-params: 35B physical (+18.21M / 72.83 MB FP32 HC-Cascade v4.0 sidecar), 1.00x KV/GDN with phase-gated Hop-2 MoE cascade
+params: 35B physical (+18.20M / 72.83 MB FP32 HC-Cascade v4.0 standalone adapter), 1.00x KV/GDN with phase-gated Hop-2 MoE cascade
 recommended: false
 order: 16
-pitch: 'Phase-gated HC-Cascade v4.0 adapter over frozen Qwen4-35B-A3B (40 physical layers, strict 1.00x KV cache and
-  1.00x GDN state, 262K context, 25 KiB/tok KV) with 4-stream HC router refinement (L12..39), stateless two-hop MoE
-  cascade into orthogonal HC lanes (2, 3) (L12..27), native causal DFlash2 block-8 speculation, native BF16 KV cache, and
-  bundled 27-layer ViT.'
+pitch: 'Phase-gated HC-Cascade v4.0 standalone adapter (72.83 MB FP32) over unmodified Qwen4-35B-A3B (40 physical layers,
+  strict 1.00x KV cache and 1.00x GDN state, 262K context, 25 KiB/tok KV) with 4-stream HC router refinement (L12..39),
+  stateless two-hop MoE cascade into orthogonal HC lanes (2, 3) (L12..27), native causal DFlash2 block-8 speculation,
+  native BF16 KV cache, and bundled 27-layer ViT.'
 architecture: '40 physical hybrid decoder layers (10 x [3 GDN + 1 QSA]) on 4-stream Hyper-Connections with strict 1.00x
-  QSA KV cache and 1.00x GDN recurrent state; 18.21M unquantized FP32 adapter weights (200 tensors, 72.83 MB) attaching
+  QSA KV cache and 1.00x GDN recurrent state; 18.20M unquantized FP32 adapter weights (200 tensors, 72.83 MB from
+  0xBakeer/HC-Cascade-v4.0-Qwen4-35B-A3B) attached on top of unmodified RadixArk/Qwen4-35B-A3B-NVFP4 base weights, adding
   FourStreamHCRouterRefine on L12..39 and StatelessTwoHopMoECascade (routed-only second top-8 pass injecting into
   orthogonal HC lanes 2 and 3) on L12..27; dual-plan phase-gated execution dispatches prefill, non-thinking, and answer
   rows to the zero-overhead stock plan while applying per-row cascade during thinking; paired with
   RadixArk/Qwen4-35B-A3B-Dflash2 (5 causal sliding-window layers, block_size 8, window 2,048, rank-256 top-16
   candidate selector), native BF16 KV cache, and bundled 27-layer FP32 ViT.'
-license: Apache-2.0 (see 0xBakeer/HC-Cascade-v4.0-Qwen4-35B-A3B-NVFP4 and Qwen/Qwen4-35B-A3B on Hugging Face; TandemEngine is AGPL-3.0 or commercial).
+license: Apache-2.0 (see 0xBakeer/HC-Cascade-v4.0-Qwen4-35B-A3B, RadixArk/Qwen4-35B-A3B-NVFP4, and Qwen/Qwen4-35B-A3B on Hugging Face; TandemEngine is AGPL-3.0 or commercial).
 icon: null
 links:
-- label: HC-Cascade v4.0 NVFP4 Bundle
-  url: https://huggingface.co/0xBakeer/HC-Cascade-v4.0-Qwen4-35B-A3B-NVFP4
-- label: Base Model Card
+- label: HC-Cascade v4.0 adapter
+  url: https://huggingface.co/0xBakeer/HC-Cascade-v4.0-Qwen4-35B-A3B
+- label: HC-Cascade v4.0 collection
+  url: https://huggingface.co/collections/0xBakeer/hc-cascade-v40-qwen4-35b-a3b-6b1a5a62d44daa5ce96f9770
+- label: ModelOpt NVFP4 base
+  url: https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4
+- label: Base model card
   url: https://huggingface.co/Qwen/Qwen4-35B-A3B
 - label: Causal DFlash2 drafter
   url: https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2
@@ -34,6 +39,24 @@ devices:
   reserved_gib: 10.0
   note: The GPU and CPU share unified memory. MemTotal reads 121.6 GiB of 128 GB.
 assets:
+- id: hc-cascade-v40-qwen4-35b-a3b
+  label: HC-Cascade v4.0 Qwen4-35B-A3B FP32 adapter
+  path: ${HOME}/models/hc-cascade-v40-qwen4-35b-a3b/hc_cascade_v40_qwen4_35b_fp32.safetensors
+  also:
+  - ${HOME}/models/hc-cascade-v40-qwen4-35b-a3b/config.json
+  fetchable: true
+  protected: false
+  hf_repo: 0xBakeer/HC-Cascade-v4.0-Qwen4-35B-A3B
+  fetch:
+  - repo: 0xBakeer/HC-Cascade-v4.0-Qwen4-35B-A3B
+    revision: 445767e42f985083fe0c93cc6f18ea0165af96de
+    files:
+    - config.json
+    - hc_cascade_v40_qwen4_35b_fp32.safetensors
+    - hc_cascade_v40_qwen4_35b_fp32.json
+    to: ${HOME}/models/hc-cascade-v40-qwen4-35b-a3b
+    gb: 0.07
+  source: Public on Hugging Face (no token needed); standalone unquantized FP32 HC-Cascade v4.0 adapter (200 tensors, 72.83 MB, sha256 b2db284e...4d17) stored separately from the shared Qwen4-35B-A3B-NVFP4 base weights.
 - id: qwen4-35b-a3b-dflash2
   label: Qwen4-35B-A3B causal DFlash2 drafter
   path: ${HOME}/models/qwen4-35b-a3b-dflash2/model.safetensors
@@ -90,15 +113,16 @@ assets:
   source: Public on Hugging Face; downloads the three classifiers when Laya is on.
 profiles:
 - id: hc-cascade-v40-qwen4-35b-a3b-nvfp4
-  label: NVFP4 + HC-Cascade v4.0 (DFlash2, BF16 KV, Phase-Gated)
+  label: NVFP4 + HC-Cascade v4.0 (DFlash2, Phase-Gated)
   format: nvfp4
   bpw: 4.5
-  disk_gb: 47.0
+  disk_gb: 46.92
   weights_gib: 42.88
   drafters_gib: 1.57
-  hf_repo: 0xBakeer/HC-Cascade-v4.0-Qwen4-35B-A3B-NVFP4
+  hf_repo: RadixArk/Qwen4-35B-A3B-NVFP4
+  hf_revision: 7d83fac3c8f038eebf69d6373e332853fb5001a7
   hf_private: false
-  made_by: {kind: ours, name: 0xBakeer, github: 0xBakeer}
+  made_by: {kind: ours, name: 0xBakeer, github: 0xBakeer, repo: 0xBakeer/HC-Cascade-v4.0-Qwen4-35B-A3B}
   recommended: true
   badges:
   - recommended
@@ -107,16 +131,27 @@ profiles:
     top1_pct: null
     ppl: null
     date: '2026-12-08'
-    source: 'Unmodified RadixArk/Qwen4-35B-A3B-NVFP4 base weights paired with unquantized FP32 HC-Cascade v4.0 adapter (200 tensors, 72.83 MB), phase-gated dual-plan execution, native BF16 KV cache, and causal DFlash2 block-8 drafter.'
+    source: 'Standalone 72.83 MB FP32 HC-Cascade v4.0 adapter (0xBakeer/HC-Cascade-v4.0-Qwen4-35B-A3B, 200 tensors, 18.20M params) over unmodified RadixArk/Qwen4-35B-A3B-NVFP4 base weights. Bit-exact self_check across rows 1..32 (35/35 cases, first_diff None) and bitwise Stock parity on prefill, non-thinking, and post-</think> answer/tool tokens (phase_mask == 0). Budget-capped 4k-6k BF16 reasoning: +3.34 pp macro (AIME 24/25 +5.00 pp, LiveCodeBench v6 +1.67 pp, BFCL 100%). Uncapped 32k xhigh DGX Spark NVFP4 (C=4): AIME 24/25 56/60 (tied with Stock), LiveCodeBench v6 43/60 (-5.00 pp vs Stock 46/60), tool-eval-bench 91/100 (69 scenarios, 126/138).'
   assets_required:
+  - hc-cascade-v40-qwen4-35b-a3b
   - qwen4-35b-a3b-dflash2
-  note: '256k-ready phase-gated HC-Cascade v4.0 profile (40 physical layers, 1.00x KV/GDN, FP32 sidecar, native BF16 KV cache, native causal DFlash2 block-8 speculation, static CUDA Graphs, and 8-lane joint serving).'
+  note: 'Shares unmodified RadixArk/Qwen4-35B-A3B-NVFP4 base weights (46.92 GB, no duplicate download if qwen4-35b-a3b-nvfp4 is installed) and fetches only the 72.83 MB FP32 adapter plus causal DFlash2 (0.79 GB). Live DGX Spark GB10 (8 lanes, 262,144 window, vision on, kv_pool on, 53.86 GiB allocated / 54.12 GiB reserved, 27.93 s cold load, 35/35 bit-exact self_check, 456 stress requests with 0 errors): cold HTTP prefill 5,440 (2k), 5,282 (16k), 5,189 (64k), 4,983 (128k), 4,673 tok/s (221k, 5/5 needle recall; 4,369 tok/s at 230k); non-thinking fast-path 63.8 prose / 91.4 code tok/s; xhigh thinking + DFlash2 81.5-97.1 tok/s (126.4 post-</think>), scaling C=1 (89.3-108.1) -> C=4 (135.5) -> C=8 (205.2 tok/s); 91/100 on full 69-scenario tool-eval-bench (0 <arg> leaks). Standard parallel_card.py card-v1 table pending. See models/hc-cascade-qwen4-35b-a3b/measurements/.'
   max_window: 262144
+  tool_eval:
+    score: 91
+    points: 126
+    max_points: 138
+    scenarios: 69
+    effort: xhigh
+    date: '2026-12-08'
+    build: 0.20.0
+    row: raw-xhigh-69
+    raw: models/hc-cascade-qwen4-35b-a3b/measurements/2026-12-08-tool-eval-bench.json
 measurements:
   build: 0.20.0
   date: '2026-12-08'
-  method: 'Not measured in the live DGX Spark matrix yet; pending GPU verification.'
-  source: not measured
+  method: 'Live DGX Spark GB10 verification (8 lanes, 262k window, vision on, kv_pool on, DFlash2 + calibrated StairCut, 456 served requests with 0 errors) and full 69-scenario tool-eval-bench 2.8.0 recorded under models/hc-cascade-qwen4-35b-a3b/measurements/. Standard tools/parallel_card.py card-v1 3-run table is pending.'
+  source: models/hc-cascade-qwen4-35b-a3b/measurements/2026-12-08-spark-verification.json
   rows: []
 memory:
   parts:
@@ -129,14 +164,14 @@ memory:
     label: Engine state, dual-plan CUDA graphs, and DFlash2 ring TapSink (slot 0)
     gib: 4.3
     kind: fixed
-    source: 'Estimated from Qwen4-35B-A3B 8-lane 262K baseline (42.81 GiB base + 0.07 GiB FP32 HC-Cascade sidecar, strict 1.00x KV/GDN).'
+    source: 'Measured on DGX Spark GB10 live 8-lane 262K server (2026-12-08, acc5df06): 53.86 GiB allocated / 54.12 GiB reserved at idle across 8 lanes with 26 slot-0 dual-plan CUDA graphs, leaving 58.29 GiB MemAvailable (42.81 GiB NVFP4 base + 0.07 GiB FP32 HC-Cascade adapter, strict 1.00x KV/GDN).'
   - id: allocator
     label: Allocator reserve
     gib: 1.25
     kind: reserve
-    source: 'Reserved less allocated headroom on DGX Spark with expandable_segments:True.'
+    source: 'Allocator reserve headroom on DGX Spark with expandable_segments:True (0.25 GiB idle / up to 1.25 GiB under active load).'
   sources:
-  - 'Derived from Qwen4-35B-A3B-NVFP4 8-lane 262K profile (1.00x KV/GDN + 72.83 MB FP32 sidecar).'
+  - 'Measured on DGX Spark GB10 at --max-len 262144 with kv_pool=on and --vision on (2026-12-08, models/hc-cascade-qwen4-35b-a3b/measurements/2026-12-08-spark-verification.json).'
   per_window_parts:
   - id: prefill_workspace
     label: Prefill workspace (chunk activations, GDN WY scratch, and tiled QSA scoring)

@@ -53,6 +53,9 @@ class Arch:
     uses: tuple = ()
     # the launch options this family turns on in the shared kernels (engine/models/adapter.py)
     hooks: EngineHooks = field(default_factory=EngineHooks)
+    # optional "module:function" -> `detect(raw: dict) -> bool` for overlay/adapter families whose
+    # base checkpoint keeps its original config.json (`architecture()` checks it in `rank` order)
+    detect: str | None = None
 
     def _resolve(self, ref: str):
         mod, attr = ref.split(":")
@@ -70,6 +73,10 @@ class Arch:
     def manifest_of(self):
         """The adapter's manifest (imports its module)."""
         return self._resolve(self.manifest)()
+
+    def detect_match(self, raw: dict) -> bool:
+        """Whether this family's optional detector selects `raw`."""
+        return bool(self._resolve(self.detect)(raw)) if self.detect else False
 
 
 REGISTRY: dict[str, Arch] = {}
@@ -102,12 +109,15 @@ def default_arch() -> Arch:
 
 def architecture(raw: dict) -> Arch:
     """The registered architecture of a checkpoint's config.json, by its `architectures` list
-    first, then by `model_type` (top level, then `text_config`, then an Omni wrapper's `llm_config`)."""
+    first, then by `model_type` (top level, then `text_config`, then an Omni wrapper's `llm_config`),
+    consulting any registered family's optional `detect(raw)` hook in `rank` order."""
     names = [str(a) for a in (raw.get("architectures") or [])]
     types = [str(raw.get("model_type", "")), str((raw.get("text_config") or {}).get("model_type", "")),
              str((raw.get("llm_config") or {}).get("model_type", ""))]
     for arch in REGISTRY.values():
         if any(a in arch.architectures for a in names) or any(t in arch.model_types for t in types if t):
+            return arch
+        if arch.detect and arch.detect_match(raw):
             return arch
     what = names[0] if names else (types[0] or types[1] or "<no architectures, no model_type>")
     known = ", ".join(f"{a.name} ({', '.join(a.architectures)})" for a in REGISTRY.values())

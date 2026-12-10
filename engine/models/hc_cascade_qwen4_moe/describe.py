@@ -710,10 +710,16 @@ def manifest() -> Manifest:
 
 
 def _profile_of(path: str) -> str:
-    low = os.path.basename(os.path.abspath(path)).lower()
+    abs_p = os.path.abspath(path)
+    low = os.path.basename(abs_p).lower()
+    full_low = abs_p.lower()
     if "nvfp4" in low:
         return "hc-cascade-v40-qwen4-35b-a3b-nvfp4"
     if "fp8" in low:
+        return "hc-cascade-v40-qwen4-35b-a3b-fp8"
+    if "nvfp4" in full_low:
+        return "hc-cascade-v40-qwen4-35b-a3b-nvfp4"
+    if "fp8" in full_low:
         return "hc-cascade-v40-qwen4-35b-a3b-fp8"
     return f"hc-cascade-v40-qwen4-35b-a3b-{low}"
 

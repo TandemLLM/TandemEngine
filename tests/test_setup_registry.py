@@ -325,7 +325,8 @@ def _refused(data: dict, want: str) -> None:
 def test_every_pack_names_its_maker():
     """VIS-175: our packs are 0xBakeer's, NVIDIA's and LiquidAI's releases are the vendor's, and
     turboderp's Flash-Next packs are a community author's; the weights' repository is hf_repo except
-    Bolt's IQ2, whose weights are NVIDIA's GGUF repository"""
+    Bolt's IQ2 (NVIDIA's GGUF repository) and standalone adapter profiles over shared base weights
+    (whose made_by.repo names the adapter repository)."""
     kinds = {"0xBakeer": ("ours", "0xBakeer"), "nvidia": ("vendor", "NVIDIA"), "LiquidAI": ("vendor", "LiquidAI"),
              "turboderp": ("community", "turboderp"), "RecursiveSI": ("vendor", "Recursive"),
              "thinkingmachines": ("vendor", "Thinking Machines Lab"),
@@ -333,15 +334,20 @@ def test_every_pack_names_its_maker():
              "openbmb": ("vendor", "OpenBMB"),
              "tuevuong": ("community", "tuevuong"),
              "RadixArk": ("community", "RadixArk")}
+    repo_overrides = {
+        "nemotron-bolt-iq2": "nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF",
+        "hc-cascade-v40-qwen4-35b-a3b-nvfp4": "0xBakeer/HC-Cascade-v4.0-Qwen4-35B-A3B",
+    }
     seen = set()
     for m in registry.load_all()[0].values():
         for p in m["profiles"]:
             mb = p["made_by"]
-            assert (mb["kind"], mb["name"]) == kinds[p["hf_repo"].split("/")[0]], (p["id"], mb)
+            source_repo = mb.get("repo") or p["hf_repo"]
+            assert (mb["kind"], mb["name"]) == kinds[source_repo.split("/")[0]], (p["id"], mb)
             assert mb.get("github") == ({"ours": "0xBakeer", "community": mb["name"]}.get(mb["kind"])), (p["id"], mb)
             seen.add(mb["kind"])
-            if p["id"] == "nemotron-bolt-iq2":
-                assert mb["repo"] == "nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF"
+            if p["id"] in repo_overrides:
+                assert mb["repo"] == repo_overrides[p["id"]], (p["id"], mb)
             else:
                 assert mb.get("repo") is None, p["id"]
     assert seen == {"ours", "vendor", "community"}
@@ -616,7 +622,9 @@ def test_the_mock_copy():
 
 # the 27B and, for the models step's second tile and a pack's largest window, Flash-Next (OPS-97); the
 # NemotronH tables for the measured table's unit tests (not served by the mock)
-MOCKED = ("qwen3.8-27b", "qwen3.8-flash-next", "lfm2.5-24b-a2b") + NEMOTRON_TABLES + ("inkling-2-mini", "minicpm5-15b-a2.5b", "qwen4-35b-a3b")
+MOCKED = (
+    "qwen3.8-27b", "qwen3.8-flash-next", "lfm2.5-24b-a2b",
+) + NEMOTRON_TABLES + ("inkling-2-mini", "minicpm5-15b-a2.5b", "qwen4-35b-a3b", "hc-cascade-qwen4-35b-a3b")
 
 
 def test_tool_eval_validation():
@@ -625,6 +633,7 @@ def test_tool_eval_validation():
         ("flint", "flint-exl3-4.0", 85, 69),
         ("minicpm5-15b-a2.5b", "minicpm5-15b-a2.5b-nvfp4", 89, 69),
         ("qwen4-35b-a3b", "qwen4-35b-a3b-nvfp4", 96, 37),
+        ("hc-cascade-qwen4-35b-a3b", "hc-cascade-v40-qwen4-35b-a3b-nvfp4", 91, 69),
     ):
         m = registry.get(mid)
         p = registry.profile(m, pid)

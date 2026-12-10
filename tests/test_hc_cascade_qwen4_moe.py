@@ -1561,6 +1561,232 @@ def test_arch_registry_knobs_bundled_build_profile_and_dflash2_taps(monkeypatch)
     assert parts_env[:3] == ["1", "fp32", "0"] and parts_env[3].endswith("qwen4-35b-a3b-dflash2"), out
 
 
+# ------------------------------------------------------------------ Test 6b: Standalone adapter over unmodified base
+def test_standalone_adapter_on_unmodified_base_detection_profile_and_fetch(monkeypatch):
+    """Standalone HC-Cascade v4.0 adapter overlays unmodified Qwen4-MoE base weights via
+    `QWEN38_HCCASCADE_ADAPTER_PATH`, leaving stock `qwen4_moe` and all other families untouched."""
+    from safetensors.torch import save_file
+
+    raw_stock = _tiny_6layer_raw_config(as_hc_cascade=False)
+    assert "hc_cascade" not in raw_stock
+
+    # 1) Stock isolation: unset / empty / disable tokens NEVER dispatch to hc_cascade_qwen4_moe
+    monkeypatch.delenv("QWEN38_HCCASCADE_ADAPTER_PATH", raising=False)
+    assert M.architecture(raw_stock).name == "qwen4_moe"
+    for off_val in ("", "   ", "none", "NONE", "off", "0", "false", "zero"):
+        monkeypatch.setenv("QWEN38_HCCASCADE_ADAPTER_PATH", off_val)
+        assert M.architecture(raw_stock).name == "qwen4_moe", off_val
+        assert HC_ARCH.detect(raw_stock) is False, off_val
+
+    # 2) Active standalone adapter path dispatches unmodified qwen4_moe to hc_cascade_qwen4_moe
+    #    while NEVER hijacking loop4hc_qwen4_moe, other families, or unknown architectures.
+    monkeypatch.setenv("QWEN38_HCCASCADE_ADAPTER_PATH", "/tmp/hc-cascade-v40-qwen4-35b-a3b")
+    assert M.architecture(raw_stock).name == "hc_cascade_qwen4_moe"
+    assert HC_ARCH.detect(raw_stock) is True
+
+    raw_l4 = _tiny_6layer_raw_config(as_hc_cascade=False)
+    raw_l4["architectures"] = ["Loop4HCQwen4MoeForConditionalGeneration"]
+    raw_l4["model_type"] = "loop4hc_qwen4_moe"
+    raw_l4["loop4hc"] = {"core_start": 2, "core_end": 4, "mixer_layers": [3], "num_passes": 2}
+    assert M.architecture(raw_l4).name == "loop4hc_qwen4_moe"
+    assert HC_ARCH.detect(raw_l4) is False
+
+    raw_other_q35 = {"architectures": ["Qwen3_5ForConditionalGeneration"], "model_type": "qwen3_5"}
+    assert M.architecture(raw_other_q35).name == "qwen3_5"
+    assert HC_ARCH.detect(raw_other_q35) is False
+
+    raw_other_mc5 = {"architectures": ["MiniCPM5MoeForCausalLM"], "model_type": "minicpm5_moe"}
+    assert M.architecture(raw_other_mc5).name == "minicpm5_moe"
+    assert HC_ARCH.detect(raw_other_mc5) is False
+
+    raw_unknown = {"architectures": ["LlamaForCausalLM"], "model_type": "llama"}
+    assert HC_ARCH.detect(raw_unknown) is False
+    with pytest.raises(ValueError):
+        M.architecture(raw_unknown)
+
+    # 3) End-to-end load + build from unmodified base dir + SEPARATE adapter dir (flat config.json)
+    custom_adapter_meta = {
+        "version": "hc-cascade-v4.0",
+        "base_model_id": "Qwen/Qwen4-35B-A3B",
+        "num_hidden_layers": 6,
+        "hidden_size": 64,
+        "hc_count": 4,
+        "num_experts": 8,
+        "top_k": 2,
+        "router_refine_start": 1,
+        "router_refine_end": 5,
+        "router_refine_rank": 6,
+        "router_max_logit_delta": 1.75,
+        "hop2_start": 2,
+        "hop2_end": 5,
+        "hop2_query_rank": 10,
+        "hop2_router_rank": 6,
+        "hop2_out_rank": 8,
+        "hop2_u_gate_bias": -2.0,
+        "hop2_gate_init": 0.45,
+        "hop2_target_lanes": [2, 3],
+        "phase_gated": False,
+        "rms_eps": 1e-6,
+    }
+    ccfg_custom = HCCascadeV4Config.from_dict(custom_adapter_meta)
+    base_cfg = q4_config_from_dict(raw_stock)
+    base_sd = _make_tiny_state_dict(base_cfg, seed=131, dtype=torch.bfloat16)
+    sidecar = _make_synthetic_sidecar(ccfg_custom, seed=132, zero_identity=False)
+
+    with tempfile.TemporaryDirectory() as td:
+        base_dir = os.path.join(td, "qwen4-35b-a3b-nvfp4")
+        adapter_dir = os.path.join(td, "hc-cascade-v40-qwen4-35b-a3b")
+        os.makedirs(base_dir)
+        os.makedirs(adapter_dir)
+        with open(os.path.join(base_dir, "config.json"), "w", encoding="utf-8") as f:
+            json.dump(raw_stock, f)
+        save_file(base_sd, os.path.join(base_dir, "model.safetensors"))
+
+        sc_fp32 = os.path.join(adapter_dir, "hc_cascade_v40_qwen4_35b_fp32.safetensors")
+        save_file(sidecar, sc_fp32, metadata={"version": "hc-cascade-v4.0"})
+        with open(os.path.join(adapter_dir, "config.json"), "w", encoding="utf-8") as f:
+            json.dump(custom_adapter_meta, f)
+
+        monkeypatch.setenv("QWEN38_HCCASCADE_ADAPTER_PATH", adapter_dir)
+        monkeypatch.delenv("QWEN38_HCCASCADE_PHASE_GATED", raising=False)
+        monkeypatch.delenv("QWEN38_HCCASCADE_SIDECAR_PREC", raising=False)
+
+        with open(os.path.join(base_dir, "config.json"), encoding="utf-8") as f:
+            arch = M.architecture(json.load(f))
+        assert arch.name == "hc_cascade_qwen4_moe"
+        assert HC_ARCH.detect(base_dir) is True
+
+        cfg_loaded, loaded, timing = HCD.load(base_dir, device="cpu", log=None)
+        assert cfg_loaded.sidecar_path == os.path.abspath(sc_fp32)
+        assert cfg_loaded.explicit_sidecar is True
+        assert cfg_loaded.router_refine_start == 1 and cfg_loaded.router_refine_end == 5
+        assert cfg_loaded.router_refine_rank == 6
+        assert cfg_loaded.router_max_logit_delta == pytest.approx(1.75)
+        assert cfg_loaded.hop2_start == 2 and cfg_loaded.hop2_end == 5
+        assert cfg_loaded.hop2_query_rank == 10 and cfg_loaded.hop2_router_rank == 6 and cfg_loaded.hop2_out_rank == 8
+        assert cfg_loaded.phase_gated is False
+        assert loaded.sidecar_tensors is not None and len(loaded.sidecar_tensors) == len(sidecar)
+        assert "hc-cascade-v40-uni-fp32" in timing["notes"]
+
+        # Env override takes precedence over adapter config.json
+        monkeypatch.setenv("QWEN38_HCCASCADE_PHASE_GATED", "1")
+        cfg_pg_env = M.REGISTRY["hc_cascade_qwen4_moe"].load_config(base_dir)
+        assert cfg_pg_env.phase_gated is True
+
+        srv, info = BLD.build(HCD.FAMILY, base_dir, max_len=128, tok=None, log=None, device="cpu", check=True, arch_side_slots=True)
+        assert info["self_check"]["ok"], info["self_check"]
+
+        # Explicit sidecar's config.json takes precedence over a stale <base_dir>/hc_cascade/config.json
+        stale_hc_dir = os.path.join(base_dir, "hc_cascade")
+        os.makedirs(stale_hc_dir, exist_ok=True)
+        with open(os.path.join(stale_hc_dir, "config.json"), "w", encoding="utf-8") as f:
+            json.dump({"router_refine_start": 3, "router_refine_end": 6, "router_refine_rank": 4, "phase_gated": True}, f)
+        monkeypatch.delenv("QWEN38_HCCASCADE_PHASE_GATED", raising=False)
+        cfg_override = M.REGISTRY["hc_cascade_qwen4_moe"].load_config(base_dir)
+        assert cfg_override.router_refine_start == 1 and cfg_override.router_refine_end == 5
+        assert cfg_override.router_refine_rank == 6 and cfg_override.phase_gated is False
+        os.remove(os.path.join(stale_hc_dir, "config.json"))
+        os.rmdir(stale_hc_dir)
+
+        # Switching back (unsetting env) leaves the unmodified base_dir strictly stock qwen4_moe
+        monkeypatch.delenv("QWEN38_HCCASCADE_ADAPTER_PATH", raising=False)
+        monkeypatch.delenv("QWEN38_HCCASCADE_PHASE_GATED", raising=False)
+        with open(os.path.join(base_dir, "config.json"), encoding="utf-8") as f:
+            assert M.architecture(json.load(f)).name == "qwen4_moe"
+        assert HC_ARCH.detect(base_dir) is False
+
+    # 4) _profile_of resolves StairCut profile accurately for base dirs, HF snapshots, and basename precedence
+    for p in (
+        "/models/qwen4-35b-a3b-nvfp4",
+        "/models/hc-cascade-v40-qwen4-35b-a3b-nvfp4",
+        "/cache/huggingface/hub/models--RadixArk--Qwen4-35B-A3B-NVFP4/snapshots/7d83fac3c8f038eebf69d6373e332853fb5001a7",
+    ):
+        assert HCD._profile_of(p) == "hc-cascade-v40-qwen4-35b-a3b-nvfp4", p
+    assert HCD._profile_of("/tmp/nvfp4-experiments/qwen4-35b-a3b-fp8") == "hc-cascade-v40-qwen4-35b-a3b-fp8"
+    assert HCD._profile_of("/tmp/fp8-experiments/qwen4-35b-a3b-nvfp4") == "hc-cascade-v40-qwen4-35b-a3b-nvfp4"
+    assert HCD._profile_of("/cache/huggingface/hub/models--Qwen--Qwen4-35B-A3B-FP8/snapshots/abcdef01") == "hc-cascade-v40-qwen4-35b-a3b-fp8"
+
+    # 5) ops/profiles wiring & switch-back isolation (hc-cascade -> stock qwen4 unsets adapter env)
+    hc_prof = os.path.join(ROOT, "ops", "profiles", "hc-cascade-v40-qwen4-35b-a3b-nvfp4.env")
+    q4_prof = os.path.join(ROOT, "ops", "profiles", "qwen4-35b-a3b-nvfp4.env")
+    hc_env = subprocess.run(
+        [
+            "bash", "-c",
+            f'set -a; REPO="{ROOT}"; . "{hc_prof}"; '
+            'printf "%s|%s|%s|%s|%s|%s" '
+            '"$QSE_WEIGHTS_HF" "$QSE_WEIGHTS_REVISION" "$QSE_WEIGHTS_GB" '
+            '"$QSE_WEIGHTS_DIR" "$QWEN38_HCCASCADE_ADAPTER_PATH" "$QSE_ASSETS"',
+        ],
+        capture_output=True, text=True, check=True,
+    ).stdout.split("|")
+    assert hc_env[0] == "RadixArk/Qwen4-35B-A3B-NVFP4"
+    assert hc_env[1] == "7d83fac3c8f038eebf69d6373e332853fb5001a7"
+    assert hc_env[2] == "46.92"
+    assert hc_env[3].endswith("/models/qwen4-35b-a3b-nvfp4")
+    assert hc_env[4].endswith("/models/hc-cascade-v40-qwen4-35b-a3b")
+    assert hc_env[3] != hc_env[4]
+    assert "qwen4-35b-a3b-dflash2/model.safetensors" in hc_env[5]
+    assert "hc-cascade-v40-qwen4-35b-a3b/hc_cascade_v40_qwen4_35b_fp32.safetensors" in hc_env[5]
+    assert "hc-cascade-v40-qwen4-35b-a3b/config.json" in hc_env[5]
+
+    back_env = subprocess.run(
+        [
+            "bash", "-c",
+            f'set -a; REPO="{ROOT}"; . "{hc_prof}"; . "{q4_prof}"; '
+            'printf "%s|%s|%s" "${QWEN38_HCCASCADE_ADAPTER_PATH:-<unset>}" '
+            '"${QWEN38_HCCASCADE_PHASE_GATED:-<unset>}" "${QWEN38_HCCASCADE_SIDECAR_PREC:-<unset>}"',
+        ],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    assert back_env == "<unset>|<unset>|<unset>", back_env
+
+    # 6) Offline ops/fetch_weights.py asset resolution for hc-cascade-v40-qwen4-35b-a3b-nvfp4
+    fw_spec = importlib.util.spec_from_file_location("fetch_weights_test_mod", os.path.join(ROOT, "ops", "fetch_weights.py"))
+    fw_mod = importlib.util.module_from_spec(fw_spec)
+    assert fw_spec.loader is not None
+    fw_spec.loader.exec_module(fw_mod)
+
+    seen_calls: list[tuple[str, str | None]] = []
+
+    def _fake_hub_files(repo: str, revision: str | None = None) -> dict:
+        seen_calls.append((repo, revision))
+        if repo == "0xBakeer/HC-Cascade-v4.0-Qwen4-35B-A3B":
+            return {
+                "repo": repo,
+                "revision": revision,
+                "commit": "445767e42f985083fe0c93cc6f18ea0165af96de",
+                "files": {
+                    "config.json": {"size": 489, "sha256": None},
+                    "hc_cascade_v40_qwen4_35b_fp32.safetensors": {
+                        "size": 76371848,
+                        "sha256": "b2db284ee9b6d141d31fdb736df7f5498f96a9061365a9e4f2cdba25a90b4d17",
+                    },
+                    "hc_cascade_v40_qwen4_35b_fp32.json": {"size": 489, "sha256": None},
+                },
+            }
+        if repo == "RadixArk/Qwen4-35B-A3B-Dflash2":
+            return {
+                "repo": repo,
+                "revision": revision,
+                "commit": "dflash2mockcommit",
+                "files": {
+                    "config.json": {"size": 1024, "sha256": None},
+                    "model.safetensors": {"size": 790_000_000, "sha256": "deadbeef" * 8},
+                },
+            }
+        raise AssertionError(f"unexpected HF repo queried: {repo!r}")
+
+    with tempfile.TemporaryDirectory() as fake_home:
+        monkeypatch.setenv("HOME", fake_home)
+        monkeypatch.setattr(fw_mod, "hub_files", _fake_hub_files)
+        rc = fw_mod.assets("hc-cascade-v40-qwen4-35b-a3b-nvfp4", ROOT, dry_run=True, margin_gb=0.0)
+        assert rc == 0
+    assert seen_calls == [
+        ("0xBakeer/HC-Cascade-v4.0-Qwen4-35B-A3B", "445767e42f985083fe0c93cc6f18ea0165af96de"),
+        ("RadixArk/Qwen4-35B-A3B-Dflash2", None),
+    ], seen_calls
+
+
 # ------------------------------------------------------------------ Test 7: CUDA / Triton row-invariance & Dual-Plan CUDA Graphs (Spark GPU)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/Triton GPU — run on Spark")
 def test_cuda_triton_row_invariance_and_dual_plan_cudagraphs():

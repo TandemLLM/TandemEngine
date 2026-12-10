@@ -277,8 +277,19 @@ def _read_safetensors_meta(sidecar_path: str) -> dict:
 
 
 def _read_sidecar_meta(model_path: str, sidecar_path: str | None) -> dict:
-    """Merge metadata from `.safetensors` `__metadata__`, sibling `.json`, and `<dir>/config.json`."""
+    """Merge metadata from bundled `<model>/hc_cascade/config.json`, then `.safetensors` `__metadata__`,
+    `<sidecar_dir>/config.json`, and sibling `.json` so an explicit sidecar takes precedence."""
     out: dict = {}
+    if model_path and os.path.isdir(model_path):
+        hc_json = os.path.join(model_path, "hc_cascade", "config.json")
+        if os.path.isfile(hc_json):
+            try:
+                with open(hc_json, encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    out.update(data)
+            except Exception:  # noqa: BLE001
+                pass
     if sidecar_path:
         out.update(_read_safetensors_meta(sidecar_path))
         sdir = os.path.dirname(sidecar_path)
@@ -290,20 +301,13 @@ def _read_sidecar_meta(model_path: str, sidecar_path: str | None) -> dict:
                 try:
                     with open(cand, encoding="utf-8") as f:
                         data = json.load(f)
-                    if isinstance(data, dict) and "router_refine_start" in data:
-                        out.update(data)
+                    if isinstance(data, dict):
+                        if "router_refine_start" in data:
+                            out.update(data)
+                        elif isinstance(data.get("hc_cascade"), dict):
+                            out.update(data["hc_cascade"])
                 except Exception:  # noqa: BLE001
                     pass
-    if model_path and os.path.isdir(model_path):
-        hc_json = os.path.join(model_path, "hc_cascade", "config.json")
-        if os.path.isfile(hc_json):
-            try:
-                with open(hc_json, encoding="utf-8") as f:
-                    data = json.load(f)
-                if isinstance(data, dict):
-                    out.update(data)
-            except Exception:  # noqa: BLE001
-                pass
     return out
 
 
@@ -409,8 +413,8 @@ def config_from_dict(
         env_pg = (_S.get("HCCASCADE_PHASE_GATED", "") or "").strip()
         if env_pg:
             eff_phase_gated = _parse_bool(env_pg, True)
-        elif "phase_gated" in hc and hc["phase_gated"] is not None:
-            eff_phase_gated = _parse_bool(hc["phase_gated"], True)
+        elif "phase_gated" in merged and merged["phase_gated"] is not None:
+            eff_phase_gated = _parse_bool(merged["phase_gated"], True)
         else:
             eff_phase_gated = True
 
