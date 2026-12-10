@@ -50,7 +50,8 @@ def test_every_family_has_a_spec():
                    "inkling2": ("channel_json", True, True, True),
                    "minicpm5_moe": ("xml_attr", False, True, True),
                    "qwen4_moe": ("xml", False, True, True),
-                   "loop4hc_qwen4_moe": ("xml", False, True, True)}, own
+                   "loop4hc_qwen4_moe": ("xml", False, True, True),
+                   "hc_cascade_qwen4_moe": ("xml", False, True, True)}, own
     return f"{len(REGISTRY)} families, {len(own)} with their own spec"
 
 
@@ -65,7 +66,7 @@ def test_the_default_effort_spec_is_the_shared_words():
         want = word if word in app.thinking_mod.TEMPLATE_WORDS else None
         assert d.word(word) == want, word
     own = sorted(n for n, a in REGISTRY.items() if a.spec.reasoning.effort != d)
-    assert own == ["hy_v4_flash", "inkling2", "loop4hc_qwen4_moe", "minicpm5_moe", "qwen4_moe"], own
+    assert own == ["hc_cascade_qwen4_moe", "hy_v4_flash", "inkling2", "loop4hc_qwen4_moe", "minicpm5_moe", "qwen4_moe"], own
     return f"{len(REGISTRY) - len(own)} families on the shared words, own: {own or 'none'}"
 
 

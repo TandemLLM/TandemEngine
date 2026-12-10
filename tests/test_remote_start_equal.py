@@ -110,8 +110,9 @@ def test_an_empty_overlay_starts_the_same_engine():
         now = _run(False, port, mode, profile, overlay)
         assert pre[0] == now[0], (name, pre[0], now[0])
         a, b = (dict(x.split(b"=", 1) for x in e.split(b"\0")) for e in (pre[1], now[1]))
+        # 917c2c3d added MALLOC_ARENA_MAX=4 default to ops/start.sh after the pre_ctl snapshot.
+        assert b.pop(b"MALLOC_ARENA_MAX", None) == b"4", (name, b.get(b"MALLOC_ARENA_MAX"))
         assert a == b, (name, {k: (a.get(k), b.get(k)) for k in set(a) | set(b) if a.get(k) != b.get(k)})
-        assert pre[1] == now[1], name
         assert b"--port" in now[0] and b"QSE_MANAGED" not in now[1], name
     return f"{len(CASES)} cases byte-equal"
 
