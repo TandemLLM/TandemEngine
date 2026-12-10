@@ -6,17 +6,51 @@ Run on CPU host:
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import types
 
 import numpy as np
-import pytest
+try:
+    import pytest
+except ImportError:
+    from scriptmode import Skip as _ScriptSkip
+
+    class _Approx:
+        def __init__(self, expected: float, rel: float = 1e-6, abs_: float = 1e-12):
+            self.expected, self.rel, self.abs_ = expected, rel, abs_
+
+        def __eq__(self, other) -> bool:
+            return math.isclose(float(other), float(self.expected), rel_tol=self.rel, abs_tol=self.abs_)
+
+    @contextlib.contextmanager
+    def _raises(exc_type, match: str | None = None):
+        try:
+            yield
+        except exc_type as exc:
+            if match is not None and not re.search(match, str(exc)):
+                raise AssertionError(f"{exc!r} did not match {match!r}") from exc
+            return
+        raise AssertionError(f"expected {exc_type.__name__} to be raised")
+
+    class _Mark:
+        @staticmethod
+        def skipif(cond: bool, reason: str = ""):
+            def _dec(fn):
+                return fn
+            return _dec
+
+    def _skip(reason: str = ""):
+        raise _ScriptSkip(reason)
+
+    pytest = types.SimpleNamespace(raises=_raises, approx=_Approx, skip=_skip, mark=_Mark())
 import torch
 import torch.nn.functional as F
 
