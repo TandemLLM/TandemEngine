@@ -886,6 +886,27 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ocr-gateway/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    On-Demand OCR REST Gateway
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -1233,6 +1254,90 @@
   
   <span class="md-ellipsis">
     Qwen4-35B-A3B
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../paddleocr-vl-1.8/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    PaddleOCR-VL-1.8 in TandemEngine
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../lightonocr-3-1b/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    LightOnOCR-3-1B in TandemEngine
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../lightonocr-3-4b/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    LightOnOCR-3-4B in TandemEngine
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ocria-1/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    OCRia-1 in TandemEngine
   </span>
   
 
@@ -1671,7 +1776,7 @@
 
 
 <h1 id="minicpm5-15b-a25b">MiniCPM5-15B-A2.5B<a class="headerlink" href="#minicpm5-15b-a25b" title="Permanent link">&para;</a></h1>
-<p>OpenBMB's MiniCPM5-15B-A2.5B is a 15B-parameter sparse mixture-of-experts model with 2.5B active parameters per token. TandemEngine serves it on one NVIDIA DGX Spark (GB10, <code>sm_121a</code>) across up to 8 concurrent chats at a 262,144-token context window, paired with OpenBMB's official 5-layer DSpark drafter. On the default calibrated NVFP4 profile (<code>minicpm5-15b-a2.5b-nvfp4</code>), all 8 lanes fit in 14.54 GiB of allocated GPU memory (15.59 GiB reserved, leaving about 99.6 GiB of free system memory), cold HTTP prefill reaches 9,768 to 10,069 tok/s at 2k, 9,468 to 9,950 tok/s at 8k, 7,432 tok/s at 32k, 5,418 tok/s at 64k, 3,383 tok/s at 128k, and 1,973 tok/s at 248k tokens, single-stream code decode reaches 164.5 tok/s (greedy) / 163.6 tok/s (sampled), single-stream prose decode reaches 105.8 to 110.0 tok/s, and 8 simultaneous prose streams reach 336.8 tok/s (319.9 tok/s sampled).</p>
+<p>OpenBMB's MiniCPM5-15B-A2.5B is a 15B-parameter sparse mixture-of-experts model with 2.5B active parameters per token. TandemEngine serves it on one NVIDIA DGX Spark (GB10, <code>sm_121a</code>) across up to 8 concurrent chats at a 262,144-token context window, paired with OpenBMB's official 5-layer DSpark drafter. On the default calibrated NVFP4 profile (<code>minicpm5-15b-a2.5b-nvfp4</code>), all 8 lanes fit in 13.88 GiB of allocated GPU memory (15.49 GiB reserved, leaving about 98.5 GiB of free system memory), cold HTTP prefill reaches 9,634 tok/s at 2k, 10,175 tok/s at 8k, 7,502 to 7,695 tok/s at 32k, 5,618 tok/s at 64k, 3,576 tok/s at 128k, and 1,973 tok/s at 248k tokens, single-stream code decode reaches 176.0 tok/s (greedy) / 192.8 tok/s (sampled), single-stream prose decode reaches 107.5 to 108.7 tok/s, 8 simultaneous prose streams reach 353.5 tok/s (333.1 tok/s sampled), and long-context served decode reaches 106.6 tok/s at 32k, 76.4 tok/s at 64k, and 53.1 tok/s at 128k tokens.</p>
 <h2 id="the-model">The model<a class="headerlink" href="#the-model" title="Permanent link">&para;</a></h2>
 <table>
 <thead>
@@ -1766,15 +1871,15 @@
 <p><code>engine/models/minicpm5_moe</code> registers the family on TandemEngine's shared <code>engine/methods</code> runtime without duplicating the serving loop, backed by dedicated SM121a CUDA kernels (<code>engine/models/minicpm5_moe/csrc/kernels/minicpm5_sm121.cu</code>).</p>
 <ul>
 <li><strong>Attention (<code>MiniCPM5AttnOp</code>):</strong> <code>qkv</code> and <code>q_gate</code> are fused into one projection reusing pre-quantized FP8 activations from fused <code>add_rms_cuda</code>. Long prefill chunks (<code>L + T &gt;= 4096</code> and <code>T &gt;= 192</code>) run a custom SM121a FP8 MMA causal 16:1 GQA FlashAttention kernel (24 KiB SMEM, occupancy 3, K-mean smoothing), while short chunks and tail chunks (<code>T &lt; 192</code>) dispatch to FlashInfer HND FA2. Decode and multi-lane verify run single-launch NeoX <code>qk_rope_prep</code> and progressive split-K (<code>24..248</code> splits) SM121a GQA with fused <code>sigmoid(gate)</code> and FP8 output quantization.</li>
-<li><strong>MoE &amp; MLP (<code>MiniCPM5MoEOp</code>):</strong> Decode and verify (<code>M &lt;= 64</code>) fuse the always-active shared expert into the NVFP4 bank as expert <code>#160</code> (<code>E=161, k=17</code>) and execute zero-SMEM <code>__ldg</code> NVFP4 MoE GEMMs. Prefill chunks (<code>M &gt; 64</code>) keep Layer 0 dense MLP in BF16 and run routed experts (<code>E=160</code>) through SM121a NVFP4 grouped GEMM plus cached per-channel FP8 shared experts (<code>_scaled_mm</code>), preserving or improving KL vs BF16 over <code>v0.19.0</code>. On CUDA with graphs on, the load-time <code>self_check</code> passes all 67 cases across rows 1 to 64 with <code>first difference None</code>.</li>
-<li><strong>DSpark speculation (<code>dspark_head.py</code>):</strong> The 5-layer drafter taps target outputs at layers <code>[1, 7, 13, 19, 25]</code> and proposes 7 tokens per round inside a single CUDA graph (<code>~3.0 ms</code> at 2k, <code>~4.4 ms</code> at 48k) using a batched per-row FP8 Cauchy-Schwarz Markov kernel (<code>dspark_markov_cs_fp8_batch_step_cuda</code>). The per-position confidence head feeds calibrated step probabilities directly into StairCut (<code>ops/prices/minicpm5-15b-a2.5b/minicpm5-15b-a2.5b-nvfp4.dgx-spark.json</code>), with a per-request short-context skip reset so a low-acceptance prose turn does not throttle subsequent code turns. A zero-launch GPU commit updates accepted KV slots in place.</li>
+<li><strong>MoE &amp; MLP (<code>MiniCPM5MoEOp</code>):</strong> Decode and verify (<code>M &lt;= 64</code>) fuse the always-active shared expert into the NVFP4 bank as expert <code>#160</code> (<code>E=161, k=17</code>), use a dedicated <code>M=1</code> FP32 streaming router GEMV (<code>route_fp32_gemv_m1_kernel</code>), and dispatch hybrid zero-SMEM <code>__ldg</code> NVFP4 MoE GEMMs (<code>M=1</code>, <code>M=2..8</code>, and <code>M=9..64</code> heavy-first active expert scheduling). Prefill chunks (<code>M &gt; 64</code>) keep Layer 0 dense MLP in BF16 and run routed experts (<code>E=160</code>) through SM121a NVFP4 grouped GEMM (<code>tile_k=256</code> on FC2 at <code>M &gt;= 4096</code>) with fused shared-expert gather-reduce (<code>fi_gather_reduce_bf16_k32_kernel&lt;HAS_SHARED&gt;</code>). On CUDA with graphs on, the load-time <code>self_check</code> passes all 67 cases across rows 1 to 64 with <code>first difference None</code>.</li>
+<li><strong>DSpark speculation (<code>dspark_head.py</code>):</strong> The 5-layer drafter taps target outputs at layers <code>[1, 7, 13, 19, 25]</code> and proposes 7 tokens per round inside a single CUDA graph (<code>2.36 ms</code> at 2k, <code>3.78 ms</code> at 60k, <code>5.06 ms</code> at 124k; packed <code>2.50 ms</code> at <code>B=2</code>, <code>3.14 ms</code> at <code>B=4</code>, <code>5.09 ms</code> at <code>B=8</code>) using zero-SMEM fused NVFP4 projections with fused interleaved SwiGLU (<code>QWEN38_MINICPM5_DSPARK_PROJ=nvfp4</code>), wave-aligned double-buffered split-K attention, exact FP64-modulo RoPE (preventing long-context phase drift past 2k tokens), and a batched per-row FP8 Cauchy-Schwarz Markov kernel (<code>dspark_markov_cs_fp8_batch_step_cuda</code>). The per-position confidence head feeds calibrated step probabilities directly into StairCut (<code>ops/prices/minicpm5-15b-a2.5b/minicpm5-15b-a2.5b-nvfp4.dgx-spark.json</code>), with a per-request short-context skip reset. A zero-launch GPU commit updates accepted KV slots in place.</li>
 </ul>
 <p>OpenBMB's <code>tokenizer.json</code> marks the XML tool tags (<code>&lt;function</code>, <code>&lt;/function&gt;</code>, <code>&lt;param</code>, <code>&lt;/param&gt;</code>, <code>&lt;tool_call&gt;</code>, <code>&lt;/tool_call&gt;</code>) as special tokens. <code>MiniCPM5Tokenizer</code> (<code>engine/models/minicpm5_moe/tokenizer.py</code>) keeps those tags when <code>skip_special_tokens=True</code> while still stripping control tokens such as <code>&lt;|im_end|&gt;</code>. <code>server/api/toolformats/xml_attr.py</code> rewrites <code>&lt;function name="..."&gt;&lt;param name="..."&gt;...&lt;/param&gt;&lt;/function&gt;</code> blocks and <code>&lt;![CDATA[...]]&gt;</code> payloads into TandemEngine's tool-call pipeline across both batch and streaming responses. Its <code>forced_regex</code> uses compact <code>avoiding("&lt;/param&gt;")</code> matching so constrained decoding stays inside the 20,000-state DFA cap even when joined with a <code>response_format</code> JSON schema.</p>
-<p>Up to 8 concurrent lanes share the paged KV pool (<code>QSE_KV_POOL=on</code>, <code>QSE_ROUND_RUNNER=1</code>, <code>QSE_RUNNER_PIPE=0</code>, <code>QSE_RUNNER_LANE_PLAIN=1</code>). A lone active lane drafts with DSpark; when 2 to 8 lanes decode together, <code>lane_plain</code> switches directly to graphed multi-lane joint decode so serial per-lane drafting does not cap aggregate throughput.</p>
+<p>Up to 8 concurrent lanes share the paged KV pool (<code>QSE_KV_POOL=on</code>, <code>QSE_ROUND_RUNNER=1</code>, <code>QSE_RUNNER_PIPE=0</code>, <code>QSE_RUNNER_LANE_PLAIN=0</code>). Both single-stream and concurrent <code>2..8</code> lanes run packed fused-NVFP4 DSpark speculation jointly under StairCut, lifting aggregate multi-lane throughput on both greedy and sampled workloads.</p>
 <h2 id="speed">Speed<a class="headerlink" href="#speed" title="Permanent link">&para;</a></h2>
 <p><img alt="MiniCPM5-15B-A2.5B SM121a prefill and 8-lane decode speedups on one DGX Spark" src="../media/minicpm5-v0200-benchmarks.png" /></p>
 <h3 id="served-http-benchmarks-minicpm5-15b-a25b-nvfp4">Served HTTP benchmarks (<code>minicpm5-15b-a2.5b-nvfp4</code>)<a class="headerlink" href="#served-http-benchmarks-minicpm5-15b-a25b-nvfp4" title="Permanent link">&para;</a></h3>
-<p>Measured on one NVIDIA DGX Spark with <code>tools/parallel_card.py</code> against the live 8-lane server (<code>--max-len 262144</code>, <code>X-Tandem: raw</code>, <code>cache_prompt: false</code>, suffix store off, response cache off, thinking off, <code>bench/card-prompts-v1.json</code>, 256 output tokens, 3-run medians, 155 of 155 requests served with 0 errors, commit <code>a8906296</code>, 2026-12-04). Raw JSON files: <a href="https://github.com/TandemLLM/TandemEngine/blob/main/models/minicpm5-15b-a2.5b/measurements/parallel-2026-12-04-nvfp4-greedy.json"><code>parallel-2026-12-04-nvfp4-greedy.json</code></a>, <a href="https://github.com/TandemLLM/TandemEngine/blob/main/models/minicpm5-15b-a2.5b/measurements/parallel-2026-12-04-nvfp4-sampled.json"><code>parallel-2026-12-04-nvfp4-sampled.json</code></a>, and <a href="https://github.com/TandemLLM/TandemEngine/blob/main/models/minicpm5-15b-a2.5b/measurements/2026-12-04-long-context.json"><code>2026-12-04-long-context.json</code></a>.</p>
+<p>Measured on one NVIDIA DGX Spark with <code>tools/parallel_card.py</code> against the live 8-lane server (<code>--max-len 262144</code>, <code>X-Tandem: raw</code>, <code>cache_prompt: false</code>, suffix store off, response cache off, thinking off, <code>bench/card-prompts-v1.json</code>, 256 output tokens, 3-run medians, 2026-12-13). Raw JSON files: <a href="https://github.com/TandemLLM/TandemEngine/blob/main/models/minicpm5-15b-a2.5b/measurements/parallel-2026-12-13-nvfp4-greedy.json"><code>parallel-2026-12-13-nvfp4-greedy.json</code></a>, <a href="https://github.com/TandemLLM/TandemEngine/blob/main/models/minicpm5-15b-a2.5b/measurements/parallel-2026-12-13-nvfp4-sampled.json"><code>parallel-2026-12-13-nvfp4-sampled.json</code></a>, and <a href="https://github.com/TandemLLM/TandemEngine/blob/main/models/minicpm5-15b-a2.5b/measurements/2026-12-13-long-context.json"><code>2026-12-13-long-context.json</code></a>.</p>
 <p>Cold HTTP prompt prefill (<code>cached=0</code>):</p>
 <table>
 <thead>
@@ -1782,58 +1887,58 @@
 <th>context</th>
 <th>prompt tokens</th>
 <th>first token (TTFT)</th>
-<th>prefill tok/s (before <code>v0.19.0</code>)</th>
-<th>prefill tok/s (after <code>a8906296</code>)</th>
+<th>prefill tok/s (<code>2026-12-04</code>)</th>
+<th>prefill tok/s (<code>2026-12-13</code>)</th>
 <th>gain</th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td>2k</td>
-<td>2,053</td>
+<td>2,055</td>
 <td>0.21 s</td>
-<td>10,123</td>
-<td>9,768 (peak 10,069)</td>
+<td>9,768</td>
+<td>9,634</td>
 <td>parity</td>
 </tr>
 <tr>
 <td>8k</td>
-<td>8,201</td>
-<td>0.87 s</td>
-<td>8,491</td>
-<td>9,468 (peak 9,950)</td>
-<td>+11.5 %</td>
+<td>8,198</td>
+<td>0.81 s</td>
+<td>9,468</td>
+<td>10,175 (peak 10,195)</td>
+<td>+7.5 %</td>
 </tr>
 <tr>
 <td>32k</td>
-<td>32,776</td>
-<td>4.41 s</td>
-<td>5,784</td>
-<td>7,432 (peak 7,527)</td>
-<td>+28.5 %</td>
+<td>32,772</td>
+<td>4.37 s</td>
+<td>7,432</td>
+<td>7,502 (30k diverse: 7,695)</td>
+<td>+1.0 to +3.5 %</td>
 </tr>
 <tr>
 <td>64k</td>
-<td>65,530</td>
-<td>12.10 s</td>
-<td>3,772</td>
+<td>60,338</td>
+<td>10.74 s</td>
 <td>5,418</td>
-<td>+43.6 %</td>
+<td>5,618</td>
+<td>+3.7 %</td>
 </tr>
 <tr>
 <td>128k</td>
-<td>131,066</td>
-<td>38.74 s</td>
-<td>2,258</td>
+<td>120,648</td>
+<td>33.74 s</td>
 <td>3,383</td>
-<td>+49.8 %</td>
+<td>3,576</td>
+<td>+5.7 %</td>
 </tr>
 <tr>
 <td>248k</td>
 <td>253,946</td>
 <td>128.7 s</td>
-<td>—</td>
 <td>1,973</td>
+<td>—</td>
 <td>—</td>
 </tr>
 </tbody>
@@ -1843,74 +1948,82 @@
 <thead>
 <tr>
 <th>workload</th>
-<th>greedy before (<code>v0.19.0</code>)</th>
-<th>greedy after (<code>a8906296</code>)</th>
-<th>sampled before (<code>v0.19.0</code>)</th>
-<th>sampled after (<code>a8906296</code>)</th>
+<th>greedy (<code>2026-12-04</code>)</th>
+<th>greedy (<code>2026-12-13</code>)</th>
+<th>sampled (<code>2026-12-04</code>)</th>
+<th>sampled (<code>2026-12-13</code>)</th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td>single stream, code</td>
-<td>146.0 tok/s</td>
-<td>164.5 tok/s (+12.7 %)</td>
-<td>134.3 tok/s</td>
-<td>163.6 tok/s (+21.8 %)</td>
+<td>164.5 tok/s</td>
+<td>176.0 tok/s (+7.0 %)</td>
+<td>163.6 tok/s</td>
+<td>192.8 tok/s (+17.8 %)</td>
 </tr>
 <tr>
 <td>single stream, prose (<code>decode</code>)</td>
-<td>87.5 to 90.4 tok/s</td>
-<td>105.8 to 110.0 tok/s (+21.7 %)</td>
-<td>84.7 to 86.7 tok/s</td>
-<td>96.5 to 102.4 tok/s (+18.1 %)</td>
+<td>105.8 to 110.0 tok/s</td>
+<td>107.5 to 108.7 tok/s</td>
+<td>96.5 to 102.4 tok/s</td>
+<td>100.0 to 103.3 tok/s (+7.0 % C1)</td>
 </tr>
 <tr>
 <td>2 concurrent prose streams (<code>decode</code> / <code>wall</code>)</td>
-<td>132.6 / 124.9 tok/s</td>
-<td>157.6 / 150.4 tok/s (+18.9 %)</td>
-<td>127.7 / 121.0 tok/s</td>
-<td>155.3 / 149.4 tok/s (+21.6 %)</td>
+<td>157.6 / 150.4 tok/s</td>
+<td>158.6 / 150.8 tok/s</td>
+<td>155.3 / 149.4 tok/s</td>
+<td>153.6 / 147.7 tok/s</td>
 </tr>
 <tr>
 <td>4 concurrent prose streams (<code>decode</code> / <code>wall</code>)</td>
-<td>190.7 / 178.8 tok/s</td>
-<td>226.5 / 213.0 tok/s (+18.8 %)</td>
-<td>180.3 / 169.3 tok/s</td>
-<td>217.2 / 205.3 tok/s (+20.5 %)</td>
+<td>226.5 / 213.0 tok/s</td>
+<td>236.9 / 222.8 tok/s (+4.6 %)</td>
+<td>217.2 / 205.3 tok/s</td>
+<td>224.9 / 212.3 tok/s (+3.5 %)</td>
 </tr>
 <tr>
 <td>8 concurrent prose streams (<code>decode</code> / <code>wall</code>)</td>
-<td>263.7 / 241.4 tok/s</td>
-<td>336.8 / 307.4 tok/s (+27.7 %)</td>
-<td>255.7 / 234.7 tok/s</td>
-<td>319.9 / 293.7 tok/s (+25.1 %)</td>
+<td>336.8 / 307.4 tok/s</td>
+<td>353.5 / 322.9 tok/s (+5.0 %)</td>
+<td>319.9 / 293.7 tok/s</td>
+<td>333.1 / 305.5 tok/s (+4.1 %)</td>
 </tr>
 </tbody>
 </table>
-<p>Steady long-context served HTTP decode (<code>max_tokens=128</code>, greedy, <code>a8906296</code>):</p>
+<p>Steady long-context served HTTP decode (<code>max_tokens=128</code>, greedy, <code>2026-12-13</code> vs <code>2026-12-04</code>):</p>
 <table>
 <thead>
 <tr>
 <th>context</th>
-<th>served decode tok/s</th>
+<th>served decode (<code>2026-12-04</code>)</th>
+<th>served decode (<code>2026-12-13</code>)</th>
 <th>standalone M=1 plain latency</th>
+<th>gain</th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td>32k</td>
-<td>76.1 tok/s (DSpark 3.43 tok/block)</td>
-<td>14.2 ms/tok (70.2 tok/s)</td>
+<td>76.1 tok/s</td>
+<td>106.6 tok/s</td>
+<td>13.62 ms/tok (73.4 tok/s)</td>
+<td>+40.1 %</td>
 </tr>
 <tr>
 <td>64k</td>
 <td>49.1 tok/s</td>
-<td>18.8 ms/tok (53.3 tok/s)</td>
+<td>76.4 tok/s</td>
+<td>18.26 ms/tok (54.8 tok/s)</td>
+<td>+55.6 %</td>
 </tr>
 <tr>
 <td>128k</td>
 <td>35.6 tok/s</td>
-<td>27.5 ms/tok (36.4 tok/s)</td>
+<td>53.1 tok/s</td>
+<td>26.90 ms/tok (37.2 tok/s)</td>
+<td>+49.2 %</td>
 </tr>
 </tbody>
 </table>
