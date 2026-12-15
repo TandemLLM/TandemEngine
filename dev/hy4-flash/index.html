@@ -1132,6 +1132,15 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#draft-length-and-parallel-requests" class="md-nav__link">
+    <span class="md-ellipsis">
+      Draft length and parallel requests
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#limits" class="md-nav__link">
     <span class="md-ellipsis">
       Limits
@@ -1707,6 +1716,15 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#draft-length-and-parallel-requests" class="md-nav__link">
+    <span class="md-ellipsis">
+      Draft length and parallel requests
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#limits" class="md-nav__link">
     <span class="md-ellipsis">
       Limits
@@ -1879,6 +1897,9 @@
 </ul>
 <p>The Setup Guide and <code>ops/use-profile.sh hy4-3.56</code> read the weights from <code>~/models/hy4-flash-exl3-3.56</code> (and <code>-3.08</code>) and the drafter from <code>~/models/hy4-flash-dfly2-b6-exl3-3.5</code>, skipping downloads when every file is already on disk.</p>
 <p>Each KL column compares a pack with the unquantized BF16 checkpoint (revision <code>d88c9dfd</code>). Both sides ran through exllamav3's cache-less forward with our converter patch for this model. The reference is our forward of the BF16 weights, not Tencent's own stack, and the logits are stored in fp16. chat2048 is 16 rows of 2,048 tokens of wikitext-2 inside a templated turn with thinking off. conv2048 is 16 held-out conversations of 2,048 tokens from ultrachat. Two correct forwards of the same weights already differ by about KL 0.003 to 0.005 on such rows. On <code>hy4-3.08</code> this engine's own prompt pass scores KL 0.1009 and top-1 88.49 % on the chat2048 rows, so the engine adds nothing to the quantization there.</p>
+<h2 id="draft-length-and-parallel-requests">Draft length and parallel requests<a class="headerlink" href="#draft-length-and-parallel-requests" title="Permanent link">&para;</a></h2>
+<p>DFly2 drafts five tokens per round. On <code>hy4-3.56</code>, a lookup can extend the draft to 12 tokens (<code>--k 12</code>). For a single request, the engine gives more weight to a match of eight or more tokens that occurs just once in the local text. All five draft tokens must agree with the match for this to apply. Hy4-flash still checks each token.</p>
+<p>Parallel requests share a row budget. With four requests, <code>hy4-3.56</code> can check up to 24 rows in one pass. The profile uses the limits in <code>Hy4FlashServing.JOINT_ROWS_AT</code> and turns off random changes to the budget (<code>QSE_RUNNER_PRICED_CUT=0</code>).</p>
 <h2 id="limits">Limits<a class="headerlink" href="#limits" title="Permanent link">&para;</a></h2>
 <p>Up to 8 chats at once (ENG-485, SPD-349). Each lane is a side slot with the whole 262,144-token window on the shared KV pool: a lane's latents and indexer keys take pages only for the rows it holds, and an idle conversation goes to the park and the NVMe spill under memory pressure. From 0.17.2, concurrent lanes run through CUDA-graphed joint verify passes (<code>HY4_ATTN_MULTI=1</code>, <code>HY4_JOINT_GRAPH=1</code>, padded buckets 4..64, up to 40 active rows at 8 lanes) and packed <code>DFly2</code> draft graphs (<code>HY4_PACK_GRAPH=1</code>), sharing one weight read per layer across active lanes. Sparse-indexer group scoring buckets its key width (<code>GCAP_BUCKETS</code> up to <code>65,536</code> groups at <code>262,144</code> tokens) so short contexts never score unpopulated groups, with identical bits to scoring all <code>65,536</code>. Concurrent prompt arrivals share one MoE forward per layer via joint burst prefill (<code>HY4_JOINT_PREFILL=1</code>, SPD-347), and long prefills yield between layers (<code>WINDOW_YIELD</code>) so an active decode keeps streaming. With <code>pre_commit_tree</code> wired into the round runner, the profiles run with <code>QSE_RUNNER_PIPE=1</code>, deferred runner host work overlapped behind GPU passes (<code>QSE_RUNNER_BUSY_WORK=1</code>), periodic runner GC (<code>QSE_RUNNER_GC=1</code>, full pass every 200 rounds), and a 1 s <code>/health</code> cache (<code>QSE_HEALTH_TTL_MS=1000</code>). Single-lane decode and verify also use staged streamed-row grouped experts (<code>HY4_MOE_AS=1</code>), one-launch hyper-connections (<code>HY4_HC_FUSED_MIN=16</code>), fused attention gating, <code>dense_rows</code> for the output head and multi-row blocks, and row-kernel <code>DFly2</code> drafting (<code>HY4_DFLY_FUSED=1</code>, SPD-345).</p>
 <p>The window is 262,144 tokens. Both packs ran at it through the server, and a run filled <code>hy4-3.08</code> to 262,144 real tokens. Each token of state costs 16,896 bytes, 4.13 GiB at the full window. The checkpoint reads 1,048,576 tokens, but no run went past 262,144.</p>

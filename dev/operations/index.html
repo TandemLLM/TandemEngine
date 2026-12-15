@@ -2072,7 +2072,7 @@
 </tr>
 <tr>
 <td><code>ops/watchdog.sh</code></td>
-<td>one health check, for cron every minute; restarts after 3 failures in a row</td>
+<td>checks engine health once per run. Schedule it once per minute with cron</td>
 </tr>
 <tr>
 <td><code>ops/hold.sh &lt;minutes&gt; &lt;command&gt;</code></td>
@@ -2089,7 +2089,8 @@
 </tbody>
 </table>
 <p><code>ops/start.sh</code> is safe to run at any time. If the engine is healthy it says so and exits. It refuses, with a non-zero exit, while any engine is alive or while something else holds the port without answering <code>/health</code>.</p>
-<p>The watchdog restarts only what it is sure about. A healthy server is left alone, and so is a draining one, because killing a graceful stop halfway is worse than a slow stop. A loading engine is left alone for up to 900 s. Only a server that fails three checks in a row is restarted, so one slow check during a long verify does not bounce a working server. A server whose <code>/health</code> answers 500 with <code>status: failed</code> (SRV-671: its CUDA context failed, after a device-side assert every CUDA call of the process fails) is restarted after two checks, with no loading grace, and the status page's reason says why while it stops and loads again.</p>
+<p>A stalled scheduler can still answer HTTP requests. While a request waits for the GPU or a decode task is active, <code>/health</code> checks for progress. If checks show no GPU handoff, prefill step or decode round for 300 seconds, the endpoint returns HTTP 500 with <code>status: failed</code> and <code>gpu.where: scheduler</code>. An idle server never trips this check.</p>
+<p>By default, <code>ops/watchdog.sh</code> restarts the engine after two consecutive checks report <code>failed</code>. This also covers a failed CUDA context. If the server stops answering, the watchdog allows up to 900 seconds for startup and requires three consecutive failures. It leaves a draining server alone.</p>
 <p>The engine runs no chatd (engine API 1.7): <code>ops/start.sh</code>, <code>ops/watchdog.sh</code> and <code>bin/tandem</code> never start or stop it, and <code>bin/tandem chat</code> runs TandemApp's <code>tandem-node chat</code> (<a href="https://github.com/TandemLLM/TandemApp/blob/main/docs/chat.md#starting-and-stopping">TandemApp's chat.md</a>).</p>
 <p>At boot, two cron lines bring the service up:</p>
 <div class="highlight"><pre><span></span><code>@reboot sleep 90 &amp;&amp; bash $HOME/&lt;checkout&gt;/ops/start.sh &gt;&gt; $HOME/&lt;checkout&gt;/logs/boot.log 2&gt;&amp;1
