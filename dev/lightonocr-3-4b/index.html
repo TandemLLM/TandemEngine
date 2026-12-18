@@ -1726,7 +1726,7 @@
 <li><strong>Grounding mode:</strong> include <code>{"type": "text", "text": "grounding"}</code> to receive labeled bounding-box regions (<code>![title](x1,y1,x2,y2)</code>, <code>![table]</code>, <code>![image]</code>, <code>![chart]</code>, etc., normalized to 0–1000).</li>
 </ul>
 <h2 id="serving-profile">Serving Profile<a class="headerlink" href="#serving-profile" title="Permanent link">&para;</a></h2>
-<div class="highlight"><pre><span></span><code>ops/use-profile.sh<span class="w"> </span>lightonocr-3-4b-bf16
+<div class="highlight"><pre><span></span><code>bash<span class="w"> </span>ops/use-profile.sh<span class="w"> </span>lightonocr-3-4b-bf16
 </code></pre></div>
 <p>For manual loopback testing:</p>
 <div class="highlight"><pre><span></span><code>python<span class="w"> </span>-u<span class="w"> </span>server/app.py<span class="w"> </span><span class="se">\</span>

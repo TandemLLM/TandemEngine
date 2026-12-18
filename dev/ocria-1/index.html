@@ -1725,7 +1725,7 @@
 <li><strong>Note on checkpoint metadata:</strong> <code>config.json</code> declares <code>mtp_num_hidden_layers: 1</code>, while <code>model.safetensors</code> ships 724 BF16 tensors with zero <code>mtp.*</code> weights; serving uses <code>--drafter lookup --tree</code> (local per-request N-gram tree lookup with graphed 2-node fallback and 4-lane joint batching) instead of <code>--drafter mtp</code>. Optional attention-capture bounding-box extraction (<code>ocria_grounding/</code>) is not exposed via <code>/v1/chat/completions</code>.</li>
 </ul>
 <h2 id="serving-profile">Serving Profile<a class="headerlink" href="#serving-profile" title="Permanent link">&para;</a></h2>
-<div class="highlight"><pre><span></span><code>ops/use-profile.sh<span class="w"> </span>ocria-1-bf16
+<div class="highlight"><pre><span></span><code>bash<span class="w"> </span>ops/use-profile.sh<span class="w"> </span>ocria-1-bf16
 </code></pre></div>
 <h2 id="verification-benchmarks-dgx-spark-gb10">Verification &amp; Benchmarks (DGX Spark GB10)<a class="headerlink" href="#verification-benchmarks-dgx-spark-gb10" title="Permanent link">&para;</a></h2>
 <p>Measured on DGX Spark GB10 (co-resident beside a 35B primary chat model, <code>--drafter lookup --tree --sampled-tree det</code>, bundled <code>prompt.txt</code>, outer <code>```markdown</code> fence stripped by the OCR gateway):</p>
