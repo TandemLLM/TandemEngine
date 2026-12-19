@@ -156,6 +156,10 @@ Releases of TandemEngine, TandemLLM's inference engine (TandemLLM up to 0.15.4; 
 
 - Native vision on Hy4-flash: loads the pack's 27-layer `model.vit.*` vision tower (`0.48 GB` on device) in fp32 with CUDA TF32 disabled inside `encode()`, runs `Hy4Preprocessor` normalization and the `perceive` 2x2 merger with `image_newline`, and threads 3D mRoPE positions across prompt chunks, decode/verify graphs, joint multi-lane verify, and `DFly2` speculation. `models/hy4-flash/card.json` marks `vision: true` when the tower is loaded.
 
+### Server
+
+- A completion response carries the answer's own id on its headers: `X-Tandem-Request-Id: chatcmpl-...`, the same id the body carries (SRV-733). The id is made when the request is accepted, but on a stream it reached the client only with the first frame, after prefill, so TandemApp's Live view could not join its prefill-phase rows to the engine's live rows while the answer was still prefilling. The header is additive: every response is otherwise the one it was, and only responses to completion requests carry it.
+
 ### Fixes
 
 - Quiet reasoning blocks no longer stall the round runner behind SP1 verdicts (`SPD-351`, `engine-ext-v1 3.4`): adds the optional supervisor method `sp1_needed(reasoning_tokens, stall, share) -> bool` (older 3.2/3.3 extensions keep their prior behaviour; `contracts/engine-ext-v1/compat/3.3/ext.json` is preserved). When `sp1_needed` returns `False`, `round_runner` skips the blocking SP1 verdict and keeps `QSE_RUNNER_PIPE=1` ahead-drafting and `QSE_RUNNER_BUSY_WORK=1` running while syncing `close_counts` via `_watch_sync`. On one DGX Spark (`hy4-3.56`, `/v1/chat/completions`, `conductor=on`, `monitor=on`), live `sp1_marks` dropped from 86,332 (~83.5 % of rounds blocked, `50,021.5 ms` `verdict_wait_ms`) to 0 on quiet thinking rounds (`1.91 ms` across 2,820 rounds; only exact reserve-budget closes fire), lifting warmed `chat-app` decode on a 1,650-token turn to 33.97 tok/s overall (31.11 tok/s inside `<think>`, 42.10 tok/s prose) against 33.94 tok/s on `X-Tandem: raw` (31.08 tok/s `<think>`, 42.12 tok/s prose; identical token stream and accept histogram).
