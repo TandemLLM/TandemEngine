@@ -363,6 +363,8 @@ TandemEngine reads four families of settings. Engine switches are `QWEN38_*` var
 | `QWEN38_HCCASCADE_PHASE_GATED` | `1` | `engine/models/hc_cascade_qwen4_moe/config.py` |
 | `QWEN38_HCCASCADE_SIDECAR_PREC` | `fp32` | `engine/models/hc_cascade_qwen4_moe/config.py` |
 | `QWEN38_HEAD_GEMM` | `none` | `tools/head_gemv.py` |
+| `QWEN38_HOME_WAIT_MAX_S` | `600` | `server/app.py` |
+| `QWEN38_HOP_READ_TOK_S` | `500` | `server/app.py` |
 | `QWEN38_HOST_ASYNC` | `0` | `engine/model.py` |
 | `QWEN38_HOST_WALK` | `0` | `1` · `engine/drafters/dflash2.py` |
 | `QWEN38_HY4_ATTN_MULTI` | `1` | `engine/models/hy4_flash/engine.py` |
