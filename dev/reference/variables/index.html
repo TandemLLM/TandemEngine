@@ -4093,14 +4093,24 @@
 <td><code>engine/models/muse_glimmer/describe.py</code></td>
 </tr>
 <tr>
+<td><code>QWEN38_MUSE_DFLASH_FP4</code></td>
+<td><code>1</code></td>
+<td><code>engine/models/muse_glimmer/dflash2_head.py</code></td>
+</tr>
+<tr>
+<td><code>QWEN38_MUSE_DFLASH_GRAPHS</code></td>
+<td><code>1</code></td>
+<td><code>engine/models/muse_glimmer/dflash2_head.py</code></td>
+</tr>
+<tr>
+<td><code>QWEN38_MUSE_DFLASH_TREE</code></td>
+<td><code>auto</code></td>
+<td><code>engine/models/muse_glimmer/dflash2_tree.py</code></td>
+</tr>
+<tr>
 <td><code>QWEN38_MUSE_DRAFT_HEAD_EXL3</code></td>
 <td><code>none</code></td>
 <td><code>engine/models/muse_glimmer/names.py</code></td>
-</tr>
-<tr>
-<td><code>QWEN38_MUSE_EXACT_CHUNK</code></td>
-<td><code>0</code></td>
-<td><code>engine/models/muse_glimmer/describe.py</code></td>
 </tr>
 <tr>
 <td><code>QWEN38_MUSE_EXL3</code></td>
@@ -4108,9 +4118,9 @@
 <td><code>engine/models/muse_glimmer/names.py</code></td>
 </tr>
 <tr>
-<td><code>QWEN38_MUSE_FOLD_QK_SCALE</code></td>
-<td><code>0</code></td>
-<td><code>engine/models/muse_glimmer/describe.py</code></td>
+<td><code>QWEN38_MUSE_EXL3_FP8_PREFILL</code></td>
+<td><code>1</code></td>
+<td><code>engine/models/muse_glimmer/exl3_format.py</code></td>
 </tr>
 <tr>
 <td><code>QWEN38_MUSE_GRAPHS</code></td>
@@ -4123,24 +4133,19 @@
 <td><code>engine/models/muse_glimmer/describe.py</code></td>
 </tr>
 <tr>
-<td><code>QWEN38_MUSE_MAX_CHECKPOINTS</code></td>
-<td><code>8</code></td>
-<td><code>engine/models/muse_glimmer/describe.py</code></td>
-</tr>
-<tr>
 <td><code>QWEN38_MUSE_MLP_MODE</code></td>
 <td><code>static_w4a4</code></td>
 <td><code>engine/models/muse_glimmer/describe.py</code></td>
 </tr>
 <tr>
+<td><code>QWEN38_MUSE_NVFP4_FP8_ATTN</code></td>
+<td><code>1</code></td>
+<td><code>engine/models/muse_glimmer/cuda_ops.py</code></td>
+</tr>
+<tr>
 <td><code>QWEN38_MUSE_VISION_MODE</code></td>
 <td><code>reference_fp32</code></td>
 <td><code>engine/models/muse_glimmer/vision.py</code></td>
-</tr>
-<tr>
-<td><code>QWEN38_MUSE_WIDTHS</code></td>
-<td><code>none</code></td>
-<td><code>engine/models/muse_glimmer/describe.py</code></td>
 </tr>
 <tr>
 <td><code>QWEN38_NARRATOR_DEVICE</code></td>
@@ -4151,6 +4156,11 @@
 <td><code>QWEN38_NARRATOR_DIR</code></td>
 <td><code>none</code></td>
 <td><code>server/conductor/inproc.py</code></td>
+</tr>
+<tr>
+<td><code>QWEN38_NEMOCHONK_ANCHOR_GRID</code></td>
+<td><code>4096</code></td>
+<td><code>engine/models/nemochonk/describe.py</code></td>
 </tr>
 <tr>
 <td><code>QWEN38_NEMOCHONK_DRAFT_HEAD</code></td>
@@ -4201,6 +4211,11 @@
 <td><code>QWEN38_NEMOCHONK_MXFP8_CONVERT</code></td>
 <td><code>1</code></td>
 <td><code>engine/models/nemochonk/names.py</code></td>
+</tr>
+<tr>
+<td><code>QWEN38_NEMOCHONK_OFF_THINK_PAIR</code></td>
+<td><code>1</code></td>
+<td><code>engine/models/nemochonk/tokenizer.py</code></td>
 </tr>
 <tr>
 <td><code>QWEN38_NEMOCHONK_VISION_FP32</code></td>
@@ -5419,7 +5434,7 @@
 </tr>
 <tr>
 <td><code>QSE_PROFILE_NAME</code></td>
-<td><code>ops/serve.env, ops/start.sh, server/remote/cli.py</code> and 1 more</td>
+<td><code>ops/serve.env, ops/start.sh, server/app.py</code> and 2 more</td>
 </tr>
 <tr>
 <td><code>QSE_PROFILE_OVERRIDE</code></td>
@@ -5651,7 +5666,7 @@
 </tr>
 <tr>
 <td><code>QSE_WEIGHTS</code></td>
-<td><code>engine/models/cascade3/describe.py, engine/models/flashnext/corrector.py, engine/models/flashnext/coupled.py</code> and 54 more</td>
+<td><code>engine/models/cascade3/describe.py, engine/models/flashnext/corrector.py, engine/models/flashnext/coupled.py</code> and 55 more</td>
 </tr>
 <tr>
 <td><code>QSE_WEIGHTS_ALSO</code></td>

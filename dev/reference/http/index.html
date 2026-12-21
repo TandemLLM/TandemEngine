@@ -2083,7 +2083,12 @@
 <tr>
 <td><code>POST</code> <code>/v1/tokenize</code></td>
 <td>open</td>
-<td>Exact token counts with the model's own chat template, split by part; nothing runs on the GPU (SRV-347). With ids: true also the ids, the chat prompt's or the text's as <code>/v1/completions</code> reads it (SPD-249). 240 a minute from one address. <em>Body:</em> <code>{messages, tools?, ids?}</code> or <code>{text, ids?}</code>. <em>Answer:</em> <code>{tokens, parts: {system, tools, messages}, ids?}</code>.</td>
+<td>Exact token counts with the model's own chat template, split by part; nothing runs on the GPU (SRV-347). Accepts optional <code>add_generation_prompt</code> and <code>continue_final_message</code> booleans (SRV-999); with ids: true also returns token ids (SPD-249). 240 a minute from one address. <em>Body:</em> <code>{messages, tools?, add_generation_prompt?, continue_final_message?, ids?}</code> or <code>{text, ids?}</code>. <em>Answer:</em> <code>{tokens, count, parts: {system, tools, messages}, ids?}</code>.</td>
+</tr>
+<tr>
+<td><code>POST</code> <code>/tokenize</code></td>
+<td>open</td>
+<td>Root compatibility alias of <code>/v1/tokenize</code> for vLLM and RealMark clients (SRV-999): returns count without integer tokens, shares rate limit and boolean render flags. 240 a minute from one address. <em>Body:</em> <code>{messages, tools?, add_generation_prompt?, continue_final_message?, ids?}</code> or <code>{text, ids?}</code>. <em>Answer:</em> <code>{count, parts: {system, tools, messages}, ids?}</code>.</td>
 </tr>
 <tr>
 <td><code>POST</code> <code>/v1/cache/clear?tier=ram\|disk\|all</code></td>
