@@ -1961,23 +1961,23 @@
 </tr>
 <tr>
 <td><code>--regenerate</code></td>
-<td><code>sample (QWEN38_REGENERATE)</code></td>
+<td><code>sample (TANDEM_ENGINE_REGENERATE)</code></td>
 <td>: a regenerate (the same conversation again after it was answered, under a TandemLLM plan; or X-Tandem-Regenerate: 1) samples with a fresh seed; every other request keeps its own sampling (greedy by default). One of: sample, off.</td>
 </tr>
 <tr>
 <td><code>--regenerate-temperature</code></td>
-<td><code>0.7 (QWEN38_REGEN_TEMPERATURE)</code></td>
-<td>a regenerate's temperature (QWEN38_REGEN_TEMPERATURE).</td>
+<td><code>0.7 (TANDEM_ENGINE_REGEN_TEMPERATURE)</code></td>
+<td>a regenerate's temperature (TANDEM_ENGINE_REGEN_TEMPERATURE).</td>
 </tr>
 <tr>
 <td><code>--regenerate-top-p</code></td>
-<td><code>0.95 (QWEN38_REGEN_TOP_P)</code></td>
-<td>a regenerate's top-p (QWEN38_REGEN_TOP_P).</td>
+<td><code>0.95 (TANDEM_ENGINE_REGEN_TOP_P)</code></td>
+<td>a regenerate's top-p (TANDEM_ENGINE_REGEN_TOP_P).</td>
 </tr>
 <tr>
 <td><code>--regenerate-top-k</code></td>
-<td><code>20 (QWEN38_REGEN_TOP_K)</code></td>
-<td>a regenerate's top-k (QWEN38_REGEN_TOP_K).</td>
+<td><code>20 (TANDEM_ENGINE_REGEN_TOP_K)</code></td>
+<td>a regenerate's top-k (TANDEM_ENGINE_REGEN_TOP_K).</td>
 </tr>
 <tr>
 <td><code>--sampled-tree</code></td>
@@ -1996,7 +1996,7 @@
 </tr>
 <tr>
 <td><code>--corpus</code></td>
-<td><code>none (QWEN38_CORPUS)</code></td>
+<td><code>none (TANDEM_ENGINE_CORPUS)</code></td>
 <td>the lookup drafter's corpus: a directory of token ids with a suffix array (tools/build_corpus.py).</td>
 </tr>
 <tr>
@@ -2071,12 +2071,12 @@
 </tr>
 <tr>
 <td><code>--deep</code></td>
-<td><code>0 (QWEN38_DEEP)</code></td>
+<td><code>0 (TANDEM_ENGINE_DEEP)</code></td>
 <td>with --drafter lenrouter --tree: after --deep-after wide blocks in a row commit their whole width, propose the lookup drafter's long exact continuation of this request's text as one chain of up to this many rows. 0 = off.</td>
 </tr>
 <tr>
 <td><code>--deep-after</code></td>
-<td><code>2 (QWEN38_DEEP_AFTER)</code></td>
+<td><code>2 (TANDEM_ENGINE_DEEP_AFTER)</code></td>
 <td>full wide blocks in a row before a deep chain (2 keeps it off new text).</td>
 </tr>
 <tr>
@@ -2286,7 +2286,7 @@
 </tr>
 <tr>
 <td><code>--suffix-store</code></td>
-<td><code>~/.qwen38-spark-engine/suffix (QWEN38_SUFFIX_STORE)</code></td>
+<td><code>~/.qwen38-spark-engine/suffix (TANDEM_ENGINE_SUFFIX_STORE)</code></td>
 <td>directory for the persistent suffix store of what this engine has read and written, which the lookup drafter reads as a second corpus.</td>
 </tr>
 <tr>
