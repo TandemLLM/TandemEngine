@@ -38,6 +38,23 @@ _CODE_TYPES = {
     "t5": dict(V=4, L=32, kS=20, W=40, c256=29312, split=True, kS_c=8, f_bits=3, is_q2=False, sc=4, delta=7),
     "t6": dict(V=4, L=32, kS=24, W=48, c256=28800, split=True, kS_c=8, f_bits=4, is_q2=False, sc=4, delta=3),
 }
+_V2_CODE_TYPES = {
+    "fq0p5": dict(V=16, L=32, kS=8, W=4, c256=384, split=False, family="V16_LIN"),
+    "fq0p75": dict(V=16, L=32, kS=12, W=6, c256=256, split=False, family="V16_TERN"),
+    "fq1": dict(V=8, L=32, kS=8, W=8, c256=1920, split=False, family="U4_V8"),
+    "fq1p25": dict(V=8, L=32, kS=10, W=10, c256=3840, split=False, family="Q2"),
+    "fq1p5": dict(V=8, L=32, kS=12, W=12, c256=3840, split=False, family="Q2"),
+    "fq1p75": dict(V=4, L=32, kS=7, W=14, c256=3840, split=False, family="Q2"),
+    "fq2": dict(V=4, L=32, kS=8, W=16, c256=5760, split=False, family="Q3"),
+    "fq2p5": dict(V=4, L=32, kS=10, W=20, c256=5760, split=False, family="Q3"),
+    "fq3": dict(V=4, L=32, kS=12, W=24, kS_c=8, f_bits=1, c256=4864, split=True, family="Q2", sc=1, delta=8),
+    "fq3p5": dict(V=4, L=24, kS=14, W=28, kS_c=6, f_bits=2, c256=5376, split=True, family="Q2", sc=1, delta=4),
+    "fq4": dict(V=4, L=32, kS=16, W=32, kS_c=8, f_bits=2, c256=7296, split=True, family="Q3", sc=1, delta=4),
+    "fq4p5": dict(V=4, L=32, kS=18, W=36, kS_c=10, f_bits=2, c256=7296, split=True, family="Q3", sc=1, delta=4),
+    "fq5": dict(V=4, L=32, kS=20, W=40, kS_c=8, f_bits=3, c256=29312, split=True, family="Q3", sc=4, delta=7),
+    "fq5p5": dict(V=4, L=24, kS=22, W=44, kS_c=6, f_bits=4, c256=24960, split=True, family="Q3", sc=3, delta=4),
+    "fq6": dict(V=4, L=32, kS=24, W=48, kS_c=8, f_bits=4, c256=30720, split=True, family="Q4", sc=3, delta=4),
+}
 _SYA_K = (0x229C08B7, 0x1721C301, 0x1CBE79B1, 0xEF93FDED)
 _FITQ_K0 = (0xA4B0A0D3, 0x56A38BFB, 0x67BC822D, 0xED744423)
 _FITQ_K1 = (0xCA260199, 0xE0A3BAE7, 0x30541CA5, 0x6764AA37)
@@ -185,6 +202,150 @@ class FitqPack:
         return torch.where(t.bool(), -1.0, 1.0).float()
 
 
+class Fitq2Pack:
+    """Memory-mapped FITQ 2.0 safetensors folder with manifest-driven part accessors."""
+
+    version = 2
+
+    def __init__(self, path: str):
+        if not os.path.isdir(path):
+            raise FitqFormatError(f"{path}: FITQ 2.0 expects a model folder with fitq_manifest.json")
+        fitqs = sorted(
+            f for f in os.listdir(path)
+            if f.endswith(".fitq") and os.path.isfile(os.path.join(path, f))
+        )
+        if fitqs:
+            raise FitqFormatError(f"{path}: ambiguous FITQ folder contains both fitq_manifest.json and {fitqs}")
+        man = os.path.join(path, "fitq_manifest.json")
+        if not os.path.isfile(man):
+            raise FitqFormatError(f"{path}: no fitq_manifest.json")
+        try:
+            with open(man, "rb") as f:
+                raw = f.read()
+            hdr = json.loads(raw.decode("utf-8"))
+        except Exception as e:
+            raise FitqFormatError(f"{man}: cannot read FITQ 2.0 manifest ({e})") from e
+        if (not isinstance(hdr, dict) or set(hdr) != {"format", "meta", "tensors", "tile_order", "version"}
+                or hdr.get("format") != "FITQ" or hdr.get("version") != 2
+                or hdr.get("tile_order") != "input_major" or not isinstance(hdr.get("meta"), dict)
+                or not isinstance(hdr.get("tensors"), dict) or not hdr["tensors"]):
+            raise FitqFormatError(f"{man}: unsupported FITQ 2.0 manifest header")
+        meta = hdr["meta"]
+        if meta.get("partial") is not None or meta.get("trim") is not None:
+            raise FitqFormatError(f"{man}: partial/trimmed FITQ 2.0 checkpoints are not served")
+        req = meta.get("required_features")
+        if req:
+            raise FitqFormatError(f"{man}: unsupported required_features {req!r}")
+        shards = meta.get("shards")
+        if not isinstance(shards, list) or not shards:
+            raise FitqFormatError(f"{man}: missing meta.shards")
+        self.path = man
+        self.folder = path
+        self.header = hdr
+        self.meta = meta
+        self.records = hdr["tensors"]
+        self._fds: list[int] = []
+        self._mms: list[mmap.mmap] = []
+        self._locs: dict[tuple[int, str], tuple[int, int]] = {}
+        self._sign_cache: dict[str, np.ndarray] = {}
+        try:
+            for si, sh in enumerate(shards):
+                fn = os.path.join(path, str(sh["file"]))
+                fd = os.open(fn, os.O_RDONLY)
+                self._fds.append(fd)
+                mm = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)
+                self._mms.append(mm)
+                if len(mm) < 8:
+                    raise FitqFormatError(f"{fn}: truncated safetensors header")
+                (hlen,) = struct.unpack_from("<Q", mm, 0)
+                if hlen < 2 or 8 + hlen > len(mm):
+                    raise FitqFormatError(f"{fn}: invalid safetensors header length {hlen}")
+                try:
+                    th = json.loads(mm[8:8 + hlen].decode("utf-8"))
+                except Exception as e:
+                    raise FitqFormatError(f"{fn}: invalid safetensors JSON ({e})") from e
+                if not isinstance(th, dict):
+                    raise FitqFormatError(f"{fn}: invalid safetensors header")
+                data0 = 8 + hlen
+                for tname, info in th.items():
+                    if tname == "__metadata__":
+                        continue
+                    try:
+                        a, b = info["data_offsets"]
+                        a, b = int(a), int(b)
+                    except Exception as e:
+                        raise FitqFormatError(f"{fn}: tensor {tname!r} has no valid data_offsets") from e
+                    if a < 0 or b < a or data0 + b > len(mm):
+                        raise FitqFormatError(f"{fn}: tensor {tname!r} extents outside shard")
+                    self._locs[(si, tname)] = (data0 + a, b - a)
+        except Exception:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        for mm in reversed(self._mms):
+            try:
+                mm.close()
+            except Exception:
+                pass
+        self._mms = []
+        for fd in reversed(self._fds):
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+        self._fds = []
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def part_numpy(self, name: str, part: str, dtype: str, count: int | None = None) -> np.ndarray:
+        rec = self.records.get(name)
+        if rec is None:
+            raise FitqFormatError(f"missing FITQ tensor {name!r}")
+        st = rec.get("parts", {}).get(part)
+        if not isinstance(st, str):
+            raise FitqFormatError(f"{name!r} has no part {part!r}")
+        si = int(rec.get("shard", -1))
+        loc = self._locs.get((si, st))
+        if loc is None:
+            raise FitqFormatError(f"{name!r}.{part}: safetensors tensor {st!r} not in shard {si}")
+        abs_off, nbytes = loc
+        itemsize = np.dtype(dtype).itemsize
+        if nbytes % itemsize:
+            raise FitqFormatError(f"{name!r}.{part}: {nbytes} bytes not a multiple of {itemsize}")
+        n = nbytes // itemsize
+        if count is not None and count != n:
+            raise FitqFormatError(f"{name!r}.{part}: expected {count} elements, found {n}")
+        return np.frombuffer(self._mms[si], dtype=dtype, count=n, offset=abs_off)
+
+    def sign_bits(self, name: str) -> np.ndarray:
+        cached = self._sign_cache.get(name)
+        if cached is not None:
+            return cached
+        rec = self.records.get(name)
+        if rec is None or rec.get("kind") != "signs":
+            raise FitqFormatError(f"{name!r} is not a FITQ signs record")
+        n = int(rec["n"])
+        words = self.part_numpy(name, "bits", "<u4")
+        idx = np.arange(n, dtype=np.int64)
+        bits = ((words[idx >> 5] >> (idx & 31)) & np.uint32(1)).astype(np.uint8)
+        self._sign_cache[name] = bits
+        return bits
+
+    def sign_vector(self, name: str | None, n: int, device) -> torch.Tensor | None:
+        if name is None:
+            return None
+        bits = self.sign_bits(name)
+        if bits.size != n:
+            raise FitqFormatError(f"{name!r}: sign vector length {bits.size} != {n}")
+        t = torch.from_numpy(bits).to(device=device)
+        return torch.where(t.bool(), -1.0, 1.0).float()
+
+
 _TORCH_NP_DTYPES = {
     torch.uint8: "u1",
     torch.int8: "i1",
@@ -198,7 +359,7 @@ _TORCH_NP_DTYPES = {
 
 
 def _code_cfg(code: str) -> dict:
-    ct = _CODE_TYPES.get(code)
+    ct = _V2_CODE_TYPES.get(code) or _CODE_TYPES.get(code)
     if ct is None:
         raise FitqFormatError(f"unsupported FITQ code type {code!r}")
     return ct
@@ -229,6 +390,9 @@ def _fine_words(wf: torch.Tensor, ns: int, f_bits: int) -> torch.Tensor:
     dev = wf.device
     t = torch.arange(ns, device=dev, dtype=torch.int64)
     w = wf.to(torch.int64) & 0xFFFFFFFF
+    if f_bits == 1:
+        vals = w[..., t >> 3]
+        return (vals >> (t & 7)) & 0x01010101
     if f_bits == 2:
         vals = w[..., t >> 2]
         return (vals >> (2 * (t & 3))) & 0x03030303
@@ -261,8 +425,78 @@ def _fine_words(wf: torch.Tensor, ns: int, f_bits: int) -> torch.Tensor:
     raise FitqFormatError(f"unsupported fine bit count {f_bits}")
 
 
+def _v2_word_counts(ns: int, ct: dict) -> tuple[int, int]:
+    kc = int(ct["kS_c"] if ct.get("split") else ct["kS"])
+    wc = (ns * kc + 31) // 32
+    fb = int(ct.get("f_bits", 0))
+    if fb == 0:
+        wf = 0
+    elif fb == 1:
+        wf = (ns + 7) // 8
+    elif fb == 2:
+        wf = ns // 4
+    elif fb == 3:
+        wf = (3 * ns + 7) // 8
+    elif fb == 4:
+        wf = ns // 2
+    else:
+        raise FitqFormatError(f"unsupported f_bits {fb}")
+    return wc, wf
+
+
+def _decode_rings_v2(words: torch.Tensor, nvals: int, code: str) -> torch.Tensor:
+    ct = _V2_CODE_TYPES[code]
+    V = int(ct["V"])
+    if nvals % V:
+        raise FitqFormatError(f"{code}: nvals {nvals} not divisible by {V}")
+    ns = nvals // V
+    kc = int(ct["kS_c"] if ct.get("split") else ct["kS"])
+    wc, wf = _v2_word_counts(ns, ct)
+    if words.shape[-1] != wc + wf:
+        raise FitqFormatError(f"{code}: expected {wc + wf} words per {nvals}-value ring, got {words.shape[-1]}")
+    dev = words.device
+    state = _windows(words[..., :wc], ns, kc, int(ct["L"]))
+    t = torch.arange(ns, device=dev, dtype=torch.int64)
+    K0 = torch.tensor(_FITQ_K0, device=dev, dtype=torch.int64)[t & 3]
+    K1 = torch.tensor(_FITQ_K1, device=dev, dtype=torch.int64)[t & 3]
+    A = (state * K0) & 0xFFFFFFFF
+    B = (state * K1) & 0xFFFFFFFF
+    M = 0x0F0F0F0F
+    fb = int(ct.get("f_bits", 0))
+    fine = _fine_words(words[..., wc:], ns, fb) if fb else None
+    family = ct["family"]
+    nq = V // 4
+    out = torch.empty(words.shape[:-1] + (ns, V), dtype=torch.uint8, device=dev)
+    for qi in range(nq):
+        if family == "V16_LIN":
+            cw = (A >> (2 * qi)) & 0x03030303
+        elif family == "V16_TERN":
+            S = (A - ((A >> 1) & 0x55555555)) & 0xFFFFFFFF
+            cw = (S >> (2 * qi)) & 0x03030303
+        elif family == "U4_V8":
+            cw = (A & M) if qi == 0 else ((A >> 4) & M)
+        elif family == "Q2":
+            X = A if qi == 0 else B
+            cw = (X - 15 * ((X >> 4) & M)) & 0xFFFFFFFF
+        elif family == "Q3":
+            cw = ((A - 15 * ((A >> 4) & M)) + (B & M)) & 0xFFFFFFFF
+        elif family == "Q4":
+            cw = ((A - 15 * ((A >> 4) & M)) + (B - 15 * ((B >> 4) & M))) & 0xFFFFFFFF
+        else:
+            raise FitqFormatError(f"{code}: unsupported FITQ 2.0 family {family!r}")
+        for e in range(4):
+            cv = (cw >> (8 * e)) & 0xFF
+            if fine is not None:
+                fv = (fine >> (8 * e)) & 0xFF
+                cv = (int(ct["sc"]) * cv + int(ct["delta"]) * fv) & 0xFF
+            out[..., :, 4 * qi + e] = cv.to(torch.uint8)
+    return out.reshape(words.shape[:-1] + (nvals,))
+
+
 def decode_rings(words: torch.Tensor, nvals: int, code: str) -> torch.Tensor:
     """Decode `words [..., nvals/V * kS bits]` into uint8 values `[..., nvals]` (§6.1-§6.3)."""
+    if code in _V2_CODE_TYPES:
+        return _decode_rings_v2(words, nvals, code)
     ct = _code_cfg(code)
     V = int(ct["V"])
     if nvals % V:
@@ -382,6 +616,8 @@ def decode_matrix_group(
     B = len(entries)
     dev = device
 
+    v2 = getattr(pack, "version", 1) == 2
+    srow_fmt = "<f4" if v2 else "<f2"
     if kind == "packed":
         ct = _code_cfg(code)
         tiles = (R // 16) * (d // 16)
@@ -390,12 +626,18 @@ def decode_matrix_group(
         words = torch.empty((B, tiles, int(ct["W"])), dtype=torch.int32, device=dev)
         for i, (name, rec) in enumerate(entries):
             arr = pack.part_numpy(name, "streams", "<u4", count=tiles * int(ct["W"]))
+            if v2:
+                # FITQ 2.0 stores input-major [K/16, N/16, W]; Tandem's tile decoder
+                # consumes [N/16, K/16, W].
+                arr = np.ascontiguousarray(
+                    np.asarray(arr).reshape(d // 16, R // 16, int(ct["W"])).transpose(1, 0, 2)
+                )
             words[i].copy_(torch.from_numpy(arr.reshape(tiles, int(ct["W"]))).to(dev))
         q = decode_rings(words.reshape(B * tiles, int(ct["W"])), 256, code)
         q = q.reshape(B, R // 16, d // 16, 16, 16).permute(0, 1, 3, 2, 4).reshape(B, R, d)
         srow = torch.empty((B, R), dtype=torch.float32, device=dev)
         for i, (name, rec) in enumerate(entries):
-            arr = pack.part_numpy(name, "s_row", "<f2", count=R)
+            arr = pack.part_numpy(name, "s_row", srow_fmt, count=R)
             srow[i].copy_(torch.from_numpy(arr).float().to(dev))
         w_rot = ((q.float() - float(ct["c256"]) / 256.0) * unit) * srow.unsqueeze(-1)
     elif kind == "plain8":
@@ -404,7 +646,7 @@ def decode_matrix_group(
         for i, (name, rec) in enumerate(entries):
             arr = pack.part_numpy(name, "u8", "u1", count=R * d)
             q[i].copy_(torch.from_numpy(arr.reshape(R, d)).to(dev))
-            arr = pack.part_numpy(name, "s_row", "<f2", count=R)
+            arr = pack.part_numpy(name, "s_row", srow_fmt, count=R)
             srow[i].copy_(torch.from_numpy(arr).float().to(dev))
         w_rot = srow.unsqueeze(-1) * (q.float() - 128.0)
     else:
@@ -573,6 +815,13 @@ def _expert_part(name: str, layer: int) -> tuple[int, str] | None:
     return e, part
 
 
+def open_pack(path: str):
+    """Open a FITQ 2.0 safetensors folder or legacy FITQ 1.0 .fitq container."""
+    if os.path.isdir(path) and os.path.isfile(os.path.join(path, "fitq_manifest.json")):
+        return Fitq2Pack(path)
+    return FitqPack(path)
+
+
 def load_fitq(
     cfg,
     snap: str,
@@ -602,8 +851,8 @@ def load_fitq(
         hc_int8 = (_S.get("QWEN4_HC_INT8", "0") or "0").strip() == "1"
     keep_fp32 = False
 
-    pack = FitqPack(snap)
-    kinds: set[str] = {"fitq"}
+    pack = open_pack(snap)
+    kinds: set[str] = {"fitq2" if getattr(pack, "version", 1) == 2 else "fitq"}
     W: dict = {}
     experts: dict[int, object] = {}
     ple_tables: dict[int, object] = {}
@@ -743,5 +992,5 @@ def load_fitq(
     )
     dt = time.perf_counter() - t0
     if log:
-        log(f"[load] Qwen4-MoE ({loaded.notes}): FITQ 1.0 in {dt:.2f}s")
+        log(f"[load] Qwen4-MoE ({loaded.notes}): FITQ {getattr(pack, 'version', 1)}.0 in {dt:.2f}s")
     return cfg, loaded, {"total_s": round(dt, 3), "notes": loaded.notes}
