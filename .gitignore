@@ -6,6 +6,7 @@ __pycache__/
 results/
 logs/
 *.safetensors
+!tests/fixtures/fitq2_vectors/**/*.safetensors
 .venv/
 corpus/
 corpus-*/
