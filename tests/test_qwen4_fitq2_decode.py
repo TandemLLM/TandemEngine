@@ -100,3 +100,43 @@ def test_fitq2_sharded_vectors_match_single_layout():
     finally:
         single.close()
         sharded.close()
+
+
+def test_fitq2_exact_bf16_ple_table_and_mtp_expert_parsing(tmp_path):
+    from safetensors.torch import save_file
+    from engine.models.qwen4_moe.ple import ShardedSafetensorsNGramTable
+
+    s0 = torch.randn(4, 8, dtype=torch.bfloat16)
+    s1 = torch.randn(4, 8, dtype=torch.bfloat16)
+    shard_name = "model-00001-of-00001.safetensors"
+    k0 = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"
+    k1 = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight"
+    save_file({k0: s0, k1: s1}, str(tmp_path / shard_name))
+    manifest = {
+        "format": "FITQ",
+        "version": 2,
+        "tile_order": "input_major",
+        "meta": {"shards": [{"file": shard_name}]},
+        "tensors": {
+            k0: {"kind": "exact", "dtype": "BF16", "shape": [4, 8], "shard": 0, "parts": {"data": k0}},
+            k1: {"kind": "exact", "dtype": "BF16", "shape": [4, 8], "shard": 0, "parts": {"data": k1}},
+        },
+    }
+    (tmp_path / "fitq_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    pack = F.Fitq2Pack(str(tmp_path))
+    try:
+        tbl = F._load_ple_table(pack, 1, "cpu")
+        try:
+            assert isinstance(tbl, ShardedSafetensorsNGramTable)
+            got = tbl.fetch(torch.tensor([[0, 5], [3, 7]], dtype=torch.long), "cpu", torch.bfloat16)
+            expected = torch.cat([s0, s1], dim=0)[torch.tensor([[0, 5], [3, 7]])].flatten(-2)
+            assert torch.equal(got, expected)
+        finally:
+            tbl.close()
+    finally:
+        pack.close()
+
+    assert F._expert_part_for_prefix("mtp.layers.0.mlp.experts.17.gate_up", "mtp.layers.0.mlp.experts.") == (17, "gate_up")
+    assert F._expert_part_for_prefix("mtp.layers.0.mlp.experts.3.down.weight", "mtp.layers.0.mlp.experts.") == (3, "down")
+    assert F._expert_part_for_prefix("mtp.fc_hidden.weight", "mtp.layers.0.mlp.experts.") is None

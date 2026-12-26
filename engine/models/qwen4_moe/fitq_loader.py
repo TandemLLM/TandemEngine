@@ -759,19 +759,42 @@ class FitqInt8RowTable:
         pass
 
 
-def _load_int8row_table(pack: FitqPack, layer: int, device) -> FitqInt8RowTable:
+def _load_ple_table(pack: FitqPack | Fitq2Pack, layer: int, device):
+    from engine.models.qwen4_moe.ple import InMemoryNGramTable, ShardedSafetensorsNGramTable
+    from engine.settings import SETTINGS as _S
+
     prefix = f"model.language_model.layers.{layer}.ple.ple_embedding.ngram_embedding."
     shards: dict[int, str] = {}
-    for name, rec in pack.records.items():
+    for name in pack.records:
         if not name.startswith(prefix + "shard_") or not name.endswith(".weight"):
             continue
         sid = int(name[len(prefix + "shard_"):-len(".weight")])
-        if rec["kind"] != "int8row":
-            raise FitqFormatError(f"{name!r}: expected int8row table shard, got {rec['kind']!r}")
         shards[sid] = name
     if not shards:
         raise FitqFormatError(f"no PLE table shards for layer {layer}")
     ordered = [shards[i] for i in sorted(shards)]
+    kinds = {pack.records[n]["kind"] for n in ordered}
+    if len(kinds) != 1:
+        raise FitqFormatError(f"layer {layer}: mixed PLE table shard kinds {sorted(kinds)}")
+    kind = next(iter(kinds))
+    if kind == "exact":
+        if isinstance(pack, Fitq2Pack):
+            meta_shards = pack.meta["shards"]
+            st_shards: list[tuple[str, str]] = []
+            for name in ordered:
+                rec = pack.records[name]
+                si = int(rec["shard"])
+                tkey = rec.get("parts", {}).get("data")
+                if not isinstance(tkey, str):
+                    raise FitqFormatError(f"{name!r}: exact FITQ 2.0 PLE shard missing data part")
+                st_shards.append((os.path.join(pack.folder, str(meta_shards[si]["file"])), tkey))
+            ple_mode = (_S.get("QWEN4_PLE_MODE", "warm") or "warm").strip().lower()
+            eff_mode = ple_mode if ple_mode in ("warm", "cold") else "warm"
+            return ShardedSafetensorsNGramTable(st_shards, weight_scale=None, mode=eff_mode)
+        parts = [decode_exact(pack, n, "cpu") for n in ordered]
+        return InMemoryNGramTable(torch.cat(parts, dim=0))
+    if kind != "int8row":
+        raise FitqFormatError(f"layer {layer}: unsupported PLE table shard kind {kind!r}")
     row_dim = int(pack.records[ordered[0]]["shape"][1])
     total = sum(int(pack.records[n]["shape"][0]) for n in ordered)
     u8 = torch.empty((total, row_dim), dtype=torch.uint8, device=device)
@@ -802,11 +825,10 @@ def _record_layer(name: str) -> int | None:
         return None
 
 
-def _expert_part(name: str, layer: int) -> tuple[int, str] | None:
-    pre = f"model.language_model.layers.{layer}.mlp.experts."
-    if not name.startswith(pre):
+def _expert_part_for_prefix(name: str, experts_prefix: str) -> tuple[int, str] | None:
+    if not name.startswith(experts_prefix):
         return None
-    rest = name[len(pre):]
+    rest = name[len(experts_prefix):]
     try:
         e_s, part = rest.split(".", 1)
         e = int(e_s)
@@ -817,6 +839,46 @@ def _expert_part(name: str, layer: int) -> tuple[int, str] | None:
     if part not in ("gate_up", "down"):
         return None
     return e, part
+
+
+def _expert_part(name: str, layer: int) -> tuple[int, str] | None:
+    return _expert_part_for_prefix(name, f"model.language_model.layers.{layer}.mlp.experts.")
+
+
+def _decode_expert_groups(
+    pack: FitqPack | Fitq2Pack,
+    expert_groups: dict[tuple, list[tuple[int, str, dict]]],
+    num_experts: int,
+    label: str,
+    dev,
+) -> dict[str, torch.Tensor]:
+    result: dict[str, torch.Tensor] = {}
+    for part in ("gate_up", "down"):
+        sel_keys = [k for k in expert_groups if k[0] == part]
+        if not sel_keys:
+            continue
+        shape = None
+        total_e = 0
+        for k in sel_keys:
+            rec0 = expert_groups[k][0][2]
+            shp = tuple(int(x) for x in rec0["shape"])
+            shape = shp if shape is None else shape
+            if shp != shape:
+                raise FitqFormatError(f"{label} {part}: inconsistent expert shapes {shp} vs {shape}")
+            total_e += len(expert_groups[k])
+        if total_e != num_experts:
+            raise FitqFormatError(f"{label} {part}: found {total_e} experts, expected {num_experts}")
+        out = torch.empty((num_experts,) + shape, dtype=torch.bfloat16, device=dev)
+        for k in sorted(sel_keys, key=lambda x: str(x)):
+            entries = expert_groups[k]
+            entries.sort(key=lambda t: t[0])
+            for start in range(0, len(entries), 32):
+                chunk = entries[start:start + 32]
+                decoded = decode_matrix_group(pack, [(n, r) for _, n, r in chunk], dev, torch.bfloat16)
+                ids = torch.tensor([e for e, _, _ in chunk], dtype=torch.long, device=dev)
+                out.index_copy_(0, ids, decoded)
+        result[part] = out.contiguous()
+    return result
 
 
 def open_pack(path: str):
@@ -872,8 +934,8 @@ def load_fitq(
         raise FitqFormatError(f"unsupported record kind {kind!r} for {name!r}")
 
     try:
-        # Non-layer text tensors (embedding, final mixer, head).  Vision/MTP are intentionally
-        # left undecoded: the text-serving path does not use them.
+        # Non-layer text tensors (embedding, final mixer, head).  Vision stays undecoded; MTP is
+        # decoded below into `mtp` / `mtp_experts` when present.
         for name, rec in pack.records.items():
             if rec["kind"] == "signs":
                 continue
@@ -924,36 +986,11 @@ def load_fitq(
             # Routed experts: each group decodes in chunks of 32 records into a contiguous [E, ...]
             # bf16 tensor.  Every expert must appear once per part.
             if expert_groups:
-                for part in ("gate_up", "down"):
-                    sel_keys = [k for k in expert_groups if k[0] == part]
-                    if not sel_keys:
-                        continue
-                    shape = None
-                    total_e = 0
-                    for k in sel_keys:
-                        rec0 = expert_groups[k][0][2]
-                        shp = tuple(int(x) for x in rec0["shape"])
-                        shape = shp if shape is None else shape
-                        if shp != shape:
-                            raise FitqFormatError(f"layer {li} {part}: inconsistent expert shapes {shp} vs {shape}")
-                        total_e += len(expert_groups[k])
-                    if total_e != cfg.num_experts:
-                        raise FitqFormatError(f"layer {li} {part}: found {total_e} experts, expected {cfg.num_experts}")
-                    out = torch.empty((cfg.num_experts,) + shape, dtype=torch.bfloat16, device=dev)
-                    seen = 0
-                    for k in sorted(sel_keys, key=lambda x: str(x)):
-                        entries = expert_groups[k]
-                        entries.sort(key=lambda t: t[0])
-                        for start in range(0, len(entries), 32):
-                            chunk = entries[start:start + 32]
-                            decoded = decode_matrix_group(pack, [(n, r) for _, n, r in chunk], dev, torch.bfloat16)
-                            ids = torch.tensor([e for e, _, _ in chunk], dtype=torch.long, device=dev)
-                            out.index_copy_(0, ids, decoded)
-                            seen += len(chunk)
-                    if part == "gate_up":
-                        W[f"layers.{li}.mlp.experts.gate_up_proj"] = out.contiguous()
-                    else:
-                        W[f"layers.{li}.mlp.experts.down_proj"] = out.contiguous()
+                dec = _decode_expert_groups(pack, expert_groups, cfg.num_experts, f"layer {li}", dev)
+                if "gate_up" in dec:
+                    W[f"layers.{li}.mlp.experts.gate_up_proj"] = dec["gate_up"]
+                if "down" in dec:
+                    W[f"layers.{li}.mlp.experts.down_proj"] = dec["down"]
             N._pack_layer(
                 cfg, W, experts, kinds, f"layers.{li}.", li, cfg.is_full(li),
                 experts_fmt, cuda, hc_int8, keep_fp32,
@@ -964,6 +1001,36 @@ def load_fitq(
                 torch.cuda.empty_cache()
 
         N._pack_hc(W, "hyper_connection_mixer.", False, cuda, hc_int8, keep_fp32)
+
+        # Optional MTP head (`mtp.*`): decode dense/exact tensors and layer-0 routed experts, then
+        # pack identically to `names.py` so `--drafter mtp` runs real MTP drafting on FITQ packs.
+        mtp_raw: dict = {}
+        mtp_experts: dict[int, object] = {}
+        mtp_expert_groups: dict[tuple, list[tuple[int, str, dict]]] = {}
+        for name, rec in pack.records.items():
+            if rec["kind"] == "signs" or not name.startswith("mtp."):
+                continue
+            ep = _expert_part_for_prefix(name, "mtp.layers.0.mlp.experts.")
+            if ep is not None:
+                e, part = ep
+                key = (part,) + _group_key(rec)
+                mtp_expert_groups.setdefault(key, []).append((e, name, rec))
+                continue
+            mtp_raw[name[len("mtp."):]] = decode_one(name, rec)
+        if mtp_expert_groups:
+            dec = _decode_expert_groups(pack, mtp_expert_groups, cfg.num_experts, "mtp.layers.0", dev)
+            if "gate_up" in dec:
+                mtp_raw["layers.0.mlp.experts.gate_up_proj"] = dec["gate_up"]
+            if "down" in dec:
+                mtp_raw["layers.0.mlp.experts.down_proj"] = dec["down"]
+        if mtp_raw and "layers.0.mlp.gate.weight" in mtp_raw:
+            mtp_kinds: set[str] = set()
+            N._pack_layer(cfg, mtp_raw, mtp_experts, mtp_kinds, "layers.0.", 0, True, experts_fmt, cuda, hc_int8, keep_fp32)
+            N._pack_hc(mtp_raw, "hyper_connection_mixer.", False, cuda, hc_int8, keep_fp32)
+            if trace and log:
+                log(f"[fitq] MTP layer 0 decoded in {time.perf_counter() - t0:.1f}s")
+            if cuda:
+                torch.cuda.empty_cache()
 
         # PLE tables and hash constants (one PLE site in the reference Qwen4 layout).
         for li in cfg.ple_zero_layers:
@@ -978,7 +1045,7 @@ def load_fitq(
                 if rname in pack.records:
                     stored[key] = decode_exact(pack, rname, "cpu")
             ple_hashes[li] = NGramHash.from_config(cfg, ple_index=cfg.ple_index(li), stored=stored)
-            ple_tables[li] = _load_int8row_table(pack, li, dev)
+            ple_tables[li] = _load_ple_table(pack, li, dev)
             if trace and log:
                 log(f"[fitq] PLE table layer {li} loaded in {time.perf_counter() - t0:.1f}s")
     finally:
@@ -989,8 +1056,8 @@ def load_fitq(
         experts=experts,
         ple_tables=ple_tables,
         ple_hashes=ple_hashes,
-        mtp={},
-        mtp_experts={},
+        mtp=mtp_raw,
+        mtp_experts=mtp_experts,
         has_vision=False,
         notes="+".join(sorted(kinds)),
     )
