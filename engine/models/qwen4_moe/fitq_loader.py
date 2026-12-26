@@ -169,7 +169,10 @@ class FitqPack:
         n = nbytes // itemsize
         if count is not None and count != n:
             raise FitqFormatError(f"{name!r}.{part}: expected {count} elements, found {n}")
-        return np.frombuffer(self._mm, dtype=dtype, count=n, offset=abs_off)
+        arr = np.frombuffer(self._mm, dtype=dtype, count=n, offset=abs_off)
+        # CUDA .to() on a read-only mmap-backed array can fault on GB10 (observed with plain8);
+        # a writable copy keeps every numpy -> Torch transfer safe.
+        return arr if arr.flags.writeable else arr.copy()
 
     def part_tensor(self, name: str, part: str, dtype: torch.dtype, device, shape=None) -> torch.Tensor:
         arr = self.part_numpy(name, part, _TORCH_NP_DTYPES[dtype])
@@ -320,7 +323,8 @@ class Fitq2Pack:
         n = nbytes // itemsize
         if count is not None and count != n:
             raise FitqFormatError(f"{name!r}.{part}: expected {count} elements, found {n}")
-        return np.frombuffer(self._mms[si], dtype=dtype, count=n, offset=abs_off)
+        arr = np.frombuffer(self._mms[si], dtype=dtype, count=n, offset=abs_off)
+        return arr if arr.flags.writeable else arr.copy()
 
     def sign_bits(self, name: str) -> np.ndarray:
         cached = self._sign_cache.get(name)
