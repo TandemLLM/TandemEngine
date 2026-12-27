@@ -1,0 +1,2309 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="An inference engine for one GPU box: fast, exact, measured.">
+      
+      
+      
+        <link rel="canonical" href="https://tandemengine.0xbakeer.com/0.26.0/hy4.1-flash/">
+      
+      
+        <link rel="prev" href="../hy4-flash/">
+      
+      
+        <link rel="next" href="../inkling-2-mini/">
+      
+      
+      <link rel="icon" href="../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.5.49">
+    
+    
+      
+        <title>Hy4.1-flash in TandemEngine - TandemEngine</title>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/stylesheets/main.6f8fc17f.min.css">
+      
+        
+        <link rel="stylesheet" href="../assets/stylesheets/palette.06af60db.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+      <link rel="stylesheet" href="../stylesheets/extra.css">
+    
+    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="slate" data-md-color-primary="custom" data-md-color-accent="custom">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#hy41-flash-in-tandemengine" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+        <aside class="md-banner">
+          <div class="md-banner__inner md-grid md-typeset">
+            
+            
+<div class="tl-support" data-support>
+  <span class="tl-support__text">TandemLLM is free and open source. If it helps you, help keep it going:</span>
+  <span class="tl-support__kofi"><script type='text/javascript' src='https://storage.ko-fi.com/cdn/widget/Widget_2.js'></script><script type='text/javascript'>kofiwidget2.init('Support me on Ko-fi', '#72a4f2', 'W8N326FMEQ');kofiwidget2.draw();</script></span>
+  <a class="tl-support__link" href="https://github.com/sponsors/0xBakeer">GitHub Sponsors</a>
+  <a class="tl-support__link" href="https://x.com/TandemLLM">@TandemLLM on X</a>
+  <a class="tl-support__link" href="https://x.com/0xBakeer">@0xBakeer on X</a>
+</div>
+
+          </div>
+          
+        </aside>
+      
+    </div>
+    
+      <div data-md-color-scheme="default" data-md-component="outdated" hidden>
+        
+      </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href=".." title="TandemEngine" class="md-header__button md-logo" aria-label="TandemEngine" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            TandemEngine
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Hy4.1-flash in TandemEngine
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="custom" data-md-color-accent="custom"  aria-label="Light"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Light" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 7a5 5 0 0 1 5 5 5 5 0 0 1-5 5 5 5 0 0 1-5-5 5 5 0 0 1 5-5m0 2a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3m0-7 2.39 3.42C13.65 5.15 12.84 5 12 5s-1.65.15-2.39.42zM3.34 7l4.16-.35A7.2 7.2 0 0 0 5.94 8.5c-.44.74-.69 1.5-.83 2.29zm.02 10 1.76-3.77a7.131 7.131 0 0 0 2.38 4.14zM20.65 7l-1.77 3.79a7.02 7.02 0 0 0-2.38-4.15zm-.01 10-4.14.36c.59-.51 1.12-1.14 1.54-1.86.42-.73.69-1.5.83-2.29zM12 22l-2.41-3.44c.74.27 1.55.44 2.41.44.82 0 1.63-.17 2.37-.44z"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="custom" data-md-color-accent="custom"  aria-label="Dark"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Dark" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="m17.75 4.09-2.53 1.94.91 3.06-2.63-1.81-2.63 1.81.91-3.06-2.53-1.94L12.44 4l1.06-3 1.06 3zm3.5 6.91-1.64 1.25.59 1.98-1.7-1.17-1.7 1.17.59-1.98L15.75 11l2.06-.05L18.5 9l.69 1.95zm-2.28 4.95c.83-.08 1.72 1.1 1.19 1.85-.32.45-.66.87-1.08 1.27C15.17 23 8.84 23 4.94 19.07c-3.91-3.9-3.91-10.24 0-14.14.4-.4.82-.76 1.27-1.08.75-.53 1.93.36 1.85 1.19-.27 2.86.69 5.83 2.89 8.02a9.96 9.96 0 0 0 8.02 2.89m-1.64 2.02a12.08 12.08 0 0 1-7.8-3.47c-2.17-2.19-3.33-5-3.49-7.82-2.81 3.14-2.7 7.96.31 10.98 3.02 3.01 7.84 3.12 10.98.31"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      <label class="md-header__button md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+      </label>
+      <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/TandemLLM/TandemEngine" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.7.1 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2024 Fonticons, Inc.--><path d="M439.55 236.05 244 40.45a28.87 28.87 0 0 0-40.81 0l-40.66 40.63 51.52 51.52c27.06-9.14 52.68 16.77 43.39 43.68l49.66 49.66c34.23-11.8 61.18 31 35.47 56.69-26.49 26.49-70.21-2.87-56-37.34L240.22 199v121.85c25.3 12.54 22.26 41.85 9.08 55a34.34 34.34 0 0 1-48.55 0c-17.57-17.6-11.07-46.91 11.25-56v-123c-20.8-8.51-24.6-30.74-18.64-45L142.57 101 8.45 235.14a28.86 28.86 0 0 0 0 40.81l195.61 195.6a28.86 28.86 0 0 0 40.8 0l194.69-194.69a28.86 28.86 0 0 0 0-40.81"/></svg>
+  </div>
+  <div class="md-source__repository">
+    TandemLLM/TandemEngine
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href=".." title="TandemEngine" class="md-nav__button md-logo" aria-label="TandemEngine" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    TandemEngine
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/TandemLLM/TandemEngine" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.7.1 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2024 Fonticons, Inc.--><path d="M439.55 236.05 244 40.45a28.87 28.87 0 0 0-40.81 0l-40.66 40.63 51.52 51.52c27.06-9.14 52.68 16.77 43.39 43.68l49.66 49.66c34.23-11.8 61.18 31 35.47 56.69-26.49 26.49-70.21-2.87-56-37.34L240.22 199v121.85c25.3 12.54 22.26 41.85 9.08 55a34.34 34.34 0 0 1-48.55 0c-17.57-17.6-11.07-46.91 11.25-56v-123c-20.8-8.51-24.6-30.74-18.64-45L142.57 101 8.45 235.14a28.86 28.86 0 0 0 0 40.81l195.61 195.6a28.86 28.86 0 0 0 40.8 0l194.69-194.69a28.86 28.86 0 0 0 0-40.81"/></svg>
+  </div>
+  <div class="md-source__repository">
+    TandemLLM/TandemEngine
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href=".." class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Home
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2" >
+        
+          
+          <label class="md-nav__link" for="__nav_2" id="__nav_2_label" tabindex="">
+            
+  
+  <span class="md-ellipsis">
+    Start here
+  </span>
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_2">
+            <span class="md-nav__icon md-icon"></span>
+            Start here
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../overview/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Overview: what TandemEngine is
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../install/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Installing TandemEngine
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../faq/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Questions and answers
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3" >
+        
+          
+          <label class="md-nav__link" for="__nav_3" id="__nav_3_label" tabindex="">
+            
+  
+  <span class="md-ellipsis">
+    Installing and running
+  </span>
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_3">
+            <span class="md-nav__icon md-icon"></span>
+            Installing and running
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../setup/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    The setup guide
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../operations/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Operations
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../community-weights/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Community weights
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../remote-control/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Remote control
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../pairing/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Pairing
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../design-simple-setup/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Design: Simple mode for the Setup Guide
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_4" >
+        
+          
+          <label class="md-nav__link" for="__nav_4" id="__nav_4_label" tabindex="">
+            
+  
+  <span class="md-ellipsis">
+    How the engine works
+  </span>
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_4_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_4">
+            <span class="md-nav__icon md-icon"></span>
+            How the engine works
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../architecture/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Architecture
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../quantisation/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Quantisation and profiles
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../kernels/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Kernels
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../speculative-decoding/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Drafters and tree verify
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../exactness/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Exactness
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../caches/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Caches
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../server/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Server and API
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../parallel-requests/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Parallel requests
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../measurement/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Measurement
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../benchmark-report/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    The benchmark report
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../quality-gate/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Quality gate
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../portable-execution/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Check a model description on a device
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../adding-a-model/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Adding a model
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../shadow-reader/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    The shadow reader
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ocr-gateway/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    On-Demand OCR REST Gateway
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_5" id="__nav_5_label" tabindex="">
+            
+  
+  <span class="md-ellipsis">
+    The models
+  </span>
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_5_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_5">
+            <span class="md-nav__icon md-icon"></span>
+            The models
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../flash-next/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Qwen3.8-Flash-Next
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../lfm2.5-24b-a2b/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    LFM2.5-24B-A2B
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../nemotron-h/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    NemotronH (Nemotron 3.5 Lightning, Bolt, Super VL)
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ornith/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Ornith-1.5-122B
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../flint/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Flint
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../hy4-flash/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Hy4-flash
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  <span class="md-ellipsis">
+    Hy4.1-flash in TandemEngine
+  </span>
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  <span class="md-ellipsis">
+    Hy4.1-flash in TandemEngine
+  </span>
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#architecture-and-changes-from-hy4-flash" class="md-nav__link">
+    <span class="md-ellipsis">
+      Architecture and changes from Hy4-flash
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#standalone-exl3-356-bpw-pack-and-held-out-quality" class="md-nav__link">
+    <span class="md-ellipsis">
+      Standalone EXL3 3.56 bpw pack and held-out quality
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#dgx-spark-gb10-measurements-2026-12-27" class="md-nav__link">
+    <span class="md-ellipsis">
+      DGX Spark GB10 measurements (2026-12-27)
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="DGX Spark GB10 measurements (2026-12-27)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#served-single-lane-and-multi-lane-decode" class="md-nav__link">
+    <span class="md-ellipsis">
+      Served single-lane and multi-lane decode
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#long-context-prefill-and-cache-reuse" class="md-nav__link">
+    <span class="md-ellipsis">
+      Long-context prefill and cache reuse
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#canonical-staircut-target-step-timings-opspriceshy4-flashhy41-356dgx-sparkjson" class="md-nav__link">
+    <span class="md-ellipsis">
+      Canonical StairCut target step timings (ops/prices/hy4-flash/hy41-3.56.dgx-spark.json)
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#running" class="md-nav__link">
+    <span class="md-ellipsis">
+      Running
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#license" class="md-nav__link">
+    <span class="md-ellipsis">
+      License
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#what-is-not-measured" class="md-nav__link">
+    <span class="md-ellipsis">
+      What is not measured
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../inkling-2-mini/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Inkling-2-Mini
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../minicpm5-15b-a2.5b/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    MiniCPM5-15B-A2.5B
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../qwen4-35b-a3b/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Qwen4-35B-A3B
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../nemochonk-nano-95b-a7b/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    NemoChonk-Nano-95B-A7B
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../muse-glimmer-1.5-30b/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Muse-Glimmer-1.5-30B in TandemEngine
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../cascade-3-30b-a3b/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Nemotron-Labs-Cascade-3-30B-A3B in TandemEngine
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../paddleocr-vl-1.8/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    PaddleOCR-VL-1.8 in TandemEngine
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../lightonocr-3-1b/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    LightOnOCR-3-1B in TandemEngine
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../lightonocr-3-4b/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    LightOnOCR-3-4B in TandemEngine
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ocria-1/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    OCRia-1 in TandemEngine
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_6" >
+        
+          
+          <label class="md-nav__link" for="__nav_6" id="__nav_6_label" tabindex="">
+            
+  
+  <span class="md-ellipsis">
+    Reference
+  </span>
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_6_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_6">
+            <span class="md-nav__icon md-icon"></span>
+            Reference
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../reference/commands/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Reference: commands
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../reference/variables/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Reference: environment and configuration
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../reference/http/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Reference: HTTP
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../reference/metrics/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Reference: metrics and the usage ledger
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../troubleshooting/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Troubleshooting
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../glossary/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Glossary
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../benchmarks/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Benchmarks with tool-eval-bench
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../tool-eval-bench/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    tool-eval-bench results
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../roadmap/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Roadmap
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../threat-model/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Threat model
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../labels/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    Labels
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://github.com/TandemLLM/TandemEngine/blob/v0.26.0/CHANGELOG.md" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    CHANGELOG
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#architecture-and-changes-from-hy4-flash" class="md-nav__link">
+    <span class="md-ellipsis">
+      Architecture and changes from Hy4-flash
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#standalone-exl3-356-bpw-pack-and-held-out-quality" class="md-nav__link">
+    <span class="md-ellipsis">
+      Standalone EXL3 3.56 bpw pack and held-out quality
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#dgx-spark-gb10-measurements-2026-12-27" class="md-nav__link">
+    <span class="md-ellipsis">
+      DGX Spark GB10 measurements (2026-12-27)
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="DGX Spark GB10 measurements (2026-12-27)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#served-single-lane-and-multi-lane-decode" class="md-nav__link">
+    <span class="md-ellipsis">
+      Served single-lane and multi-lane decode
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#long-context-prefill-and-cache-reuse" class="md-nav__link">
+    <span class="md-ellipsis">
+      Long-context prefill and cache reuse
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#canonical-staircut-target-step-timings-opspriceshy4-flashhy41-356dgx-sparkjson" class="md-nav__link">
+    <span class="md-ellipsis">
+      Canonical StairCut target step timings (ops/prices/hy4-flash/hy41-3.56.dgx-spark.json)
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#running" class="md-nav__link">
+    <span class="md-ellipsis">
+      Running
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#license" class="md-nav__link">
+    <span class="md-ellipsis">
+      License
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#what-is-not-measured" class="md-nav__link">
+    <span class="md-ellipsis">
+      What is not measured
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+  
+  
+
+
+<h1 id="hy41-flash-in-tandemengine">Hy4.1-flash in TandemEngine<a class="headerlink" href="#hy41-flash-in-tandemengine" title="Permanent link">&para;</a></h1>
+<p><img alt="Hy4.1-flash in TandemEngine v0.26.0 and TandemApp v0.21.0" src="../media/release-v0.26.0-hero.png" /></p>
+<p>TandemEngine serves <a href="https://huggingface.co/tencent/Hy4.1-flash"><code>tencent/Hy4.1-flash</code></a> (<code>hy_v4_flash</code> family) on one NVIDIA DGX Spark (GB10, <code>sm_121a</code>, 128 GB unified memory) from our standalone EXL3 3.56 bpw pack <a href="https://huggingface.co/0xBakeer/TandemLLM-Hy4.1-flash-EXL3-3.5"><code>0xBakeer/TandemLLM-Hy4.1-flash-EXL3-3.5</code></a>. The pack is public and needs no Hugging Face token.</p>
+<h2 id="architecture-and-changes-from-hy4-flash">Architecture and changes from Hy4-flash<a class="headerlink" href="#architecture-and-changes-from-hy4-flash" title="Permanent link">&para;</a></h2>
+<p>Hy4.1-flash keeps the ~220B-total / ~11B-active backbone of <a href="../hy4-flash/">Hy4-flash</a>. It has 42 latent-attention layers (30 sliding-window and 12 sparse with a learned indexer), one dense layer, and 41 MoE layers (512 routed experts, top-16 active, plus one shared expert). Four 64B-parameter Engram n-gram tables sit on SSD behind a 2 GiB row cache, and a 27-layer SigLIP2 vision tower handles images. State costs <code>16,896 B/tok</code> on the 12 sparse layers.</p>
+<p>Compared to Hy4-flash, this checkpoint upgrades the embedded drafter to DFly2.1, changes the Engram storage target, and narrows the chat template to two reasoning modes:</p>
+<table>
+<thead>
+<tr>
+<th>Component</th>
+<th>Hy4-flash (<code>hy4-3.56</code>)</th>
+<th>Hy4.1-flash (<code>hy41-3.56</code>)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Speculative drafter</td>
+<td>Standalone 3-layer <code>DFly2-B6</code> (<code>1.60 GB</code> separate download, block size 6, 5 drafted tokens)</td>
+<td>Embedded 5-layer <code>DFly2.1</code> inside the main shards (<code>block_size = 8</code>, 7 drafted tokens, zero separate download)</td>
+</tr>
+<tr>
+<td>DFly feature fusion</td>
+<td><code>gate</code> (<code>fuse01</code>) plus hidden correction</td>
+<td><code>fuse012</code> (<code>gate</code>, <code>gate1</code>, <code>gate2</code>), <code>sample_from_anchor</code>, and rank-128 low-rank <code>logit_correction</code> with 7 FP32 <code>slot_scale</code> factors</td>
+</tr>
+<tr>
+<td>DFly2.1 CUDA kernels</td>
+<td><code>Q = 6</code> split-K Flash-MLA</td>
+<td><code>Q = 7</code> split-K Flash-MLA (<code>hy4_dfly_flash_split_kernel&lt;7, 4, true&gt;</code>) + packed 5-bit <code>kv_b_proj</code> <code>vdense_xh</code> + fused <code>lc_gu</code> EXL3 path</td>
+</tr>
+<tr>
+<td>Multi-lane joint verify cap</td>
+<td>Up to 40 active rows at 8 lanes (<code>JOINT_ROWS_AT</code>)</td>
+<td>Up to 48 active rows at 8 lanes (<code>JOINT_ROWS_AT_D7 = {2:16, 3:24, 4:32, 5:40, 6:42, 7:48, 8:48}</code>)</td>
+</tr>
+<tr>
+<td>Engram tables (<code>40.92 GB</code>)</td>
+<td><code>target = "fp8_e4m3_row_round_trip"</code></td>
+<td><code>target = "stored"</code> (<code>fp8_done = false</code>, 5-bit <code>mul1</code>, relative Frobenius error <code>3.18-3.24 %</code>)</td>
+</tr>
+<tr>
+<td>Chat template reasoning modes</td>
+<td>3 modes: <code>no_think</code>, <code>high</code>, <code>max</code></td>
+<td>2 modes: <code>no_think</code>, <code>high</code> (<code>tokenizer.py</code> detects supported modes and maps <code>xhigh</code>/<code>max</code> to <code>high</code>)</td>
+</tr>
+<tr>
+<td>Vision tower</td>
+<td>27-layer <code>model.vit.*</code> (5-bit EXL3, <code>0.48 GB</code>, FP32 / TF32 off)</td>
+<td>27-layer SigLIP2 <code>model.vit.*</code> (5-bit EXL3, <code>0.48 GB</code>, FP32 / TF32 off)</td>
+</tr>
+</tbody>
+</table>
+<h2 id="standalone-exl3-356-bpw-pack-and-held-out-quality">Standalone EXL3 3.56 bpw pack and held-out quality<a class="headerlink" href="#standalone-exl3-356-bpw-pack-and-held-out-quality" title="Permanent link">&para;</a></h2>
+<p>Profile <code>hy41-3.56</code> loads <a href="https://huggingface.co/0xBakeer/TandemLLM-Hy4.1-flash-EXL3-3.5"><code>0xBakeer/TandemLLM-Hy4.1-flash-EXL3-3.5</code></a> pinned at commit <code>fbfd275a2d35ede6ee7eec99e8f044f420d9d914</code>. The pack totals <code>112.40 GB</code> across 22 verified files (<code>71.37 GB</code> EXL3 trunk/head/DFly2.1/ViT shards, <code>40.92 GB</code> Engram tables, <code>0.11 GB</code> tokenizer and metadata).</p>
+<ul>
+<li>We converted the pack from <code>tencent/Hy4.1-flash</code> (<code>0db36964</code>) with balanced 4-domain calibration (<code>360 x 2,048</code> rows, <code>563,786</code> active tokens across prose, thinking, code, and multi-turn tool calls, <code>-mae 0.25 -mar 600000</code>).</li>
+<li>All 41 MoE layers saw zero dead experts (<code>0 / 20,992</code> zero-hit experts). Structural auditing verified <code>1,968 / 1,968</code> tensors and <code>62,976</code> expert projections with zero problems (<code>quality/audit.json</code>).</li>
+<li>On the end-of-turn check (<code>quality/eot.txt</code>), <code>&lt;｜hy_end:opensource｜&gt;</code> is top-1 at <code>p = 1.0000</code> on finished turns and <code>'The'</code> is top-1 at <code>p = 0.9998</code> on open turns.</li>
+<li>Load-time engine checks on DGX Spark GB10 pass <code>430 / 430</code> <code>R83</code> prompt-order weight checks (<code>0</code> failed) and <code>48 / 48</code> bit-exact <code>self_check</code> rows (<code>bad = []</code>, sparse group selection active, sliding-window rings wrapped, 9 groups closed inside verify blocks).</li>
+</ul>
+<p>Held-out perplexity across five 16-row sets of 2,048 tokens (<code>32,752</code> scored positions per domain, <code>quality/ppl5_hy41_356.json</code>):</p>
+<table>
+<thead>
+<tr>
+<th>Domain</th>
+<th style="text-align: right;">Full-seq PPL</th>
+<th style="text-align: right;">Full top-1</th>
+<th style="text-align: right;">Assistant-only PPL</th>
+<th style="text-align: right;">Assistant top-1</th>
+<th style="text-align: right;">Assistant tokens</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Prose (<code>conv2048</code>)</td>
+<td style="text-align: right;">8.496</td>
+<td style="text-align: right;">63.66 %</td>
+<td style="text-align: right;">3.377</td>
+<td style="text-align: right;">69.80 %</td>
+<td style="text-align: right;">27,578</td>
+</tr>
+<tr>
+<td>Chat (<code>chat2048</code>)</td>
+<td style="text-align: right;">8.249</td>
+<td style="text-align: right;">59.19 %</td>
+<td style="text-align: right;">7.273</td>
+<td style="text-align: right;">59.79 %</td>
+<td style="text-align: right;">32,352</td>
+</tr>
+<tr>
+<td>Code (<code>code2048</code>)</td>
+<td style="text-align: right;">13.185</td>
+<td style="text-align: right;">63.62 %</td>
+<td style="text-align: right;">1.681</td>
+<td style="text-align: right;">85.74 %</td>
+<td style="text-align: right;">13,587</td>
+</tr>
+<tr>
+<td>Thinking (<code>think2048</code>)</td>
+<td style="text-align: right;">2.293</td>
+<td style="text-align: right;">82.76 %</td>
+<td style="text-align: right;">1.670</td>
+<td style="text-align: right;">86.07 %</td>
+<td style="text-align: right;">30,224</td>
+</tr>
+<tr>
+<td>Tool calling (<code>tools2048</code>)</td>
+<td style="text-align: right;">242.089</td>
+<td style="text-align: right;">43.26 %</td>
+<td style="text-align: right;">2.440</td>
+<td style="text-align: right;">77.99 %</td>
+<td style="text-align: right;">6,579</td>
+</tr>
+</tbody>
+</table>
+<h2 id="dgx-spark-gb10-measurements-2026-12-27">DGX Spark GB10 measurements (2026-12-27)<a class="headerlink" href="#dgx-spark-gb10-measurements-2026-12-27" title="Permanent link">&para;</a></h2>
+<p>We measured TandemEngine <code>0.26.0</code> live on one NVIDIA DGX Spark (GB10, 128 GB unified memory). The server ran with <code>--max-len 262144</code>, <code>QSE_PARALLEL=8</code>, <code>QSE_KV_POOL=on</code>, <code>VISION=on</code>, <code>QSE_RUNNER_PIPE=1</code>, <code>MEM_CEILING_GIB=79</code>, <code>MEM_PEAK_GIB=81</code>, and the embedded 5-layer DFly2.1 plus lookup drafter (<code>--drafter mtp --k 12</code>).</p>
+<p><img alt="Hy4.1-flash served decode and DFly2.1 scaling on DGX Spark GB10" src="../media/hy41-v0260-speed-benchmarks.png" /></p>
+<h3 id="served-single-lane-and-multi-lane-decode">Served single-lane and multi-lane decode<a class="headerlink" href="#served-single-lane-and-multi-lane-decode" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>Workload</th>
+<th>Throughput (tok/s)</th>
+<th>Notes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Plain greedy decode (<code>B=1</code>, no drafter)</td>
+<td><code>24.8</code></td>
+<td>Baseline single-lane reference</td>
+</tr>
+<tr>
+<td>Code generation (<code>B=1</code>, greedy, drafted)</td>
+<td><code>51.5</code></td>
+<td><code>2.08x</code> over plain decode</td>
+</tr>
+<tr>
+<td>Realistic 3.7k technical summary (<code>B=1</code>, greedy)</td>
+<td><code>36.0</code> median (<code>39.7</code> warm)</td>
+<td><code>2.97 s</code> cold TTFT (<code>1,262 tok/s</code>), 3/3 byte-exact</td>
+</tr>
+<tr>
+<td>Thinking-on technical summary (<code>B=1</code>, <code>high</code>)</td>
+<td><code>38.2</code></td>
+<td>Clean <code>&lt;think:opensource&gt;</code> separation</td>
+</tr>
+<tr>
+<td>Multi-turn <code>&lt;think&gt;</code>-stripped follow-up (<code>T3</code>)</td>
+<td><code>58.2</code></td>
+<td><code>9.5x</code> TTFT speedup (<code>97.2 %</code> prefix reused)</td>
+</tr>
+<tr>
+<td>Parallel <code>argkey</code> tool calls (<code>B=1</code>)</td>
+<td><code>6.80 tok/round</code></td>
+<td>Clean multi-call schema extraction</td>
+</tr>
+<tr>
+<td>Concurrent <code>B=2</code> (256 tok/lane, 3-run median)</td>
+<td><code>51.4</code> E2E (<code>54.0</code> decode agg)</td>
+<td>CUDA-graphed joint verify + packed DFly2.1</td>
+</tr>
+<tr>
+<td>Concurrent <code>B=4</code> (256 tok/lane, 3-run median)</td>
+<td><code>65.0</code> E2E (<code>65.9</code> decode agg)</td>
+<td>CUDA-graphed joint verify + packed DFly2.1</td>
+</tr>
+<tr>
+<td>Concurrent <code>B=8</code> (256 tok/lane, 3-run median)</td>
+<td><code>93.7</code> E2E (<code>97.8</code> decode agg)</td>
+<td><code>102.3 tok/s</code> sustained runner steady over 345 rounds</td>
+</tr>
+<tr>
+<td>8-lane heterogeneous mixed waves</td>
+<td><code>79.8</code> &amp; <code>84.0</code> E2E</td>
+<td>Text, thinking, sampled, tools, vision OCR (<code>16/16</code> pass)</td>
+</tr>
+</tbody>
+</table>
+<p>CUDA-graphed embedded DFly2.1 (<code>Q=7</code>) draft latency stays 0-bit identical across packed batches. Solo runs take <code>5.41-5.51 ms</code> (<code>5.87 ms</code> packed <code>B=1</code>). Packed batches run in <code>6.02 ms</code> at <code>B=2</code> (<code>3.01 ms/lane</code>), <code>7.20 ms</code> at <code>B=4</code> (<code>1.80 ms/lane</code>), and <code>10.84 ms</code> at <code>B=8</code> (<code>1.35 ms/lane</code> across 56 drafted tokens).</p>
+<h3 id="long-context-prefill-and-cache-reuse">Long-context prefill and cache reuse<a class="headerlink" href="#long-context-prefill-and-cache-reuse" title="Permanent link">&para;</a></h3>
+<p><img alt="Hy4.1-flash cold prefill scaling to 128k, warm cache reuse, and unified memory budget" src="../media/hy41-v0260-long-context-memory.png" /></p>
+<table>
+<thead>
+<tr>
+<th>Context length</th>
+<th>Cold prefill rate</th>
+<th>Warm follow-up TTFT</th>
+<th>Speedup</th>
+<th>Needle-in-a-haystack</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>2.8k</code> tokens</td>
+<td><code>1,245 tok/s</code></td>
+<td>-</td>
+<td>-</td>
+<td>Exact</td>
+</tr>
+<tr>
+<td><code>16k</code> tokens</td>
+<td><code>1,342 tok/s</code></td>
+<td>-</td>
+<td>-</td>
+<td>Exact</td>
+</tr>
+<tr>
+<td><code>35.7k</code> tokens</td>
+<td><code>1,354 tok/s</code></td>
+<td><code>0.25 s</code></td>
+<td><code>105x</code></td>
+<td>Exact</td>
+</tr>
+<tr>
+<td><code>66k</code> tokens</td>
+<td><code>1,330 tok/s</code></td>
+<td><code>0.21 s</code></td>
+<td><code>238x</code></td>
+<td>Exact</td>
+</tr>
+<tr>
+<td><code>127.1k</code> tokens</td>
+<td><code>1,307 tok/s</code></td>
+<td><code>0.23 s</code></td>
+<td><code>416x</code></td>
+<td>Exact</td>
+</tr>
+</tbody>
+</table>
+<p>Cold prefill holds within <code>3.5 %</code> from <code>16k</code> through <code>127.1k</code> tokens. Every embedded needle returned verbatim.</p>
+<p>The 27-layer SigLIP2 vision tower (<code>0.48 GB</code> at 5-bit EXL3) runs in FP32 with TF32 off. Solo TTFT is <code>0.65-0.85 s</code> on <code>768x256</code> and <code>800x450</code> inputs (<code>2.62 s</code> on <code>1600x900</code>). Concurrent vision waves beside 7 active text lanes returned exact OCR and color-shape answers.</p>
+<p>With 8 lanes on the 262k paged KV pool, weights take <code>68.4 GiB</code> and load reaches <code>71.27 GiB</code> allocated (<code>71.87 GiB</code> reserved) in <code>57.6-73.3 s</code>. After 72 live stress requests up to <code>127.1k</code> (<code>5,497</code> rounds), allocation settled at <code>72.38 GiB</code> (<code>73.35 GiB</code> reserved, <code>75.54 GiB</code> peak) with <code>0.0 GiB</code> over-peak, <code>0.027 GB</code> unattributed, <code>6/6</code> NVMe session spills (<code>4.51 GB</code>, <code>0</code> failed), and <code>0</code> errors or stale rounds.</p>
+<p>Greedy requests matched <code>4/4</code> byte-exact across non-stream and streaming endpoints. Clean and abrupt mid-stream disconnects freed slots immediately with <code>0</code> leaks and <code>4/4</code> clean recovery.</p>
+<h3 id="canonical-staircut-target-step-timings-opspriceshy4-flashhy41-356dgx-sparkjson">Canonical StairCut target step timings (<code>ops/prices/hy4-flash/hy41-3.56.dgx-spark.json</code>)<a class="headerlink" href="#canonical-staircut-target-step-timings-opspriceshy4-flashhy41-356dgx-sparkjson" title="Permanent link">&para;</a></h3>
+<p>Measured median of 7 CUDA-graphed verify+commit passes (<code>step_ms = 5.61 ms</code>, DFly2.1 7-token draft <code>5.41-5.51 ms</code>):</p>
+<table>
+<thead>
+<tr>
+<th>Context bucket</th>
+<th>Plain (ms)</th>
+<th>Chain M=2</th>
+<th>Chain M=4</th>
+<th>Chain M=6</th>
+<th>Chain M=7</th>
+<th>Chain M=8</th>
+<th>DFly2.1 draft</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>0</code> (<code>1.5k</code>)</td>
+<td>38.18</td>
+<td>45.30</td>
+<td>58.31</td>
+<td>68.32</td>
+<td>73.99</td>
+<td>79.02</td>
+<td>5.41</td>
+</tr>
+<tr>
+<td><code>4096</code> (<code>3.6k</code>)</td>
+<td>38.89</td>
+<td>46.00</td>
+<td>57.46</td>
+<td>67.84</td>
+<td>73.68</td>
+<td>77.23</td>
+<td>5.51</td>
+</tr>
+<tr>
+<td><code>16384</code> (<code>12k</code>)</td>
+<td>39.18</td>
+<td>46.76</td>
+<td>57.73</td>
+<td>68.19</td>
+<td>72.94</td>
+<td>78.43</td>
+<td>5.45</td>
+</tr>
+<tr>
+<td><code>65536</code> (<code>40k</code>)</td>
+<td>39.02</td>
+<td>47.46</td>
+<td>59.06</td>
+<td>68.60</td>
+<td>71.79</td>
+<td>77.42</td>
+<td>5.48</td>
+</tr>
+</tbody>
+</table>
+<h2 id="running">Running<a class="headerlink" href="#running" title="Permanent link">&para;</a></h2>
+<p>Switch to <code>hy41-3.56</code> with <code>ops/use-profile.sh hy41-3.56</code>, or pick Hy4.1-flash in TandemApp's Setup Guide. The profile downloads <code>0xBakeer/TandemLLM-Hy4.1-flash-EXL3-3.5</code> into <code>~/models/hy41-flash-exl3-3.5</code> with no Hugging Face token and no separate drafter asset. It sets <code>--drafter mtp --k 12</code>, <code>QSE_PARALLEL=8</code>, <code>MAX_LEN=262144</code>, <code>QSE_KV_POOL=on</code>, <code>VISION=on</code>, <code>MEM_CEILING_GIB=79</code>, <code>MEM_PEAK_GIB=81</code>, and <code>QSE_RUNNER_PRICED_CUT=0</code>.</p>
+<p>Clients control reasoning through OpenAI-compatible <code>reasoning_effort</code>. Pass <code>"none"</code> to turn thinking off, or <code>"low"</code>, <code>"medium"</code>, <code>"high"</code>, <code>"xhigh"</code>, or <code>"max"</code> to enable it. Because Hy4.1-flash's <code>chat_template.jinja</code> defines <code>no_think</code> and <code>high</code>, the tokenizer maps <code>"xhigh"</code> and <code>"max"</code> to <code>"high"</code>.</p>
+<h2 id="license">License<a class="headerlink" href="#license" title="Permanent link">&para;</a></h2>
+<p>The weights carry the Tencent Hy License, Version 1.0 (<code>LICENSE</code> in the pack, including Section 10 for large Model-as-a-Service deployments). TandemEngine itself is AGPL-3.0 or commercial.</p>
+<h2 id="what-is-not-measured">What is not measured<a class="headerlink" href="#what-is-not-measured" title="Permanent link">&para;</a></h2>
+<ul>
+<li>Direct unquantized BF16-vs-pack KL divergence. The pack's held-out check reports 5-domain full and assistant-only perplexity plus ground-truth next-token top-1.</li>
+<li>Standard <code>tools/parallel_card.py</code> (<code>card-v1</code>) 3-run HTTP benchmark rows and full 69-scenario <code>tool-eval-bench</code> runs.</li>
+<li>Context lengths past <code>262,144</code> tokens. The checkpoint config lists <code>1,048,576</code>, while TandemEngine serves <code>262,144</code>.</li>
+<li><code>bench_structured</code> structured-output matrix (<code>card.json</code> keeps <code>structured: false</code>).</li>
+</ul>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8z"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+    
+      
+      <nav class="md-footer__inner md-grid" aria-label="Footer" >
+        
+          
+          <a href="../hy4-flash/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Hy4-flash">
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+            </div>
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Previous
+              </span>
+              <div class="md-ellipsis">
+                Hy4-flash
+              </div>
+            </div>
+          </a>
+        
+        
+          
+          <a href="../inkling-2-mini/" class="md-footer__link md-footer__link--next" aria-label="Next: Inkling-2-Mini">
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Next
+              </span>
+              <div class="md-ellipsis">
+                Inkling-2-Mini
+              </div>
+            </div>
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 11v2h12l-5.5 5.5 1.42 1.42L19.84 12l-7.92-7.92L10.5 5.5 16 11z"/></svg>
+            </div>
+          </a>
+        
+      </nav>
+    
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+    <div class="md-copyright__highlight">
+      The documentation is CC BY 4.0. The code has its own license.
+    </div>
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    <script id="__config" type="application/json">{"base": "..", "features": ["navigation.sections", "navigation.top", "navigation.footer", "search.highlight", "content.code.copy", "toc.follow"], "search": "../assets/javascripts/workers/search.6ce7567c.min.js", "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"default": "latest", "provider": "mike"}}</script>
+    
+    
+      <script src="../assets/javascripts/bundle.88dd0f4e.min.js"></script>
+      
+    
+  </body>
+</html>
