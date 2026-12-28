@@ -1282,9 +1282,9 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#status" class="md-nav__link">
+  <a href="#quality-reference-and-what-is-not-measured-yet" class="md-nav__link">
     <span class="md-ellipsis">
-      Status
+      Quality reference and what is not measured yet
     </span>
   </a>
   
@@ -1821,9 +1821,9 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#status" class="md-nav__link">
+  <a href="#quality-reference-and-what-is-not-measured-yet" class="md-nav__link">
     <span class="md-ellipsis">
-      Status
+      Quality reference and what is not measured yet
     </span>
   </a>
   
@@ -1851,107 +1851,101 @@
 <p><a href="https://huggingface.co/0xWhiteMage/Qwen4-35B-A3B-Kearuga-FITQ2-5.7bpw">0xWhiteMage/Qwen4-35B-A3B-Kearuga-FITQ2-5.7bpw</a>
 is a clean-base <code>Qwen4-35B-A3B</code> quantized with FITQ 2.0 at 5.70 bpw: 20 shards, 63.8 GiB on disk,
 24.82 GiB of text decoder weights (<code>gpu_vram_gib</code> 24.82) plus a 38.15 GiB exact-BF16 PLE n-gram
-table that is host-mapped, not copied to the GPU.</p>
-<p>This branch (<code>kearuga-fitq</code>) adds a native FITQ 1.0/2.0 loader to TandemEngine's <code>qwen4_moe</code> path.
-The FITQ path is selected by the model directory contents alone — a folder with <code>fitq_manifest.json</code>
-(and <code>model-*.safetensors</code>) or <code>model.fitq</code> dispatches to <code>engine/models/qwen4_moe/fitq_loader.py</code>
-(<code>names.load</code>, <code>engine/models/qwen4_moe/names.py</code>).</p>
+table that stays host-mapped rather than copied to the GPU.</p>
+<p>TandemEngine's <code>qwen4_moe</code> loader selects the native FITQ 1.0/2.0 path from the model directory
+contents: a folder containing <code>fitq_manifest.json</code> (and <code>model-*.safetensors</code>) or <code>model.fitq</code>
+dispatches to <code>engine/models/qwen4_moe/fitq_loader.py</code> via <code>names.load</code>
+(<code>engine/models/qwen4_moe/names.py</code>).</p>
 <h2 id="fetch-the-pack">Fetch the pack<a class="headerlink" href="#fetch-the-pack" title="Permanent link">&para;</a></h2>
 <div class="highlight"><pre><span></span><code>hf<span class="w"> </span>download<span class="w"> </span>0xWhiteMage/Qwen4-35B-A3B-Kearuga-FITQ2-5.7bpw<span class="w"> </span><span class="se">\</span>
 <span class="w">  </span>--local-dir<span class="w"> </span>./Qwen4-35B-A3B-Kearuga-FITQ2-5.7bpw
 </code></pre></div>
 <p>The folder carries <code>fitq_manifest.json</code>, <code>model-00001..00020-of-00020.safetensors</code>,
-<code>model.safetensors.index.json</code>, <code>config.json</code> and the tokenizer files
+<code>model.safetensors.index.json</code>, <code>config.json</code>, and the tokenizer files
 (<code>tokenization_qwen4.py</code>, <code>tiktoken.model</code>, <code>tokenizer_config.json</code>).</p>
 <h2 id="serve-direct-process">Serve (direct process)<a class="headerlink" href="#serve-direct-process" title="Permanent link">&para;</a></h2>
-<div class="highlight"><pre><span></span><code><span class="nb">export</span><span class="w"> </span><span class="nv">TANDEM_ENGINE_QWEN4_PLE_MODE</span><span class="o">=</span>warm<span class="w">      </span><span class="c1"># PLE table mmap (auto is coerced to warm)</span>
+<div class="highlight"><pre><span></span><code><span class="nb">export</span><span class="w"> </span><span class="nv">TANDEM_ENGINE_QWEN4_PLE_MODE</span><span class="o">=</span>warm<span class="w">      </span><span class="c1"># PLE table mmap (auto maps to warm)</span>
 <span class="nb">export</span><span class="w"> </span><span class="nv">TANDEM_ENGINE_QWEN4_EXPERTS_FMT</span><span class="o">=</span>auto<span class="w">   </span><span class="c1"># auto -&gt; mxfp8 expert banks</span>
 <span class="nb">export</span><span class="w"> </span><span class="nv">TANDEM_ENGINE_QWEN4_HC_INT8</span><span class="o">=</span><span class="m">0</span>
+<span class="nb">export</span><span class="w"> </span><span class="nv">TANDEM_ENGINE_QWEN4_MTP_DEPTH</span><span class="o">=</span><span class="m">1</span><span class="w">        </span><span class="c1"># use embedded MTP layer-0 head</span>
 
 python<span class="w"> </span>-u<span class="w"> </span>server/app.py<span class="w"> </span><span class="se">\</span>
 <span class="w">  </span>--model<span class="w"> </span>./Qwen4-35B-A3B-Kearuga-FITQ2-5.7bpw<span class="w"> </span><span class="se">\</span>
 <span class="w">  </span>--drafter<span class="w"> </span>mtp<span class="w"> </span><span class="se">\</span>
-<span class="w">  </span>--vision<span class="w"> </span>off<span class="w"> </span><span class="se">\</span>
 <span class="w">  </span>--host<span class="w"> </span><span class="m">127</span>.0.0.1<span class="w"> </span>--port<span class="w"> </span><span class="m">8000</span><span class="w"> </span><span class="se">\</span>
 <span class="w">  </span>--max-len<span class="w"> </span><span class="m">32768</span><span class="w"> </span>--default-max-tokens<span class="w"> </span><span class="m">4096</span>
 </code></pre></div>
 <p>Notes:</p>
 <ul>
-<li><strong>Experts.</strong> The FITQ loader decodes the routed-expert matrices from FITQ codes and re-packs them
-  on device into MXFP8 banks (<code>QWEN4_EXPERTS_FMT=auto</code> forces <code>mxfp8</code>). BF16 experts are ~64 GiB and
-  do not fit the serving profile.</li>
-<li><strong>PLE table.</strong> For <code>exact</code> records in a FITQ 2.0 pack the loader builds a
-  <code>ShardedSafetensorsNGramTable</code> over the same shard files; <code>warm</code> mode mmaps them read-only, so the
-  38.15 GiB table stays host-resident (page cache), not on the GPU. If a profile sets
-  <code>QSE_PAGE_CACHE_DROP</code> for the weights dir, expect first-use page faults on the table.</li>
-<li><strong>MTP.</strong> The loader decodes the pack's MTP layer-0 (<code>fitq_loader.py</code> → <code>load_fitq</code> MTP block). With
+<li><strong>Experts:</strong> The FITQ loader decodes routed-expert matrices from FITQ codes and re-packs them
+  on device into MXFP8 banks (<code>QWEN4_EXPERTS_FMT=auto</code> selects <code>mxfp8</code>). BF16 experts are ~64 GiB
+  and do not fit the default serving profile.</li>
+<li><strong>PLE table and CUDA graphs:</strong> For <code>exact</code> records in a FITQ 2.0 pack the loader builds a
+  <code>ShardedSafetensorsNGramTable</code> over the shard files (<code>warm</code> mmaps them read-only in host page
+  cache; <code>cold</code> uses <code>pread</code> plus CLOCK cache). Because host-mapped PLE lookups sync to the host,
+  <code>qwen4_moe</code> automatically disables CUDA graphs when a FITQ 2.0 manifest has host-mapped <code>exact</code>
+  PLE shards. <code>packedrow</code> PLE tables are not supported. If a profile sets <code>QSE_PAGE_CACHE_DROP</code>
+  for the weights directory, expect first-use page faults on the table.</li>
+<li><strong>MTP:</strong> The loader decodes MTP layer-0 (<code>fitq_loader.py</code>, <code>load_fitq</code>). With
   <code>TANDEM_ENGINE_QWEN4_DFLASH2_CKPT</code> empty and <code>TANDEM_ENGINE_QWEN4_MTP_DEPTH=1</code>, <code>--drafter mtp</code>
-  uses that MTP head; otherwise it degrades to the lookup drafter.</li>
-<li><strong>Vision.</strong> Use <code>--vision off</code>. The FITQ loader skips <code>model.visual.*</code> records
-  (<code>has_vision=False</code>), while <code>config.json</code> still carries a <code>vision_config</code>; enabling vision would
-  scan the shards for a vision tower that is not served here.</li>
-<li><strong>No FITQ-specific env flags</strong> are needed. Engine knobs use the <code>TANDEM_ENGINE_</code> prefix
-  (<code>TANDEM_ENGINE_QWEN4_*</code>); <code>QWEN4_FITQ_TRACE=1</code> is the one raw-<code>os.environ</code> diagnostic.</li>
+  uses that MTP head; otherwise it falls back to the lookup drafter.</li>
+<li><strong>Vision:</strong> FITQ packs are served text-only (<code>has_vision=False</code>). <code>qwen4_moe</code>'s vision hook
+  returns a no-op tower on FITQ folders even when <code>config.json</code> retains <code>vision_config</code>, so
+  startup succeeds without <code>--vision off</code>.</li>
+<li><strong>Environment knobs:</strong> Engine knobs use the <code>TANDEM_ENGINE_</code> prefix (<code>TANDEM_ENGINE_QWEN4_*</code>);
+  <code>QWEN4_FITQ_TRACE=1</code> is a diagnostic <code>os.environ</code> flag that logs per-layer decode timing.</li>
 </ul>
 <h3 id="serving-through-opsstartsh-profile">Serving through <code>ops/start.sh</code> (profile)<a class="headerlink" href="#serving-through-opsstartsh-profile" title="Permanent link">&para;</a></h3>
-<p><code>ops/use-profile.sh</code>'s <code>weights_ok</code> checks <code>model.safetensors.index.json</code> / <code>model.safetensors</code>, so a
-FITQ 2.0 folder needs the profile to list its files via <code>QSE_WEIGHTS_FILES</code>. A minimal profile
-(<code>ops/profiles/qwen4-fitq2-5.7.env</code>):</p>
+<p>Because FITQ 2.0 packs ship <code>model.safetensors.index.json</code>, <code>ops/use-profile.sh</code>'s <code>weights_ok</code>
+verifies all 20 shard files automatically when <code>QSE_WEIGHTS_FILES</code> is empty and
+<code>QSE_WEIGHTS_ALSO="fitq_manifest.json"</code> is set after sourcing <code>_qwen4.env</code>. Place profile
+overrides after <code>. "${REPO}/ops/profiles/_qwen4.env"</code> so <code>_qwen4.env</code> does not reset
+<code>QSE_WEIGHTS_ALSO</code>, <code>TANDEM_ENGINE_QWEN4_DFLASH2_CKPT</code>, or <code>QSE_ASSETS</code>:</p>
 <div class="highlight"><pre><span></span><code><span class="nv">QSE_WEIGHTS</span><span class="o">=</span>qwen4-35b-a3b-fitq2-5.7bpw
 <span class="nv">QSE_WEIGHTS_HF</span><span class="o">=</span>0xWhiteMage/Qwen4-35B-A3B-Kearuga-FITQ2-5.7bpw
 <span class="nv">QSE_WEIGHTS_DIR</span><span class="o">=</span>/path/to/Qwen4-35B-A3B-Kearuga-FITQ2-5.7bpw
-<span class="nv">QSE_WEIGHTS_GB</span><span class="o">=</span><span class="m">24</span>.82
-<span class="nv">QSE_WEIGHTS_FILES</span><span class="o">=</span><span class="s2">"fitq_manifest.json config.json tokenizer_config.json tiktoken.model"</span>
-<span class="nv">QSE_MEM_NEED_GIB</span><span class="o">=</span>&lt;weights<span class="w"> </span>+<span class="w"> </span>PLE<span class="w"> </span>table<span class="w"> </span>+<span class="w"> </span>KV&gt;
-<span class="nv">MEM_CEILING_GIB</span><span class="o">=</span>&lt;...&gt;
-<span class="nv">MEM_PEAK_GIB</span><span class="o">=</span>&lt;...&gt;
-<span class="nv">TANDEM_ENGINE_QWEN4_EXPERTS_FMT</span><span class="o">=</span>auto
-<span class="nv">TANDEM_ENGINE_QWEN4_PLE_MODE</span><span class="o">=</span>auto
-<span class="nv">TANDEM_ENGINE_QWEN4_HC_INT8</span><span class="o">=</span><span class="m">0</span>
-<span class="nv">TANDEM_ENGINE_QWEN4_MTP_DEPTH</span><span class="o">=</span><span class="m">0</span>
-<span class="nv">TANDEM_ENGINE_QWEN4_DFLASH2_CKPT</span><span class="o">=</span>
+<span class="nv">QSE_WEIGHTS_GB</span><span class="o">=</span><span class="m">63</span>.8
+<span class="nv">QSE_MEM_NEED_GIB</span><span class="o">=</span><span class="m">90</span>
+<span class="nv">MEM_CEILING_GIB</span><span class="o">=</span><span class="m">112</span>
+<span class="nv">MEM_PEAK_GIB</span><span class="o">=</span><span class="m">108</span>
 .<span class="w"> </span><span class="s2">"</span><span class="si">${</span><span class="nv">REPO</span><span class="si">}</span><span class="s2">/ops/profiles/_qwen4.env"</span>
+<span class="nv">QSE_WEIGHTS_ALSO</span><span class="o">=</span><span class="s2">"fitq_manifest.json"</span>
+<span class="nv">QSE_ASSETS</span><span class="o">=</span><span class="s2">""</span>
+<span class="nv">TANDEM_ENGINE_QWEN4_EXPERTS_FMT</span><span class="o">=</span>auto
+<span class="nv">TANDEM_ENGINE_QWEN4_PLE_MODE</span><span class="o">=</span>warm
+<span class="nv">TANDEM_ENGINE_QWEN4_HC_INT8</span><span class="o">=</span><span class="m">0</span>
+<span class="nv">TANDEM_ENGINE_QWEN4_MTP_DEPTH</span><span class="o">=</span><span class="m">1</span>
+<span class="nv">TANDEM_ENGINE_QWEN4_DFLASH2_CKPT</span><span class="o">=</span>
 <span class="nv">QSE_ENGINE_FLAGS</span><span class="o">=</span><span class="s2">"--model </span><span class="si">${</span><span class="nv">QSE_WEIGHTS_DIR</span><span class="si">}</span><span class="s2"> --drafter mtp --vision off"</span>
 <span class="nv">VISION</span><span class="o">=</span>off
 <span class="nv">QSE_PACK_VISION</span><span class="o">=</span>off
 </code></pre></div>
-<p>Then <code>QSE_PROFILE_OVERRIDE=qwen4-fitq2-5.7 bash ops/start.sh</code>. On a fresh FITQ start the load
-(decode + MXFP8 repack) can exceed <code>start.sh</code>'s 600 s <code>/health</code> wait; the direct <code>server/app.py</code>
-launch above has no such timeout.</p>
+<p>Run <code>QSE_PROFILE_OVERRIDE=qwen4-fitq2-5.7 bash ops/start.sh</code>. On a cold FITQ start the decode plus
+MXFP8 expert repack can approach <code>start.sh</code>'s 600 s <code>/health</code> timeout; direct <code>server/app.py</code>
+launch has no startup timeout.</p>
 <h2 id="tests">Tests<a class="headerlink" href="#tests" title="Permanent link">&para;</a></h2>
-<div class="highlight"><pre><span></span><code>python<span class="w"> </span>-m<span class="w"> </span>pytest<span class="w"> </span>-q<span class="w"> </span>tests/test_qwen4_fitq_decode.py<span class="w"> </span>tests/test_qwen4_fitq2_decode.py
+<div class="highlight"><pre><span></span><code>python<span class="w"> </span>tests/test_qwen4_fitq_decode.py
+python<span class="w"> </span>tests/test_qwen4_fitq2_decode.py
 </code></pre></div>
 <ul>
-<li><code>tests/test_qwen4_fitq_decode.py</code> — FITQ 1.0 golden vectors, FWHT/unrotate round-trip,
+<li><code>tests/test_qwen4_fitq_decode.py</code>: FITQ 1.0 golden vectors, FWHT/unrotate round-trip,
   <code>FitqInt8RowTable</code> decode.</li>
-<li><code>tests/test_qwen4_fitq2_decode.py</code> — FITQ 2.0 conformance vectors (<code>tests/fixtures/fitq2_vectors/</code>),
+<li><code>tests/test_qwen4_fitq2_decode.py</code>: FITQ 2.0 conformance vectors (<code>tests/fixtures/fitq2_vectors/</code>),
   exact-bit checks for signs/exact/packed/plain8/int8row, sharded-vs-single equality, exact BF16 PLE
-  → <code>ShardedSafetensorsNGramTable.fetch</code>, MTP key parsing.</li>
+  via <code>ShardedSafetensorsNGramTable</code>, MTP key parsing, reader security/boot guards, and end-to-end
+  <code>names.load()</code> + <code>describe()</code> CPU forward parity.</li>
 </ul>
-<h2 id="status">Status<a class="headerlink" href="#status" title="Permanent link">&para;</a></h2>
+<h2 id="quality-reference-and-what-is-not-measured-yet">Quality reference and what is not measured yet<a class="headerlink" href="#quality-reference-and-what-is-not-measured-yet" title="Permanent link">&para;</a></h2>
 <ul>
-<li>Branch adds <code>engine/models/qwen4_moe/fitq_loader.py</code> (FITQ 1.0 + 2.0 reader/decoder), the <code>names.py</code>
-  dispatch, and golden-vector tests. <code>tests/test_qwen4_fitq_decode.py</code> and
-  <code>tests/test_qwen4_fitq2_decode.py</code> pass (CPU).</li>
-<li>Quality reference (official QuantMark <code>fast_core</code>, HF <code>3040b071</code>): top-1 <strong>93.887%</strong>, <code>macro_all_kl</code>
-  <strong>0.017444</strong> (top-20 lower bound), fidelity <strong>98.27%</strong>, effective bpw <strong>6.084</strong> (submission PR
-  <code>kindlingai/quantmark#49</code>).</li>
-<li>Serving levers to test on GB10 (121 GiB unified):</li>
-<li><code>TANDEM_ENGINE_QWEN4_PLE_MODE=warm</code> mmaps the 38.15 GiB exact-BF16 PLE table read-only without
-    GPU copy.</li>
-<li>Experts re-pack to MXFP8 (~38 GiB experts + 38.15 GiB PLE + ~3 GiB dense ≈ 79 GiB total, fitting
-    121 GiB GB10); note this characterizes MXFP8-repacked speed rather than native <code>fq5</code>/<code>fq6</code> VRAM.</li>
-<li><code>--drafter mtp</code> uses the MTP layer-0 loader wired in this branch (<code>TANDEM_ENGINE_QWEN4_MTP_DEPTH=1</code>,
-    empty <code>TANDEM_ENGINE_QWEN4_DFLASH2_CKPT</code>).</li>
-<li><code>--drafter dflash2</code> with a separate HF/safetensors DFlash2 checkpoint (<code>TANDEM_ENGINE_QWEN4_DFLASH2_CKPT</code>)
-    is supported by Tandem's stock drafter path.</li>
-<li><code>TANDEM_ENGINE_QWEN4_HC_INT8=0</code> keeps exact BF16 hyper-connection weights.</li>
-<li>Verification run on this branch: all 6 unit tests in <code>tests/test_qwen4_fitq_decode.py</code> and
-  <code>tests/test_qwen4_fitq2_decode.py</code> pass on CPU (<code>torch 2.11.0+cpu</code>, Python 3.14).</li>
-<li>Full-model serving speed for this 5.70 bpw FITQ 2.0 pack has not been measured yet on TandemEngine;
-  no throughput numbers are claimed for it. (For historical context only, a different FITQ 1.0 pack on
-  an earlier TandemEngine build loaded cold in 578.6 s on GB10 due to BF16→MXFP8 expert repacking.)</li>
-<li>Upstream: <code>TandemLLM/TandemEngine</code>; public fork: <code>0xWhiteMage/TandemLLM-kearuga</code>.</li>
+<li><strong>QuantMark quality reference (raw FITQ 2.0 checkpoint, HF <code>3040b071</code>):</strong> <code>fast_core</code> top-1
+  <strong>93.887%</strong>, <code>macro_all_kl</code> <strong>0.017444</strong> (top-20 lower bound), fidelity <strong>98.27%</strong>, effective
+  bpw <strong>6.084</strong> (<code>kindlingai/quantmark#49</code>). Note that TandemEngine currently re-packs routed
+  experts to block-32 MXFP8 on load (~38 GiB experts + 38.15 GiB host-mapped PLE + ~3 GiB dense,
+  ~79 GiB total on 121 GiB GB10); post-repack quality delta vs raw FITQ 2.0 has not been measured
+  yet.</li>
+<li><strong>DGX Spark GPU serving throughput:</strong> Full-model prefill, decode, and MTP acceptance benchmarks
+  for the 5.70 bpw FITQ 2.0 pack have not been measured on TandemEngine yet. No throughput numbers
+  are claimed.</li>
 </ul>
 
 
