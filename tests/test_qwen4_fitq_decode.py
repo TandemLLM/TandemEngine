@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import json
 import math
+import sys
 from pathlib import Path
 
 import torch
+
+_ROOT = str(Path(__file__).resolve().parent.parent)
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
 
 from engine.models.qwen4_moe import fitq_loader as F
 
@@ -65,3 +70,8 @@ def test_int8row_table_decodes_codes_and_scales():
         for j, row in enumerate(ids):
             want[r, j * 6:(j + 1) * 6] = (codes[row].float() - 128.0) * scales[row].float()
     assert torch.allclose(out, want)
+
+
+if __name__ == "__main__":
+    import scriptmode
+    scriptmode.run(globals())

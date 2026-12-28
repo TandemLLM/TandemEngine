@@ -195,9 +195,7 @@ def serve(a, ctx, family: Family) -> dict:
     drafters = None
     if drafter is not None:
         drafters = " + ".join(list(srv.heads) + ["lookup"]) if srv.heads else "lookup (no draft head)"
-    loaded_fmt = info["load"].get("notes") if isinstance(info.get("load"), dict) else None
-    winfo = {**family.weights_info, **({"format": loaded_fmt} if loaded_fmt else {}),
-             "weights": a.model, "load_s": load_s, "self_check": info["self_check"],
+    winfo = {**family.weights_info, "weights": a.model, "load_s": load_s, "self_check": info["self_check"],
              "drafters": drafters}
     return {"engine": srv, "tok": tok, "drafter": drafter, "path": a.model, "device": info["device"], "cfg": None,
             "w": None, "describe": describe,

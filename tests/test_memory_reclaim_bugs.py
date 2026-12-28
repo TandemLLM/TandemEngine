@@ -436,6 +436,7 @@ def test_bug2_image_cache_registered_thread_safe_and_accounted():
         assert torch.all(mm._emb[0] == 7.0) and torch.all(mm.embeds(0) == 7.0)
 
         # 3. memsplit.split accounts image_embeds and sums side slots' resident_prefix; _par_budgets_left too
+        ic.clear()
         ic.set_limits(20 * MIB)
         ic.put(b"acct-1", torch.zeros((256, 1024), dtype=torch.float32))  # 1 MiB
         seng = fresh(seed=9)

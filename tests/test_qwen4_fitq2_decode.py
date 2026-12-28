@@ -6,10 +6,15 @@ import base64
 import hashlib
 import json
 import math
+import sys
 from pathlib import Path
 
 import numpy as np
 import torch
+
+_ROOT = str(Path(__file__).resolve().parent.parent)
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
 
 from engine.models.qwen4_moe import fitq_loader as F
 
@@ -140,3 +145,8 @@ def test_fitq2_exact_bf16_ple_table_and_mtp_expert_parsing(tmp_path):
     assert F._expert_part_for_prefix("mtp.layers.0.mlp.experts.17.gate_up", "mtp.layers.0.mlp.experts.") == (17, "gate_up")
     assert F._expert_part_for_prefix("mtp.layers.0.mlp.experts.3.down.weight", "mtp.layers.0.mlp.experts.") == (3, "down")
     assert F._expert_part_for_prefix("mtp.fc_hidden.weight", "mtp.layers.0.mlp.experts.") is None
+
+
+if __name__ == "__main__":
+    import scriptmode
+    scriptmode.run(globals())

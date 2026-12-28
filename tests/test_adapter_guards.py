@@ -330,21 +330,24 @@ GOLDEN_FP4 = {
     # pools reset on joint drop + capture-guarded M<=64 decode workspaces (no bit change);
     # shares=(...) added in qwen4_moe/arch.py for loop4hc_qwen4_moe reuse (metadata only, zero arithmetic change).
     # shared methods/ops/passes/serving additions (0-bit verified: 11/11 P1 equal);
-    # ENG-685: move Triton hc_mix_up_chunk out of describe.py into kernels.py (zero arithmetic change)
-    "qwen4_moe": "ef8d75616d10d0204ece9e62724d4cc0ca4a9ec7f48896e8256d555f473f3e31",
+    # ENG-685: move Triton hc_mix_up_chunk out of describe.py into kernels.py (zero arithmetic change);
+    # PR #195: FITQ 1.0/2.0 loader dispatch (names.py, fitq_loader.py, arch.py, describe.py; CPU-tested, GPU pending)
+    "qwen4_moe": "f9650b78e5f69fea2358285fc92948189d8118ed19bf9e3d9c97981a61cf1108",
     # Loop4-HC v3.0/v3.1: Zero-LoRA unquantized Depth-AttnRes recurrent-depth sidecar over frozen Qwen4-35B-A3B-NVFP4
     # (72 virtual layers at T=3 / 56 at T=2: L0..11 Prelude, Tx L12..27 Core with isolated QSA KV & GDN states, L28..39
     # Coda; row-invariant pure-FP32 Triton bridge kernels for M<=32 decode/verify + BF16-TC chunked prefill + CUDAGraph
     # safety; v3.1 optional un-RMS-matched delta & per-token FP32 bailout gate, v3.0 76-tensor sidecar bit-identical).
-    # shared methods/ops/passes/serving additions (0-bit verified: 11/11 P1 equal); ENG-685 qwen4_moe kernels move
-    "loop4hc_qwen4_moe": "54fb8a01a81fb029913e10888d2121b2c910f37e274a67380a3002d080a7b93b",
+    # shared methods/ops/passes/serving additions (0-bit verified: 11/11 P1 equal); ENG-685 qwen4_moe kernels move;
+    # PR #195: inherits qwen4_moe FITQ loader dispatch via shares
+    "loop4hc_qwen4_moe": "fa9ceb66fa531629143a0c1e70bbab484a62c65ddf0d5f1e8fa58571e0fad679",
     # HC-Cascade v4.0: 40 physical layers (1.00x KV/GDN) over frozen Qwen4-35B-A3B-NVFP4 with unquantized FP32
     # FourStreamHCRouterRefine (L12..39) + StatelessTwoHopMoECascade (L12..27, orthogonal HC lanes 2,3), dual-plan
     # phase-gated execution, per-row staged phase_mask, native DFlash2 block-8 speculation, row-invariant kernels,
     # capture-unique _MonotonicMultiEntPool slots sized past max_graphs (zero cross-cls pointer aliasing), and
     # standalone QWEN38_HCCASCADE_ADAPTER_PATH detection over unmodified Qwen4-MoE base checkpoints.
-    # shared methods/ops/passes/serving additions (0-bit verified: 11/11 P1 equal); ENG-685 qwen4_moe kernels move
-    "hc_cascade_qwen4_moe": "7094f00e8e25a91435b6cf024d6601889056fe3ee0bae5e558245eba3a75e633",
+    # shared methods/ops/passes/serving additions (0-bit verified: 11/11 P1 equal); ENG-685 qwen4_moe kernels move;
+    # PR #195: inherits qwen4_moe FITQ loader dispatch via shares
+    "hc_cascade_qwen4_moe": "2b635c5667931f7b8a2b60c0f62ab1aa12f8eb712628e06dc37c54155fe98eea",
     # PaddleOCR-VL-1.8 (PaddlePaddle/PaddleOCR-VL-1.8): 0.9B VLM declarative description over shared ops/passes/serving
     # (18L ERNIE-4.5-0.3B 16Q/2KV GQA D=128 no QK-norm, dense SwiGLU H=1024/I=3072, 3D contiguous NeoX M-RoPE [16,24,24],
     # 27L SigLIP/NaViT FP32 ViT + mlp_AR 2x2 projector, SM121a BF16 MMA rows + k_rope_prep GQA, JointServing 8 lanes).
