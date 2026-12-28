@@ -2685,7 +2685,34 @@ def _head_hook(srv):
     return None, NoHead()
 
 
+def _is_fitq_dir(path: str) -> bool:
+    return os.path.isdir(path) and (
+        os.path.isfile(os.path.join(path, "fitq_manifest.json"))
+        or os.path.isfile(os.path.join(path, "model.fitq"))
+    )
+
+
+def _fitq_has_host_ple(path: str) -> bool:
+    man = os.path.join(path, "fitq_manifest.json")
+    if not os.path.isfile(man):
+        return False
+    try:
+        with open(man, "rb") as f:
+            hdr = json.loads(f.read().decode("utf-8"))
+    except (OSError, ValueError):
+        return False
+    tensors = hdr.get("tensors") if isinstance(hdr, dict) else None
+    if not isinstance(tensors, dict):
+        return False
+    return any(
+        ".ple_embedding.ngram_embedding.shard_" in name and isinstance(rec, dict) and rec.get("kind") == "exact"
+        for name, rec in tensors.items()
+    )
+
+
 def _vision_hook(path: str, cfg: Qwen4MoeConfig, device):
+    if _is_fitq_dir(path):
+        return (lambda _: None), (lambda _: None)
     from engine.vision import VisionTower, load_vision_config
 
     def _tower_of(vcfg):
@@ -2940,10 +2967,25 @@ def _qwen4_precapture(srv, drafter) -> None:
 
 
 def serve(a, ctx):
-    out = build.serve(a, ctx, FAMILY)
+    from dataclasses import replace as _dc_replace
+
+    host_ple_hint = _fitq_has_host_ple(a.model)
+    fam = _dc_replace(FAMILY, graphs=lambda: False) if host_ple_hint else FAMILY
+    out = build.serve(a, ctx, fam)
     eng = out.get("engine")
     rt = getattr(eng, "fn", None)
     loaded = getattr(eng, "loaded", None)
+    if loaded is not None and _is_fitq_dir(a.model) and getattr(loaded, "notes", None):
+        wi = out.get("serving", {}).get("weights_info")
+        if isinstance(wi, dict):
+            wi["format"] = loaded.notes
+    host_ple = host_ple_hint or (
+        loaded is not None and any(
+            not getattr(t, "device_resident", False) for t in getattr(loaded, "ple_tables", {}).values()
+        )
+    )
+    if host_ple and eng is not None:
+        eng.gc = None
     dr = out.get("drafter")
     if dr is not None and getattr(dr, "head", None) is not None and getattr(dr, "cut", None) is not None:
         dr.head._cut_ref = dr.cut
@@ -2963,7 +3005,7 @@ def serve(a, ctx):
         fc = _make_qwen4_fast_commit(rt)
         if fc is not None:
             rt._fast_commit_fn = fc
-    if rt is not None and rt.device.type == "cuda" and FAMILY.graphs():
+    if rt is not None and rt.device.type == "cuda" and not host_ple and fam.graphs():
         from engine.methods.passes.graphs import GraphCache
         from engine.models.graph_set import GraphSet
         rt._joint_graphs = True

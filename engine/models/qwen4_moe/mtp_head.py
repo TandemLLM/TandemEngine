@@ -246,8 +246,17 @@ class Qwen4MTPHead:
             else:
                 routed = self._moe_cpu(x, ids_i, wts)
         elif x.is_cuda and isinstance(bank, MXFP8MoEBank):
-            from tools.k_mxfp8_moe import mxfp8_moe_sm121_decode
-            routed = mxfp8_moe_sm121_decode(x.contiguous(), bank, ids_i, wts)
+            from tools.k_nvfp4_moe import _decode_ws
+            from tools.k_sm121_mma import is_sm12x_cuda, mxfp8_moe_sm121_decode
+            if is_sm12x_cuda(x.device):
+                i_ex = int(bank.w13.shape[1]) // 2
+                ws = _decode_ws(x.device, bank.E, x.shape[0] * int(ids_i.shape[1]), i_ex, x.shape[1])
+                routed = mxfp8_moe_sm121_decode(
+                    x.contiguous(), ids_i, wts, bank, ws[0], ws[1], ws[2], ws[3], ws[4],
+                    gate_cap=0.0, up_cap=0.0,
+                )
+            else:
+                routed = self._moe_cpu(x, ids_i, wts)
         else:
             routed = self._moe_cpu(x, ids_i, wts)
 

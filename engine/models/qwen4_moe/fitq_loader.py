@@ -251,10 +251,17 @@ class Fitq2Pack:
         self._mms: list[mmap.mmap] = []
         self._locs: dict[tuple[int, str], tuple[int, int]] = {}
         self._sign_cache: dict[str, np.ndarray] = {}
+        root_real = os.path.realpath(path)
         try:
             for si, sh in enumerate(shards):
-                fn = os.path.join(path, str(sh["file"]))
-                fd = os.open(fn, os.O_RDONLY)
+                rel = str(sh["file"])
+                if not rel or os.path.isabs(rel) or ".." in rel.replace("\\", "/").split("/"):
+                    raise FitqFormatError(f"{man}: meta.shards[{si}].file {rel!r} escapes model folder")
+                fn = os.path.join(path, rel)
+                fn_real = os.path.realpath(fn)
+                if os.path.commonpath([root_real, fn_real]) != root_real or fn_real == root_real:
+                    raise FitqFormatError(f"{man}: meta.shards[{si}].file {rel!r} escapes model folder")
+                fd = os.open(fn_real, os.O_RDONLY)
                 self._fds.append(fd)
                 mm = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)
                 self._mms.append(mm)
@@ -791,7 +798,7 @@ def _load_ple_table(pack: FitqPack | Fitq2Pack, layer: int, device):
             ple_mode = (_S.get("QWEN4_PLE_MODE", "warm") or "warm").strip().lower()
             eff_mode = ple_mode if ple_mode in ("warm", "cold") else "warm"
             return ShardedSafetensorsNGramTable(st_shards, weight_scale=None, mode=eff_mode)
-        parts = [decode_exact(pack, n, "cpu") for n in ordered]
+        parts = [decode_exact(pack, n, device) for n in ordered]
         return InMemoryNGramTable(torch.cat(parts, dim=0))
     if kind != "int8row":
         raise FitqFormatError(f"layer {layer}: unsupported PLE table shard kind {kind!r}")

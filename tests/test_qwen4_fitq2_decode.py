@@ -147,6 +147,70 @@ def test_fitq2_exact_bf16_ple_table_and_mtp_expert_parsing(tmp_path):
     assert F._expert_part_for_prefix("mtp.fc_hidden.weight", "mtp.layers.0.mlp.experts.") is None
 
 
+def test_pr195_review_guards():
+    import tempfile
+    from safetensors.torch import save_file
+    from engine.models.qwen4_moe import describe as D
+    from engine.models.qwen4_moe import mtp_head as M
+    import inspect
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp_path = Path(td)
+        # 1. Shard path traversal / absolute path / escaping symlink must be refused.
+        outside = tmp_path.parent / f"{tmp_path.name}_escape.safetensors"
+        save_file({"x": torch.zeros(2, dtype=torch.bfloat16)}, str(outside))
+        try:
+            for bad in ("../" + outside.name, str(outside)):
+                man = {
+                    "format": "FITQ",
+                    "version": 2,
+                    "tile_order": "input_major",
+                    "meta": {"shards": [{"file": bad}]},
+                    "tensors": {"x": {"kind": "exact", "dtype": "BF16", "shape": [2], "shard": 0, "parts": {"data": "x"}}},
+                }
+                (tmp_path / "fitq_manifest.json").write_text(json.dumps(man), encoding="utf-8")
+                try:
+                    F.Fitq2Pack(str(tmp_path))
+                except F.FitqFormatError as e:
+                    assert "escapes model folder" in str(e), str(e)
+                else:
+                    raise AssertionError(f"expected refusal for {bad!r}")
+
+            # 2. _vision_hook returns no-ops on FITQ folders without touching vision_config.
+            man = {
+                "format": "FITQ",
+                "version": 2,
+                "tile_order": "input_major",
+                "meta": {"shards": [{"file": "model.safetensors"}]},
+                "tensors": {
+                    "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight": {
+                        "kind": "exact", "dtype": "BF16", "shape": [2, 4], "shard": 0, "parts": {"data": "p"},
+                    },
+                },
+            }
+            (tmp_path / "fitq_manifest.json").write_text(json.dumps(man), encoding="utf-8")
+            tower_of, config_of = D._vision_hook(str(tmp_path), None, "cpu")
+            assert tower_of(object()) is None and config_of(str(tmp_path)) is None
+
+            # 3. Host-mapped exact PLE manifest disables CUDA graphs before self_check.
+            assert D._fitq_has_host_ple(str(tmp_path)) is True
+            man["tensors"]["model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"]["kind"] = "int8row"
+            (tmp_path / "fitq_manifest.json").write_text(json.dumps(man), encoding="utf-8")
+            assert D._fitq_has_host_ple(str(tmp_path)) is False
+        finally:
+            if outside.exists():
+                outside.unlink()
+
+    # 4. MTP MXFP8 branch uses tools.k_sm121_mma.mxfp8_moe_sm121_decode (never nonexistent tools.k_mxfp8_moe).
+    src = inspect.getsource(M.Qwen4MTPHead._moe_step)
+    assert "k_mxfp8_moe" not in src
+    assert "tools.k_sm121_mma" in src and "mxfp8_moe_sm121_decode" in src
+    # 5. FITQ 1.0 exact PLE table honors target device instead of hard-coding "cpu".
+    ple_src = inspect.getsource(F._load_ple_table)
+    assert 'decode_exact(pack, n, "cpu")' not in ple_src
+    assert "decode_exact(pack, n, device)" in ple_src
+
+
 if __name__ == "__main__":
     import scriptmode
     scriptmode.run(globals())
