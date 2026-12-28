@@ -101,6 +101,22 @@ python -m pytest -q tests/test_qwen4_fitq_decode.py tests/test_qwen4_fitq2_decod
 - Branch adds `engine/models/qwen4_moe/fitq_loader.py` (FITQ 1.0 + 2.0 reader/decoder), the `names.py`
   dispatch, and golden-vector tests. `tests/test_qwen4_fitq_decode.py` and
   `tests/test_qwen4_fitq2_decode.py` pass (CPU).
-- Full-model serving speed for this pack has not been measured yet; no throughput numbers are claimed.
-- The upstream repository is `TandemLLM/TandemEngine`; the Kearuga fork is `0xWhiteMage/TandemLLM-kearuga`
-  (this recipe was prepared on a private review copy).
+- Quality reference (official QuantMark `fast_core`, HF `3040b071`): top-1 **93.887%**, `macro_all_kl`
+  **0.017444** (top-20 lower bound), fidelity **98.27%**, effective bpw **6.084** (submission PR
+  `kindlingai/quantmark#49`).
+- Serving levers to test on GB10 (121 GiB unified):
+  - `TANDEM_ENGINE_QWEN4_PLE_MODE=warm` mmaps the 38.15 GiB exact-BF16 PLE table read-only without
+    GPU copy.
+  - Experts re-pack to MXFP8 (~38 GiB experts + 38.15 GiB PLE + ~3 GiB dense ≈ 79 GiB total, fitting
+    121 GiB GB10); note this characterizes MXFP8-repacked speed rather than native `fq5`/`fq6` VRAM.
+  - `--drafter mtp` uses the MTP layer-0 loader wired in this branch (`TANDEM_ENGINE_QWEN4_MTP_DEPTH=1`,
+    empty `TANDEM_ENGINE_QWEN4_DFLASH2_CKPT`).
+  - `--drafter dflash2` with a separate HF/safetensors DFlash2 checkpoint (`TANDEM_ENGINE_QWEN4_DFLASH2_CKPT`)
+    is supported by Tandem's stock drafter path.
+  - `TANDEM_ENGINE_QWEN4_HC_INT8=0` keeps exact BF16 hyper-connection weights.
+- Verification run on this branch: all 6 unit tests in `tests/test_qwen4_fitq_decode.py` and
+  `tests/test_qwen4_fitq2_decode.py` pass on CPU (`torch 2.11.0+cpu`, Python 3.14).
+- Full-model serving speed for this 5.70 bpw FITQ 2.0 pack has not been measured yet on TandemEngine;
+  no throughput numbers are claimed for it. (For historical context only, a different FITQ 1.0 pack on
+  an earlier TandemEngine build loaded cold in 578.6 s on GB10 due to BF16→MXFP8 expert repacking.)
+- Upstream: `TandemLLM/TandemEngine`; public fork: `0xWhiteMage/TandemLLM-kearuga`.
