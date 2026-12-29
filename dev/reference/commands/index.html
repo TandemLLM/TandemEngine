@@ -2796,6 +2796,10 @@
 <td>set up instead of a model now: install the code and Wren's model only, then start setup mode (the Setup API, /v1/setup/*, for TandemApp's Setup page; docs/setup.md); 127.0.0.1 unless --host says otherwise</td>
 </tr>
 <tr>
+<td><code>--no-assistant</code></td>
+<td>with --setup: download no model at all (not Wren's ~4.3 GB model, nor the corpus shards); setup mode starts with the Setup API alone, and Wren's model is fetched later with POST /v1/setup/assistant/install (TandemApp does it when Chat is turned on)</td>
+</tr>
+<tr>
 <td><code>--force-setup</code></td>
 <td>with --setup, on a directory that already has a configured engine</td>
 </tr>
