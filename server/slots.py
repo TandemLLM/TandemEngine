@@ -271,7 +271,7 @@ class Turn:
         self._cv = threading.Condition()
         self._owner = None
         self._grant = None                 # the waiter the turn was handed to
-        self._waiting: list = []           # arrival order
+        self._waiting: list = []           # arrival order; entries (who, token)
         self._v: dict = {}                 # virtual time, seconds of GPU used
         self._mark = 0.0
         self.stats = {"acquires": 0, "handoffs": 0, "waits": 0}
@@ -287,7 +287,8 @@ class Turn:
         return self._owner == who
 
     def _floor(self, but=None) -> float:
-        active = [self._v[w] for w in [self._owner, *self._waiting]
+        who = [self._owner, *[e[0] for e in self._waiting]]
+        active = [self._v[w] for w in who
                   if w is not None and w != but and w in self._v]
         return min(active) if active else max(self._v.values(), default=0.0)
 
@@ -303,16 +304,21 @@ class Turn:
     def _behind(self):
         if not self._waiting:
             return None
-        return min(self._waiting, key=lambda w: (self._v.get(w, 0.0), self._waiting.index(w)))
+        return min(self._waiting, key=lambda e: (self._v.get(e[0], 0.0), self._waiting.index(e)))
 
     def _wait_for_turn(self, who) -> None:
-        self._waiting.append(who)
+        # A waiter's identity is its own token, not the slot number: the same slot can be
+        # queued twice (a pause hand-over plus a new acquire, or two requests of one slot)
+        # and a grant matched on the number woke both (or the wrong one) -- owner 'runner'
+        # with waiting [7, 7] was the stall of 2026-12-29.
+        entry = (who, object())
+        self._waiting.append(entry)
         try:
-            while not (self._owner is None and (self._grant == who or (
-                    self._grant is None and self._behind() == who))):
+            while not (self._owner is None and (self._grant is entry[1] or (
+                    self._grant is None and self._behind() is entry))):
                 self._cv.wait()
         finally:
-            self._waiting.remove(who)
+            self._waiting.remove(entry)
         self._grant = None
         self._owner = who
         self._mark = self.clock()
@@ -337,8 +343,9 @@ class Turn:
             if self._owner != who:
                 raise RuntimeError(f"turn released by {who!r}, held by {self._owner!r}")
             self._charge(self.clock())
+            nxt = self._behind()
             self._owner = None
-            self._grant = self._behind()
+            self._grant = nxt[1] if nxt is not None else None
             self._cv.notify_all()
 
     def pause(self, who) -> bool:
@@ -348,7 +355,7 @@ class Turn:
                 return False
             self._charge(self.clock())
             nxt = self._behind()
-            if nxt is None or self._v.get(nxt, 0.0) + self.quantum >= self._v[who]:
+            if nxt is None or self._v.get(nxt[0], 0.0) + self.quantum >= self._v[who]:
                 return False
         if self.settle is not None:
             self.settle()
@@ -359,7 +366,7 @@ class Turn:
                 return False
             self.stats["handoffs"] += 1
             self._owner = None
-            self._grant = nxt
+            self._grant = nxt[1]
             self._cv.notify_all()
             self._wait_for_turn(who)
             return True
@@ -367,7 +374,7 @@ class Turn:
     def report(self) -> dict:
         with self._cv:
             return {"quantum_ms": self.quantum * 1e3, "owner": self._owner,
-                    "waiting": list(self._waiting),
+                    "waiting": [e[0] for e in self._waiting],
                     "vtime_s": {str(k): round(v, 3) for k, v in self._v.items()}, **self.stats}
 
 
