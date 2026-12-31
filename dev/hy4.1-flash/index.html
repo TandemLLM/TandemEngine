@@ -1165,9 +1165,9 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#standalone-exl3-356-bpw-pack-and-held-out-quality" class="md-nav__link">
+  <a href="#standalone-exl3-packs-and-direct-bf16-fidelity" class="md-nav__link">
     <span class="md-ellipsis">
-      Standalone EXL3 3.56 bpw pack and held-out quality
+      Standalone EXL3 packs and direct BF16 fidelity
     </span>
   </a>
   
@@ -1824,9 +1824,9 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#standalone-exl3-356-bpw-pack-and-held-out-quality" class="md-nav__link">
+  <a href="#standalone-exl3-packs-and-direct-bf16-fidelity" class="md-nav__link">
     <span class="md-ellipsis">
-      Standalone EXL3 3.56 bpw pack and held-out quality
+      Standalone EXL3 packs and direct BF16 fidelity
     </span>
   </a>
   
@@ -1921,7 +1921,7 @@
 
 <h1 id="hy41-flash-in-tandemengine">Hy4.1-flash in TandemEngine<a class="headerlink" href="#hy41-flash-in-tandemengine" title="Permanent link">&para;</a></h1>
 <p><img alt="Hy4.1-flash in TandemEngine v0.26.0 and TandemApp v0.21.0" src="../media/release-v0.26.0-hero.png" /></p>
-<p>TandemEngine serves <a href="https://huggingface.co/tencent/Hy4.1-flash"><code>tencent/Hy4.1-flash</code></a> (<code>hy_v4_flash</code> family) on one NVIDIA DGX Spark (GB10, <code>sm_121a</code>, 128 GB unified memory) from our standalone EXL3 3.56 bpw pack <a href="https://huggingface.co/0xBakeer/TandemLLM-Hy4.1-flash-EXL3-3.5"><code>0xBakeer/TandemLLM-Hy4.1-flash-EXL3-3.5</code></a>. The pack is public and needs no Hugging Face token.</p>
+<p>TandemEngine serves <a href="https://huggingface.co/tencent/Hy4.1-flash"><code>tencent/Hy4.1-flash</code></a> (<code>hy_v4_flash</code> family) on one NVIDIA DGX Spark (GB10, <code>sm_121a</code>, 128 GB unified memory) from three standalone public EXL3 packs: <a href="https://huggingface.co/0xBakeer/TandemLLM-Hy4.1-flash-EXL3-3.65"><code>0xBakeer/TandemLLM-Hy4.1-flash-EXL3-3.65</code></a> (<code>hy41-3.65</code>, recommended), <a href="https://huggingface.co/0xBakeer/TandemLLM-Hy4.1-flash-EXL3-4.18"><code>0xBakeer/TandemLLM-Hy4.1-flash-EXL3-4.18</code></a> (<code>hy41-4.18</code>, closest to BF16), and <a href="https://huggingface.co/0xBakeer/TandemLLM-Hy4.1-flash-EXL3-3.5"><code>0xBakeer/TandemLLM-Hy4.1-flash-EXL3-3.5</code></a> (<code>hy41-3.56</code>). Every pack is public and needs no Hugging Face token.</p>
 <h2 id="architecture-and-changes-from-hy4-flash">Architecture and changes from Hy4-flash<a class="headerlink" href="#architecture-and-changes-from-hy4-flash" title="Permanent link">&para;</a></h2>
 <p>Hy4.1-flash keeps the ~220B-total / ~11B-active backbone of <a href="../hy4-flash/">Hy4-flash</a>. It has 42 latent-attention layers (30 sliding-window and 12 sparse with a learned indexer), one dense layer, and 41 MoE layers (512 routed experts, top-16 active, plus one shared expert). Four 64B-parameter Engram n-gram tables sit on SSD behind a 2 GiB row cache, and a 27-layer SigLIP2 vision tower handles images. State costs <code>16,896 B/tok</code> on the 12 sparse layers.</p>
 <p>Compared to Hy4-flash, this checkpoint upgrades the embedded drafter to DFly2.1, changes the Engram storage target, and narrows the chat template to two reasoning modes:</p>
@@ -1971,66 +1971,97 @@
 </tr>
 </tbody>
 </table>
-<h2 id="standalone-exl3-356-bpw-pack-and-held-out-quality">Standalone EXL3 3.56 bpw pack and held-out quality<a class="headerlink" href="#standalone-exl3-356-bpw-pack-and-held-out-quality" title="Permanent link">&para;</a></h2>
-<p>Profile <code>hy41-3.56</code> loads <a href="https://huggingface.co/0xBakeer/TandemLLM-Hy4.1-flash-EXL3-3.5"><code>0xBakeer/TandemLLM-Hy4.1-flash-EXL3-3.5</code></a> pinned at commit <code>fbfd275a2d35ede6ee7eec99e8f044f420d9d914</code>. The pack totals <code>112.40 GB</code> across 22 verified files (<code>71.37 GB</code> EXL3 trunk/head/DFly2.1/ViT shards, <code>40.92 GB</code> Engram tables, <code>0.11 GB</code> tokenizer and metadata).</p>
-<ul>
-<li>We converted the pack from <code>tencent/Hy4.1-flash</code> (<code>0db36964</code>) with balanced 4-domain calibration (<code>360 x 2,048</code> rows, <code>563,786</code> active tokens across prose, thinking, code, and multi-turn tool calls, <code>-mae 0.25 -mar 600000</code>).</li>
-<li>All 41 MoE layers saw zero dead experts (<code>0 / 20,992</code> zero-hit experts). Structural auditing verified <code>1,968 / 1,968</code> tensors and <code>62,976</code> expert projections with zero problems (<code>quality/audit.json</code>).</li>
-<li>On the end-of-turn check (<code>quality/eot.txt</code>), <code>&lt;｜hy_end:opensource｜&gt;</code> is top-1 at <code>p = 1.0000</code> on finished turns and <code>'The'</code> is top-1 at <code>p = 0.9998</code> on open turns.</li>
-<li>Load-time engine checks on DGX Spark GB10 pass <code>430 / 430</code> <code>R83</code> prompt-order weight checks (<code>0</code> failed) and <code>48 / 48</code> bit-exact <code>self_check</code> rows (<code>bad = []</code>, sparse group selection active, sliding-window rings wrapped, 9 groups closed inside verify blocks).</li>
-</ul>
-<p>Held-out perplexity across five 16-row sets of 2,048 tokens (<code>32,752</code> scored positions per domain, <code>quality/ppl5_hy41_356.json</code>):</p>
+<h2 id="standalone-exl3-packs-and-direct-bf16-fidelity">Standalone EXL3 packs and direct BF16 fidelity<a class="headerlink" href="#standalone-exl3-packs-and-direct-bf16-fidelity" title="Permanent link">&para;</a></h2>
+<p>All three profiles convert <a href="https://huggingface.co/tencent/Hy4.1-flash"><code>tencent/Hy4.1-flash</code></a> (<code>0db36964</code>) with <code>exllamav3</code> 1.6.7 (<code>mul1</code>), bundle the embedded 5-layer DFly2.1 drafter and 27-layer SigLIP2 vision tower inside the main shards, and share the exact same four <code>K=5</code> <code>target="stored"</code> Engram tables (<code>40.92 GB</code>; <code>ops/fetch_weights.py</code> hardlinks identical tables across packs on disk):</p>
 <table>
 <thead>
 <tr>
-<th>Domain</th>
-<th style="text-align: right;">Full-seq PPL</th>
-<th style="text-align: right;">Full top-1</th>
-<th style="text-align: right;">Assistant-only PPL</th>
-<th style="text-align: right;">Assistant top-1</th>
-<th style="text-align: right;">Assistant tokens</th>
+<th>Profile</th>
+<th>Hugging Face pack</th>
+<th>Disk / GPU weights</th>
+<th>5-domain assistant KL / BF16 top-1 (peaked)</th>
+<th>Templated WT2 KL / top-1</th>
+<th>Raw WT2 KLD-100 KL / top-1*</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td>Prose (<code>conv2048</code>)</td>
-<td style="text-align: right;">8.496</td>
-<td style="text-align: right;">63.66 %</td>
-<td style="text-align: right;">3.377</td>
-<td style="text-align: right;">69.80 %</td>
-<td style="text-align: right;">27,578</td>
+<td><code>hy41-3.65</code> (recommended, H8, K6 DFly2.1/ViT)</td>
+<td><a href="https://huggingface.co/0xBakeer/TandemLLM-Hy4.1-flash-EXL3-3.65"><code>0xBakeer/TandemLLM-Hy4.1-flash-EXL3-3.65</code></a></td>
+<td><code>114.67 GB</code> / <code>~70.5 GiB</code> (<code>66.9 GiB</code> trunk)</td>
+<td><code>0.01626</code> / <code>96.40 %</code> (<code>98.62 %</code>)</td>
+<td><code>0.04047</code> / <code>92.35 %</code></td>
+<td><code>0.20038</code> / <code>86.64 %</code></td>
 </tr>
 <tr>
-<td>Chat (<code>chat2048</code>)</td>
-<td style="text-align: right;">8.249</td>
-<td style="text-align: right;">59.19 %</td>
-<td style="text-align: right;">7.273</td>
-<td style="text-align: right;">59.79 %</td>
-<td style="text-align: right;">32,352</td>
+<td><code>hy41-4.18</code> (closest to BF16, H8, K6 DFly2.1/ViT)</td>
+<td><a href="https://huggingface.co/0xBakeer/TandemLLM-Hy4.1-flash-EXL3-4.18"><code>0xBakeer/TandemLLM-Hy4.1-flash-EXL3-4.18</code></a></td>
+<td><code>124.78 GB</code> / <code>~79.9 GiB</code> (<code>76.4 GiB</code> trunk)</td>
+<td><code>0.00971</code> / <code>97.17 %</code> (<code>98.86 %</code>)</td>
+<td><code>0.02474</code> / <code>93.97 %</code></td>
+<td><code>0.15791</code> / <code>88.35 %</code></td>
 </tr>
 <tr>
-<td>Code (<code>code2048</code>)</td>
-<td style="text-align: right;">13.185</td>
-<td style="text-align: right;">63.62 %</td>
-<td style="text-align: right;">1.681</td>
-<td style="text-align: right;">85.74 %</td>
-<td style="text-align: right;">13,587</td>
+<td><code>hy41-3.56</code> (compact, H5, K3/K5 DFly2.1, K5 ViT)</td>
+<td><a href="https://huggingface.co/0xBakeer/TandemLLM-Hy4.1-flash-EXL3-3.5"><code>0xBakeer/TandemLLM-Hy4.1-flash-EXL3-3.5</code></a></td>
+<td><code>112.40 GB</code> / <code>68.4 GiB</code></td>
+<td><code>0.02225</code> / <code>95.68 %</code> (<code>98.23 %</code>)</td>
+<td><code>0.05827</code> / <code>91.11 %</code></td>
+<td><code>0.24708</code> / <code>85.36 %</code></td>
+</tr>
+</tbody>
+</table>
+<p>*5-domain assistant (<code>110,320</code> tokens across prose, chat, code, thinking, and tool calling) and templated WikiText-2 (<code>20,400</code> tokens) are exact same-engine FP32 comparisons against BF16 (<code>tencent/Hy4.1-flash@0db36964</code>). Raw WikiText-2 KLD-100 (<code>25,500</code> tokens) scores cross-engine against <code>jabbatheduck/basalt-kld/hy41flash-bf16-base.kld</code> (verified base PPL <code>31.740</code>, <code>add_bos=False</code>).</p>
+<ul>
+<li><code>hy41-3.65</code> and <code>hy41-4.18</code> use balanced multi-domain calibration (<code>360 x 2,048</code> rows, <code>661,488</code> active tokens, <code>-mae 0.25 -mar 750000</code>, <code>0 / 20,992</code> zero-hit experts, only <code>0.22 %</code> below 1,536 hits), promote six sensitive routed-expert <code>down_proj</code> layers (<code>1, 2, 21, 25, 36, 41</code>), keep <code>q_b_proj</code>, <code>kv_b_proj</code>, indexer <code>query_projection</code>, layer-0 MLP, shared experts, latent projections, sparse <code>o_proj</code> (all 42 <code>o_proj</code> in <code>4.18</code>), and <code>lm_head</code> at 8 bits, and keep DFly2.1 and SigLIP2 ViT at 6 bits. Both pass <code>1,968 / 1,968</code> structural audit (<code>0</code> problems), EOT top-1 <code>p = 1.0000</code>, and resident smoke (<code>66.9 GiB</code> and <code>76.4 GiB</code> on one 96 GB GPU).</li>
+<li><code>hy41-3.56</code> (pinned at <code>fbfd275a2d35ede6ee7eec99e8f044f420d9d914</code>, <code>112.40 GB</code>) passes <code>1,968 / 1,968</code> structural audit (<code>0</code> problems), EOT top-1 <code>p = 1.0000</code>, <code>430 / 430</code> <code>R83</code> prompt-order checks, and <code>48 / 48</code> bit-exact <code>self_check</code> rows on DGX Spark GB10.</li>
+</ul>
+<p>Per-domain assistant-turn fidelity across five held-out 16-row sets (<code>110,320</code> assistant tokens total):</p>
+<table>
+<thead>
+<tr>
+<th>Domain (assistant)</th>
+<th><code>hy41-3.65</code> KL / BF16 top-1 / PPL</th>
+<th><code>hy41-4.18</code> KL / BF16 top-1 / PPL</th>
+<th><code>hy41-3.56</code> KL / BF16 top-1 / PPL</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Prose (<code>conv2048</code>, 27,578 tok)</td>
+<td><code>0.00851</code> / <code>96.91 %</code> / <code>3.377</code></td>
+<td><code>0.00499</code> / <code>97.67 %</code> / <code>3.384</code></td>
+<td><code>0.01126</code> / <code>96.25 %</code> / <code>3.378</code></td>
 </tr>
 <tr>
-<td>Thinking (<code>think2048</code>)</td>
-<td style="text-align: right;">2.293</td>
-<td style="text-align: right;">82.76 %</td>
-<td style="text-align: right;">1.670</td>
-<td style="text-align: right;">86.07 %</td>
-<td style="text-align: right;">30,224</td>
+<td>Chat (<code>chat2048</code>, 32,352 tok)</td>
+<td><code>0.03691</code> / <code>92.75 %</code> / <code>7.125</code></td>
+<td><code>0.02283</code> / <code>94.24 %</code> / <code>7.077</code></td>
+<td><code>0.05368</code> / <code>91.41 %</code> / <code>7.254</code></td>
 </tr>
 <tr>
-<td>Tool calling (<code>tools2048</code>)</td>
-<td style="text-align: right;">242.089</td>
-<td style="text-align: right;">43.26 %</td>
-<td style="text-align: right;">2.440</td>
-<td style="text-align: right;">77.99 %</td>
-<td style="text-align: right;">6,579</td>
+<td>Code (<code>code2048</code>, 13,587 tok)</td>
+<td><code>0.00336</code> / <code>98.66 %</code> / <code>1.686</code></td>
+<td><code>0.00228</code> / <code>99.02 %</code> / <code>1.685</code></td>
+<td><code>0.00500</code> / <code>98.11 %</code> / <code>1.680</code></td>
+</tr>
+<tr>
+<td>Thinking (<code>think2048</code>, 30,224 tok)</td>
+<td><code>0.00875</code> / <code>98.39 %</code> / <code>1.680</code></td>
+<td><code>0.00435</code> / <code>98.69 %</code> / <code>1.676</code></td>
+<td><code>0.00963</code> / <code>98.12 %</code> / <code>1.669</code></td>
+</tr>
+<tr>
+<td>Tool calling (<code>tools2048</code>, 6,579 tok)</td>
+<td><code>0.00835</code> / <code>98.37 %</code> / <code>2.442</code></td>
+<td><code>0.00504</code> / <code>98.72 %</code> / <code>2.436</code></td>
+<td><code>0.00732</code> / <code>98.12 %</code> / <code>2.437</code></td>
+</tr>
+<tr>
+<td><strong>Total (110,320 tok)</strong></td>
+<td><strong><code>0.01626</code> / <code>96.40 %</code> / <code>3.126</code></strong></td>
+<td><strong><code>0.00971</code> / <code>97.17 %</code> / <code>3.119</code></strong></td>
+<td><strong><code>0.02225</code> / <code>95.68 %</code> / <code>3.135</code></strong></td>
 </tr>
 </tbody>
 </table>
@@ -2213,13 +2244,13 @@
 </tbody>
 </table>
 <h2 id="running">Running<a class="headerlink" href="#running" title="Permanent link">&para;</a></h2>
-<p>Switch to <code>hy41-3.56</code> with <code>ops/use-profile.sh hy41-3.56</code>, or pick Hy4.1-flash in TandemApp's Setup Guide. The profile downloads <code>0xBakeer/TandemLLM-Hy4.1-flash-EXL3-3.5</code> into <code>~/models/hy41-flash-exl3-3.5</code> with no Hugging Face token and no separate drafter asset. It sets <code>--drafter mtp --k 12</code>, <code>QSE_PARALLEL=8</code>, <code>MAX_LEN=262144</code>, <code>QSE_KV_POOL=on</code>, <code>VISION=on</code>, <code>MEM_CEILING_GIB=79</code>, <code>MEM_PEAK_GIB=81</code>, and <code>QSE_RUNNER_PRICED_CUT=0</code>.</p>
+<p>Switch to <code>hy41-3.65</code> (recommended), <code>hy41-4.18</code> (closest to BF16), or <code>hy41-3.56</code> with <code>ops/use-profile.sh &lt;profile&gt;</code>, or pick Hy4.1-flash in TandemApp's Setup Guide. Each profile downloads its standalone public Hugging Face pack into <code>~/models/hy41-flash-exl3-*</code> with no Hugging Face token and no separate drafter asset (identical Engram tables are shared on disk across profiles). Profiles set <code>--drafter mtp --k 12</code>, <code>QSE_PARALLEL=8</code>, <code>MAX_LEN=262144</code>, <code>QSE_KV_POOL=on</code>, <code>VISION=on</code>, <code>QSE_RUNNER_PRICED_CUT=0</code>, and pack-matched <code>MEM_CEILING_GIB</code>/<code>MEM_PEAK_GIB</code> (<code>81/83</code> for <code>hy41-3.65</code>, <code>91/93</code> for <code>hy41-4.18</code>, <code>79/81</code> for <code>hy41-3.56</code>).</p>
 <p>Clients control reasoning through OpenAI-compatible <code>reasoning_effort</code>. Pass <code>"none"</code> to turn thinking off, or <code>"low"</code>, <code>"medium"</code>, <code>"high"</code>, <code>"xhigh"</code>, or <code>"max"</code> to enable it. Because Hy4.1-flash's <code>chat_template.jinja</code> defines <code>no_think</code> and <code>high</code>, the tokenizer maps <code>"xhigh"</code> and <code>"max"</code> to <code>"high"</code>.</p>
 <h2 id="license">License<a class="headerlink" href="#license" title="Permanent link">&para;</a></h2>
 <p>The weights carry the Tencent Hy License, Version 1.0 (<code>LICENSE</code> in the pack, including Section 10 for large Model-as-a-Service deployments). TandemEngine itself is AGPL-3.0 or commercial.</p>
 <h2 id="what-is-not-measured">What is not measured<a class="headerlink" href="#what-is-not-measured" title="Permanent link">&para;</a></h2>
 <ul>
-<li>Direct unquantized BF16-vs-pack KL divergence. The pack's held-out check reports 5-domain full and assistant-only perplexity plus ground-truth next-token top-1.</li>
+<li>Live DGX Spark GB10 serving speed, <code>self_check</code>, and StairCut price tables for <code>hy41-3.65</code> and <code>hy41-4.18</code> (both packs learn StairCut prices online until measured <code>.dgx-spark.json</code> price tables are recorded).</li>
 <li>Standard <code>tools/parallel_card.py</code> (<code>card-v1</code>) 3-run HTTP benchmark rows and full 69-scenario <code>tool-eval-bench</code> runs.</li>
 <li>Context lengths past <code>262,144</code> tokens. The checkpoint config lists <code>1,048,576</code>, while TandemEngine serves <code>262,144</code>.</li>
 <li><code>bench_structured</code> structured-output matrix (<code>card.json</code> keeps <code>structured: false</code>).</li>
