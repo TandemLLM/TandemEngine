@@ -37,6 +37,12 @@ the table below lists the engine server's routes. A route the server does not kn
 |-|-|-|
 | `POST` `/v1/chat/completions` | open | A chat completion, streamed as server-sent events or not. *Body:* OpenAI's chat body: model, messages, tools, stream, `max_tokens` and the other fields of [the API fields](../server.md). *Answer:* chat.completion, or chat.completion.chunk events and `[DONE]`; usage carries `prompt_tokens_details.hidden_tokens` for the conductor's notes. |
 | `POST` `/v1/completions` | open | A plain text completion. *Body:* prompt, `max_tokens` and the sampling fields. *Answer:* `text_completion`, or its chunks and `[DONE]`. |
+| `POST` `/v1/audio/speech` | open | Text-to-speech synthesis when the loaded model serves audio output. *Body:* `{input, voice?, response_format?: wav\|pcm\|pcm_stream\|codes, max_tokens?, seed?, reference_audio?, speaker_embedding?}`. *Answer:* audio/wav, raw audio/pcm (24 kHz mono PCM16, buffered or streamed chunked for `pcm_stream`), or JSON speech codes; 501 when audio output is unavailable. |
+| `GET` `/v1/voices` | open | Lists builtin and custom TVOC v1 voice presets when the loaded model serves a voice registry. *Answer:* `{object: list, default_voice, voices: [...]}`; 501 when unavailable. |
+| `POST` `/v1/voices` | open | Registers or replaces a custom cloned voice preset from base64 WAV reference audio. *Body:* `{id, name?, language?, reference_audio, speaker_embedding?, prompt_tokens?, prompt_mel?}`. *Answer:* `{id, persisted}`; 409 for a protected builtin id, 400 for invalid audio or metadata, 501 when unavailable. |
+| `POST` `/v1/voices/preview` | open | Synthesizes a short 24 kHz WAV sample for a named voice preset. *Body:* `{voice?, input?, seed?}`. *Answer:* audio/wav; 400 for unknown voice, 501 when unavailable. |
+| `DELETE` `/v1/voices/{id}` | open | Deletes a custom voice preset. *Answer:* `{deleted: true}`; 404 unknown voice, 409 protected builtin, 501 when unavailable. |
+| `GET` `/v1/realtime` | open | Upgrades to an RFC 6455 WebSocket for full-duplex streaming audio/video conversation when the loaded model supports realtime duplex. *Body:* RFC 6455 Upgrade: websocket headers, followed by JSON session/control frames and binary media units. *Answer:* 101 Switching Protocols and streamed JSON duplex events plus 24 kHz PCM16 binary frames; 400 without WebSocket upgrade headers, 501 when unavailable. |
 | `GET` `/v1/capabilities` | open | The loaded profile, its generation and effective limits, and a sample of available memory and slots. *Answer:* version 1.0, generation, ready, profile, precision, hardware, features, limits, capacity, reasons and `sampled_at`. |
 | `GET` `/v1/models` | open | The model list: TandemLLM alone with the conductor on, else the served name. *Answer:* `{object: list, data: [...]}`, and `decision_models` beside data when decision models are served. |
 | `GET` `/v1/models/{id}` | open | One model card: the engine's or a decision model's. *Answer:* the card, or 404 `model_not_found`. |
@@ -146,6 +152,11 @@ the table below lists every header the engine reads or writes beyond the ones HT
 | `WWW-Authenticate` | out, both | Bearer, with a 401 |
 | `Set-Cookie` | out, both | `qse_dash`, the dashboard session: HttpOnly, SameSite=Strict, Secure behind https |
 | `X-Tandem-Pair-Key` | in, engine | the pairing window key (run/remote/pair-local.key): tandem pair opens and closes a window with it, from the machine itself |
+| `X-Audio-Format` | out, engine | pcm16 on `/v1/audio/speech` raw PCM and `pcm_stream` responses |
+| `X-Audio-Sample-Rate` | out, engine | output sample rate in Hz (24000) on `/v1/audio/speech` audio responses |
+| `X-Audio-Channels` | out, engine | channel count (1) on `/v1/audio/speech` audio responses |
+| `X-Voice-Id` | out, engine | resolved voice preset id on `/v1/audio/speech` and `/v1/voices/preview` responses |
+| `X-Wav` | out, engine | 1 on `/v1/audio/speech` and `/v1/voices/preview` WAV responses |
 
 <!-- /generated -->
 
@@ -211,11 +222,13 @@ A 400 names the field or the message part it refuses in `param`. A refusal the c
 | `invalid_split` | 422 | split.{...}: {...} | `server/setup/split.py` |
 | `invalid_value` | 422 | {...}.{...}: {...} | `server/setup/estimate.py` |
 | `job_running` | 409 | job {...} runs; one setup job at a time | `server/setup_api.py` |
+| `not_implemented` | in the body | speech synthesis not available for loaded model | `server/app.py`, `server/omni_realtime.py` |
 | `not_installed` | 404 | {...} has no weights on this box | `server/setup/remove.py` |
 | `not_retryable` | 409 | job {...} is {...}: only a failed or rolled back job is tried again | `server/setup_api.py` |
 | `not_running` | 409 |   | `server/engine_routes.py` |
 | `off_step` | 422 | {...}: a multiple of {...}, not {...} | `server/setup/estimate.py` |
 | `out_of_range` | 422 | {...}: a whole number from {...} to {...} | `server/setup/estimate.py` |
+| `server_error` | in the body | empty speech stream | `server/app.py` |
 | `shared` | 409 | {...}'s folder is also {...}'s; remove them together | `server/setup/remove.py` |
 | `timeout` | 408 | the request body stopped arriving | `server/app.py` |
 | `too_large` | 413 | a setup request body is at most {...} KiB | `server/api/http_body.py`, `server/setup_api.py` |

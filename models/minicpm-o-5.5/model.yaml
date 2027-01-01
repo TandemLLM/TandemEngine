@@ -74,9 +74,10 @@ profiles:
   format: exl3
   bpw: 3.60
   disk_gb: 22.07
-  weights_gib: 22.6
+  weights_gib: 21.0
   drafters_gib: 0.0
   hf_repo: 0xBakeer/TandemLLM-MiniCPM-o-5_5-EXL3-3.60
+  hf_revision: '2f467452a089b8af369e4a08b9b466b687bc1685'
   hf_private: false
   made_by: {kind: ours, name: 0xBakeer, github: 0xBakeer}
   recommended: true
@@ -103,9 +104,10 @@ profiles:
   format: exl3
   bpw: 2.65
   disk_gb: 18.04
-  weights_gib: 18.6
+  weights_gib: 17.0
   drafters_gib: 0.0
   hf_repo: 0xBakeer/TandemLLM-MiniCPM-o-5_5-EXL3-2.65
+  hf_revision: '40a117e9187c6d06fa89c1d367f8d14d955b7855'
   hf_private: false
   made_by: {kind: ours, name: 0xBakeer, github: 0xBakeer}
   recommended: false

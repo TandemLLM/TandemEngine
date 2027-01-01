@@ -131,6 +131,20 @@ def test_the_minicpm5_card_covers_its_packs():
     return "all three MiniCPM5-15B-A2.5B packs: thinking, tools, structured, text-only"
 
 
+def test_the_minicpm_o_card_covers_its_packs():
+    """MiniCPM-o 5.5 covers both hyphenated profile IDs and underscore pack directory names with
+    vision gated by the loaded tower plus Omni audio/TTS/realtime capability pass-through."""
+    for pack in ("minicpm-o-5.5-exl3-3.60", "minicpm-o-5.5-exl3-2.65",
+                 "minicpm-o-5_5-exl3-3.60", "minicpm-o-5_5-exl3-2.65"):
+        c = model_card.card(_facts(pack=pack, max_len=65536))
+        assert c["model"] == "minicpm-o-5.5" and c["label"] == "MiniCPM-o 5.5", c
+        caps = c["capabilities"]
+        assert caps["thinking"] is True and caps["tools"] is True and caps["vision"] is True, caps
+        assert caps["parallel_tool_calls"] is True and caps["structured"] is True, caps
+        assert model_card.card(_facts(pack=pack, vision=False))["capabilities"]["vision"] is False
+    return "MiniCPM-o 5.5 EXL3 3.60 and 2.65 packs: vision with tower, false without"
+
+
 def test_the_qwen4_card_reads_images_with_the_tower_loaded():
     """Qwen4-35B-A3B bundles the 27-layer `model.visual.*` tower; `/v1/models` reports `vision: true`
     when `--vision on` loaded the tower and `false` when `--vision off` skipped it."""
