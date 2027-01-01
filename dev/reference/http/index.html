@@ -1171,6 +1171,27 @@
   
   
     <li class="md-nav__item">
+      <a href="../../minicpm-o-5.5/" class="md-nav__link">
+        
+  
+  <span class="md-ellipsis">
+    MiniCPM-o 5.5 in TandemEngine
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../qwen4-35b-a3b/" class="md-nav__link">
         
   
@@ -2068,6 +2089,36 @@
 <td>A plain text completion. <em>Body:</em> prompt, <code>max_tokens</code> and the sampling fields. <em>Answer:</em> <code>text_completion</code>, or its chunks and <code>[DONE]</code>.</td>
 </tr>
 <tr>
+<td><code>POST</code> <code>/v1/audio/speech</code></td>
+<td>open</td>
+<td>Text-to-speech synthesis when the loaded model serves audio output. <em>Body:</em> <code>{input, voice?, response_format?: wav\|pcm\|pcm_stream\|codes, max_tokens?, seed?, reference_audio?, speaker_embedding?}</code>. <em>Answer:</em> audio/wav, raw audio/pcm (24 kHz mono PCM16, buffered or streamed chunked for <code>pcm_stream</code>), or JSON speech codes; 501 when audio output is unavailable.</td>
+</tr>
+<tr>
+<td><code>GET</code> <code>/v1/voices</code></td>
+<td>open</td>
+<td>Lists builtin and custom TVOC v1 voice presets when the loaded model serves a voice registry. <em>Answer:</em> <code>{object: list, default_voice, voices: [...]}</code>; 501 when unavailable.</td>
+</tr>
+<tr>
+<td><code>POST</code> <code>/v1/voices</code></td>
+<td>open</td>
+<td>Registers or replaces a custom cloned voice preset from base64 WAV reference audio. <em>Body:</em> <code>{id, name?, language?, reference_audio, speaker_embedding?, prompt_tokens?, prompt_mel?}</code>. <em>Answer:</em> <code>{id, persisted}</code>; 409 for a protected builtin id, 400 for invalid audio or metadata, 501 when unavailable.</td>
+</tr>
+<tr>
+<td><code>POST</code> <code>/v1/voices/preview</code></td>
+<td>open</td>
+<td>Synthesizes a short 24 kHz WAV sample for a named voice preset. <em>Body:</em> <code>{voice?, input?, seed?}</code>. <em>Answer:</em> audio/wav; 400 for unknown voice, 501 when unavailable.</td>
+</tr>
+<tr>
+<td><code>DELETE</code> <code>/v1/voices/{id}</code></td>
+<td>open</td>
+<td>Deletes a custom voice preset. <em>Answer:</em> <code>{deleted: true}</code>; 404 unknown voice, 409 protected builtin, 501 when unavailable.</td>
+</tr>
+<tr>
+<td><code>GET</code> <code>/v1/realtime</code></td>
+<td>open</td>
+<td>Upgrades to an RFC 6455 WebSocket for full-duplex streaming audio/video conversation when the loaded model supports realtime duplex. <em>Body:</em> RFC 6455 Upgrade: websocket headers, followed by JSON session/control frames and binary media units. <em>Answer:</em> 101 Switching Protocols and streamed JSON duplex events plus 24 kHz PCM16 binary frames; 400 without WebSocket upgrade headers, 501 when unavailable.</td>
+</tr>
+<tr>
 <td><code>GET</code> <code>/v1/capabilities</code></td>
 <td>open</td>
 <td>The loaded profile, its generation and effective limits, and a sample of available memory and slots. <em>Answer:</em> version 1.0, generation, ready, profile, precision, hardware, features, limits, capacity, reasons and <code>sampled_at</code>.</td>
@@ -2523,6 +2574,31 @@
 <td>in, engine</td>
 <td>the pairing window key (run/remote/pair-local.key): tandem pair opens and closes a window with it, from the machine itself</td>
 </tr>
+<tr>
+<td><code>X-Audio-Format</code></td>
+<td>out, engine</td>
+<td>pcm16 on <code>/v1/audio/speech</code> raw PCM and <code>pcm_stream</code> responses</td>
+</tr>
+<tr>
+<td><code>X-Audio-Sample-Rate</code></td>
+<td>out, engine</td>
+<td>output sample rate in Hz (24000) on <code>/v1/audio/speech</code> audio responses</td>
+</tr>
+<tr>
+<td><code>X-Audio-Channels</code></td>
+<td>out, engine</td>
+<td>channel count (1) on <code>/v1/audio/speech</code> audio responses</td>
+</tr>
+<tr>
+<td><code>X-Voice-Id</code></td>
+<td>out, engine</td>
+<td>resolved voice preset id on <code>/v1/audio/speech</code> and <code>/v1/voices/preview</code> responses</td>
+</tr>
+<tr>
+<td><code>X-Wav</code></td>
+<td>out, engine</td>
+<td>1 on <code>/v1/audio/speech</code> and <code>/v1/voices/preview</code> WAV responses</td>
+</tr>
 </tbody>
 </table>
 <!-- /generated -->
@@ -2769,6 +2845,12 @@
 <td><code>server/setup_api.py</code></td>
 </tr>
 <tr>
+<td><code>not_implemented</code></td>
+<td>in the body</td>
+<td>speech synthesis not available for loaded model</td>
+<td><code>server/app.py</code>, <code>server/omni_realtime.py</code></td>
+</tr>
+<tr>
 <td><code>not_installed</code></td>
 <td>404</td>
 <td>{...} has no weights on this box</td>
@@ -2797,6 +2879,12 @@
 <td>422</td>
 <td>{...}: a whole number from {...} to {...}</td>
 <td><code>server/setup/estimate.py</code></td>
+</tr>
+<tr>
+<td><code>server_error</code></td>
+<td>in the body</td>
+<td>empty speech stream</td>
+<td><code>server/app.py</code></td>
 </tr>
 <tr>
 <td><code>shared</code></td>
