@@ -58,7 +58,14 @@ set -euo pipefail
 # Pinned versions
 # ---------------------------------------------------------------------------------------------
 
-# The engine release. v0.26.0 adds Tencent's Hy4.1-flash (~220B total / ~11B active MoE with four
+# The engine release. v0.27.0 adds OpenBMB's MiniCPM-o 5.5 Full Omni (~36B total / ~3B active
+# hybrid GDN+GQA MoE with 27L SigLIP vision, 24L Whisper audio input, 20L Llama causal TTS, bundled
+# 24 kHz Flow/HiFT causal vocoder, TVOC v1 voice registry, and RFC 6455 /v1/realtime full-duplex
+# WebSocket) via two standalone public EXL3 packs (3.60 and 2.65 bpw), Hy4.1-flash V2 H8 packs
+# (3.65 and 4.18 bpw) with mixed-rate SM121a MoE kernels and unified-memory pacing, NemoChonk
+# PhaseAttn-style packed KV with key gain and setup wizard selection (#198..#200), native FITQ
+# 1.0/2.0 loading for Qwen4-35B-A3B (#195), and model-free setup mode with on-demand Wren install
+# (#197); v0.26.0 adds Tencent's Hy4.1-flash (~220B total / ~11B active MoE with four
 # 64B-parameter SSD Engram tables using target="stored", 27-layer SigLIP2 vision tower, two-mode
 # reasoning template, and an embedded 5-layer DFly2.1 block-8 drafter with fuse012,
 # sample_from_anchor, rank-128 logit_correction, and Q=7 split-K CUDA Flash-MLA) via one standalone
@@ -150,7 +157,7 @@ set -euo pipefail
 # engines. The raw path (X-Tandem: raw) decodes as in v0.3.0; v0.2.0-staircut is the StairCut paper's
 # version (merge c111fa7).
 # Any tag, branch or commit of the repository works here (TANDEM_REF=main for the newest code).
-TANDEM_REF="${TANDEM_REF:-v0.26.0}"
+TANDEM_REF="${TANDEM_REF:-v0.27.0}"
 TANDEM_REPO="${TANDEM_REPO:-https://github.com/TandemLLM/TandemEngine.git}"
 
 # The weights. The base checkpoint gives every tensor the NVFP4 overlays do not replace

@@ -50,7 +50,7 @@ Both packs passed an independent 9-category stress and edge-case certification c
 
 - `POST /v1/chat/completions`: supports multimodal `image_url`, `input_audio` (base64 WAV or PCM16), native XML tool calling, and spoken replies via `modalities: ["text", "audio"]` + `audio: {"voice": "...", "format": "wav"|"pcm"}`.
 - `POST /v1/audio/speech`: standalone text-to-speech returning `wav`, raw `pcm`, streaming `pcm_stream` (`24 kHz` mono PCM16), or JSON speech `codes`.
-- `GET /v1/voices`, `POST /v1/voices`, `POST /v1/voices/preview`, `DELETE /v1/voices/{id}`: TVOC v1 voice preset registry with OpenAI voice aliases (`alloy`, `nova`, `echo`, `shimmer`) and persistent custom voice cloning.
+- `GET /v1/voices`, `POST /v1/voices`, `POST /v1/voices/preview`, `DELETE /v1/voices/{id}` (also aliased at `/v1/audio/voices*`): TVOC v1 voice preset registry with OpenAI voice aliases (`alloy`, `nova`, `echo`, `shimmer`) and persistent custom voice cloning.
 - `GET /v1/realtime`: RFC 6455 WebSocket full-duplex audio/video conversation with binary `tag=17` media units, binary `tag=3` `24 kHz` PCM16 output, barge-in (`duplex.interrupt`), `duplex.text_inject`, `duplex.tool_result`, and `duplex.reset`.
 
 ## Running
