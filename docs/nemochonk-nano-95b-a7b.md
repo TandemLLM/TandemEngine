@@ -28,9 +28,15 @@ keep their K/V rows; `NEMOCHONK_DSA_KV` picks how the DSA indexer keeps its own 
 | | `bf16` | 8,192 | exact; the draft head's format |
 | | `phase2` | 1,056 | PhaseAttn-style: carrier subtraction, water-filling weights, randomized Hadamard, 2-bit 4-D Gaussian codebook, one fp16 scale a row |
 | | `phase15` | 800 | the same with a 1.5-bit codebook |
-| `NEMOCHONK_SMQA_KV_GAIN` | unset (default) | 0 | multiplies the logits on packed rows by 1 / the codebook's shrinkage (1.1099 for `phase2`, 1.2291 for `phase15`); unset means `auto` for `phase2` and `phase15` and off for the others; `auto`, `off` or a number |
+| `NEMOCHONK_SMQA_KV_GAIN` | unset (default) | 0 | multiplies the logits on packed rows by 1 / the codebook's shrinkage (1.1099 for `phase2`, 1.2291 for `phase15`); unset means `auto` for a layer whose own format is `phase2` or `phase15` and off for the others; `auto`, `off` or a number applies to every layer |
 | `NEMOCHONK_DSA_KV` | `fp8` (default) | 1,056 | the indexer's 128-wide keys in FP8 |
 | | `phase3` | 400 | the same codec at 3 bits, the paper's threshold for the indexer |
+
+`NEMOCHONK_SMQA_KV` may also name a format per layer: `phase15@3,7` gives layers 3 and 7 the
+1.5-bit format and leaves the other sparse layers at FP8, and `phase15,phase2@22,27,32` is a mix
+(every sparse layer at 1.5 bits, those three at 2 bits, 896 bytes a token). Each layer builds its
+own codec and its own key gain. A value that names a layer the model does not have as a sparse MQA
+layer, or that is none of these shapes, stops the engine with a message.
 
 The phase formats follow PhaseAttn (https://github.com/jacksonjp0311-gif/phase-attn, MIT; see
 NOTICE). The gauge (per-channel means and weights) is fitted on the first block of tokens of a

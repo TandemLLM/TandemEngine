@@ -629,23 +629,89 @@ def test_the_key_gain_knob_parses_and_refuses_garbage():
 
 def test_nemochonk_kv_gain_settings_wiring(monkeypatch):
     """NEMOCHONK_SMQA_KV_GAIN resolves through engine/settings.py in describe.py; unset it follows
-    the format (auto for 2 bits and 1.5 bits, off for the others)."""
+    the layer's own format (auto for 2 bits and 1.5 bits, off for the others)."""
     from engine.models.nemochonk import describe as D
     for var in ("TANDEM_ENGINE_NEMOCHONK_SMQA_KV_GAIN", "QWEN38_NEMOCHONK_SMQA_KV_GAIN",
                 "TANDEM_ENGINE_NEMOCHONK_SMQA_KV", "QWEN38_NEMOCHONK_SMQA_KV"):
         monkeypatch.delenv(var, raising=False)
-    assert D._smqa_kv_gain() is None
+    assert D._smqa_kv_gain() is None and D._smqa_kv_gain(27) is None
     monkeypatch.setenv("TANDEM_ENGINE_NEMOCHONK_SMQA_KV", "phase2")
-    assert D._smqa_kv_gain() == "auto"
+    assert D._smqa_kv_gain() == "auto" and D._smqa_kv_gain(27) == "auto"
     monkeypatch.setenv("TANDEM_ENGINE_NEMOCHONK_SMQA_KV", "phase15")
-    assert D._smqa_kv_gain() == "auto"
+    assert D._smqa_kv_gain() == "auto" and D._smqa_kv_gain(27) == "auto"
     monkeypatch.setenv("TANDEM_ENGINE_NEMOCHONK_SMQA_KV", "phase3")
     assert D._smqa_kv_gain() is None
+    monkeypatch.setenv("TANDEM_ENGINE_NEMOCHONK_SMQA_KV", "phase15,phase2@22,27,32")
+    assert D._smqa_kv_gain() == "auto"                                   # the base
+    assert D._smqa_kv_gain(3) == "auto" and D._smqa_kv_gain(22) == "auto"   # each layer's own format
+    monkeypatch.setenv("TANDEM_ENGINE_NEMOCHONK_SMQA_KV", "phase15,phase3@22")
+    assert D._smqa_kv_gain(3) == "auto" and D._smqa_kv_gain(22) is None
     monkeypatch.setenv("TANDEM_ENGINE_NEMOCHONK_SMQA_KV", "phase2")
     monkeypatch.setenv("TANDEM_ENGINE_NEMOCHONK_SMQA_KV_GAIN", " OFF ")
-    assert D._smqa_kv_gain() == "off"
+    assert D._smqa_kv_gain() == "off" and D._smqa_kv_gain(27) == "off"
     monkeypatch.setenv("TANDEM_ENGINE_NEMOCHONK_SMQA_KV_GAIN", "auto")
-    assert D._smqa_kv_gain() == "auto"
+    assert D._smqa_kv_gain() == "auto" and D._smqa_kv_gain(27) == "auto"
+
+
+def test_the_kv_format_can_name_layers(monkeypatch):
+    """NEMOCHONK_SMQA_KV may name a format per sparse layer: `phase15@3,7` leaves the rest at fp8,
+    `phase15,phase2@22,27,32` is a mix (1.5 bits everywhere, 2 bits on three layers). A value that
+    is none of these shapes fails instead of quietly meaning something else."""
+    from engine.models.nemochonk import describe as D
+    sparse = (3, 7, 12, 17, 22, 27, 32, 36)
+    for var in ("TANDEM_ENGINE_NEMOCHONK_SMQA_KV", "QWEN38_NEMOCHONK_SMQA_KV"):
+        monkeypatch.delenv(var, raising=False)
+    assert D._smqa_kv_format() is None and D._smqa_kv_format(3) is None
+    monkeypatch.setenv("TANDEM_ENGINE_NEMOCHONK_SMQA_KV", "phase2")
+    assert D._smqa_kv_format() == "phase2"
+    assert [D._smqa_kv_format(layer) for layer in sparse] == ["phase2"] * 8
+    monkeypatch.setenv("TANDEM_ENGINE_NEMOCHONK_SMQA_KV", " PHASE15 ")
+    assert [D._smqa_kv_format(layer) for layer in sparse] == ["phase15"] * 8
+    monkeypatch.setenv("TANDEM_ENGINE_NEMOCHONK_SMQA_KV", "phase15@3,7")
+    assert D._smqa_kv_format(3) == "phase15" and D._smqa_kv_format(7) == "phase15"
+    assert D._smqa_kv_format(22) is None and D._smqa_kv_format() is None
+    monkeypatch.setenv("TANDEM_ENGINE_NEMOCHONK_SMQA_KV", "phase15,phase2@22,27,32")
+    assert D._smqa_kv_format() == "phase15"
+    assert [D._smqa_kv_format(layer) for layer in sparse] == \
+        ["phase15", "phase15", "phase15", "phase15", "phase2", "phase2", "phase2", "phase15"]
+    monkeypatch.setenv("TANDEM_ENGINE_NEMOCHONK_SMQA_KV", "phase15 @ 3, 7 ,3")
+    assert D._smqa_kv_format(3) == "phase15" and D._smqa_kv_format(22) is None   # spaces fold, repeats merge
+    monkeypatch.setenv("TANDEM_ENGINE_NEMOCHONK_SMQA_KV", "phase15,phase2@22")
+    D._smqa_kv_check(sparse)                              # a layer the model has
+    for bad in ("phase15,phase2", "phase15,", ",phase2", "@3", "phase15@", "phase15@x,,y", "phase15@²",
+                "bogus", "phase15,bogus@22", "phase15@3 7"):
+        monkeypatch.setenv("TANDEM_ENGINE_NEMOCHONK_SMQA_KV", bad)
+        with pytest.raises(ValueError, match="NEMOCHONK_SMQA_KV"):
+            D._smqa_kv_format(3)
+    monkeypatch.setenv("TANDEM_ENGINE_NEMOCHONK_SMQA_KV", "phase15@4")
+    with pytest.raises(ValueError, match="not a sparse MQA layer"):
+        D._smqa_kv_check(sparse)
+
+
+def test_the_model_gives_its_sparse_layers_their_own_format_and_gain(monkeypatch):
+    """describe() wires the per-layer format and gain into every sparse MQA op (the tiny family has
+    one such layer, block 2) and refuses a layer the model does not have."""
+    from families.nemochonk import build
+
+    def sparse_ops():
+        drv = build()
+        return [s.op for s in drv.rt.model.sites if isinstance(s.op, AttnSparseMQA)]
+
+    monkeypatch.setenv("TANDEM_ENGINE_NEMOCHONK_SMQA_KV", "fp8")
+    ops = sparse_ops()
+    assert len(ops) == 1 and ops[0].layer == 2 and ops[0].kv_format == "fp8" and ops[0].kv_gain is None
+    monkeypatch.setenv("TANDEM_ENGINE_NEMOCHONK_SMQA_KV", "phase15")
+    ops = sparse_ops()
+    assert ops[0].kv_format == "phase15" and ops[0].kv_gain == "auto"
+    monkeypatch.setenv("TANDEM_ENGINE_NEMOCHONK_SMQA_KV", "phase2@2")
+    ops = sparse_ops()
+    assert ops[0].kv_format == "phase2" and ops[0].kv_gain == "auto"
+    monkeypatch.setenv("TANDEM_ENGINE_NEMOCHONK_SMQA_KV", "phase15,phase3@2")
+    ops = sparse_ops()
+    assert ops[0].kv_format == "phase3" and ops[0].kv_gain is None
+    monkeypatch.setenv("TANDEM_ENGINE_NEMOCHONK_SMQA_KV", "phase15@0")       # block 0 is a GDP layer
+    with pytest.raises(ValueError, match="not a sparse MQA layer"):
+        build()
 
 
 def test_the_gain_scales_the_packed_deviation_and_not_the_chunks_own():

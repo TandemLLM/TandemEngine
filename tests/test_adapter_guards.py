@@ -369,7 +369,7 @@ GOLDEN_FP4 = {
     # SPD-381 / RND-64: NemoChonk opt-in NEMOCHONK_ANCHOR_GRID, NEMOCHONK_OFF_THINK_PAIR, _WINDOW_MIN_CHUNK=193,
     # template_marks/assistant_end_id side-slot branch affinity, and opt-in PhaseAttn packed KV (NEMOCHONK_SMQA_KV/DSA_KV)
     # kv fidelity: the key gain for the packed KV formats (describe.py, attn_sparse_mqa.py); no stored row arithmetic changes.
-    "nemochonk": "49a81bc27a90012a724455e3b5a9c53f750dcd2b55da74f39a7b69da7be0dced",
+    "nemochonk": "d3eebb740eeb49f077f44bab36c20c200f45234fba2585bd164736c5018f0605",
     # Muse Glimmer 1.5 (meta-models/Muse-Glimmer-1.5-30B-NVFP4 + BF16 + EXL3-SC mul1): declarative description over
     # shared ops/passes/serving with sandwich-norm MuseResidual (weightless pow embed/qk norms, centered rsqrt 1e-5/1e-8
     # per-layer norms, uncentered pow final norm), 52L 3:1 SWA-2048/Global-NoPE gated GQA (32Q/2KV D=128, qk_scale 3.87),

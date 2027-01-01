@@ -71,10 +71,61 @@ def _prefill_window(grid: int) -> int:
     return max(_DEFAULT_PREFILL_WINDOW, (_DEFAULT_PREFILL_WINDOW * CHUNK_ROWS) // int(grid))
 
 
-def _smqa_kv_format() -> str | None:
-    """Optional packed KV format for NemoChonk sparse MQA layers (empty = default fp8)."""
-    raw = (_S.get("NEMOCHONK_SMQA_KV") or "").strip().lower()
-    return raw or None
+#: the KV formats a value may name (the op checks its own format; this checks the whole value first)
+_KV_FORMATS = ("fp8", "bf16", "phase2", "phase15", "phase3")
+
+
+def _smqa_kv_raw() -> str:
+    return (_S.get("NEMOCHONK_SMQA_KV") or "").strip().lower()
+
+
+def _smqa_kv_parts() -> tuple[str | None, str | None, list[int] | None]:
+    """`(base, fmt, layers)` of the knob's value: `fmt` alone, `fmt@layers`, or `base,fmt@layers`
+    (`layers` is None when the value names none). Raises for a value that is none of these, so a
+    typo fails at start instead of quietly meaning something else."""
+    raw = _smqa_kv_raw()
+    if not raw:
+        return None, None, None
+    head, at, layers = raw.partition("@")
+    head = head.strip()
+    if "," in head:
+        base, _, fmt = (p.strip() for p in head.partition(","))
+        if not base or not fmt:
+            raise ValueError(f"NEMOCHONK_SMQA_KV: {raw!r} needs a format on both sides of the comma")
+    else:
+        base, fmt = None, head
+    for name in (base, fmt):
+        if name is not None and name not in _KV_FORMATS:
+            raise ValueError(f"NEMOCHONK_SMQA_KV: {name!r} is not one of {', '.join(_KV_FORMATS)}")
+    if not at:
+        if "," in head:
+            raise ValueError(f"NEMOCHONK_SMQA_KV: {raw!r} names two formats; the second needs a layer list after @")
+        return base, fmt, None
+    names = [p.strip() for p in layers.split(",")]
+    if not layers.strip() or any(not (p.isascii() and p.isdigit()) for p in names):
+        raise ValueError(f"NEMOCHONK_SMQA_KV: {raw!r} needs layer numbers after @, separated by commas")
+    return base, fmt, sorted({int(p) for p in names})
+
+
+def _smqa_kv_format(layer: int | None = None) -> str | None:
+    """Optional packed KV format for NemoChonk sparse MQA layers (empty = default fp8). With
+    `@layers` appended (`phase15@3,7`), only those layers use the format and the rest stay fp8.
+    `a,b@l1,l2` is a mix: every sparse layer uses `a`, the named ones `b`. Called without a layer
+    it answers the format of a layer the value does not single out (a plain value's, a mix's `a`)."""
+    base, fmt, layers = _smqa_kv_parts()
+    if layers is None:
+        return fmt
+    return fmt if layer in layers else base
+
+
+def _smqa_kv_check(sparse_layers) -> None:
+    """Refuse a value that names a layer this model does not have as a sparse MQA layer: it would
+    otherwise do nothing."""
+    _, _, layers = _smqa_kv_parts()
+    for layer in layers or []:
+        if layer not in sparse_layers:
+            raise ValueError(f"NEMOCHONK_SMQA_KV: layer {layer} is not a sparse MQA layer of this model "
+                             f"({', '.join(str(x) for x in sparse_layers)})")
 
 
 def _dsa_kv_format() -> str | None:
@@ -83,17 +134,16 @@ def _dsa_kv_format() -> str | None:
     return raw or None
 
 
-def _smqa_kv_gain() -> str | None:
+def _smqa_kv_gain(layer: int | None = None) -> str | None:
     """Key gain for the packed KV formats. The packed keys are shorter than the keys they stand for,
     so the logits on them come out too small by 1 - NMSE of the codebook; the gain puts the scale
-    back. Unset (the default) means `auto` for the 2-bit and 1.5-bit formats and off for the others:
-    at 1.5 bits the gain turns a wrong single-key answer into a right one, at 2 bits it brings the
-    right key's log-probability closer to FP8's and keeps a per-layer mix robust. `auto` = 1 / the
-    codebook's shrinkage, `off` = the logits as they come, or a number."""
+    back. Unset (the default) means `auto` for a layer whose own format is 2 bits or 1.5 bits and
+    off for the others. `auto` = 1 / the codebook's shrinkage, `off` = the logits as they come, or
+    a number (an explicit value applies to every layer)."""
     raw = (_S.get("NEMOCHONK_SMQA_KV_GAIN") or "").strip().lower()
     if raw:
         return raw
-    return "auto" if _smqa_kv_format() in ("phase2", "phase15") else None
+    return "auto" if _smqa_kv_format(layer) in ("phase2", "phase15") else None
 
 
 def _window_min_chunk() -> int:
@@ -198,7 +248,7 @@ def describe(
     dev = torch.device(device)
     dt = loaded.embed.dtype
     exact_chunk = _S.get("NEMOCHONK_EXACT_CHUNK") == "1"
-    smqa_kv_format = _smqa_kv_format()
+    _smqa_kv_check([s.block_idx for s in cfg.block_specs if not s.is_linear_attention])
     dsa_kv_format = _dsa_kv_format()
 
     # Strict format precedence: Exl3, MXFP4, MXFP8, row-invariant BF16 (never permissive Nvfp4 first)
@@ -258,8 +308,8 @@ def describe(
                 head_dim=cfg.head_dim,
                 fp8_kv_cache=cfg.dsa_fp8_kv_cache,
                 dtype=dt,
-                kv_format=smqa_kv_format,
-                kv_gain=_smqa_kv_gain(),
+                kv_format=_smqa_kv_format(bi),
+                kv_gain=_smqa_kv_gain(bi),
             )
 
         mixer_open = {"read_logit": blk["attn_read_logit"], "norm": blk["attn_norm"]}
@@ -588,7 +638,7 @@ def serve(a, ctx) -> dict:
     has_exl3 = bool((_S.get("NEMOCHONK_EXL3") or "").strip())
     has_exp = bool((_S.get("NEMOCHONK_EXL3_EXPERTS") or "").strip())
     wi["format"] = "exl3" if (has_exl3 and has_exp) else ("exl3+mxfp4" if has_exl3 else "mxfp4+mxfp8")
-    smqa_kv = _smqa_kv_format()
+    smqa_kv = _smqa_kv_raw()
     dsa_kv = _dsa_kv_format()
     if smqa_kv or dsa_kv:
         base_kv = smqa_kv or wi.get("kv_cache", "fp8_group128_528b")
