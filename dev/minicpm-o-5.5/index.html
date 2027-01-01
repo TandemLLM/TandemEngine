@@ -2043,7 +2043,7 @@
 <ul>
 <li><code>POST /v1/chat/completions</code>: supports multimodal <code>image_url</code>, <code>input_audio</code> (base64 WAV or PCM16), native XML tool calling, and spoken replies via <code>modalities: ["text", "audio"]</code> + <code>audio: {"voice": "...", "format": "wav"|"pcm"}</code>.</li>
 <li><code>POST /v1/audio/speech</code>: standalone text-to-speech returning <code>wav</code>, raw <code>pcm</code>, streaming <code>pcm_stream</code> (<code>24 kHz</code> mono PCM16), or JSON speech <code>codes</code>.</li>
-<li><code>GET /v1/voices</code>, <code>POST /v1/voices</code>, <code>POST /v1/voices/preview</code>, <code>DELETE /v1/voices/{id}</code>: TVOC v1 voice preset registry with OpenAI voice aliases (<code>alloy</code>, <code>nova</code>, <code>echo</code>, <code>shimmer</code>) and persistent custom voice cloning.</li>
+<li><code>GET /v1/voices</code>, <code>POST /v1/voices</code>, <code>POST /v1/voices/preview</code>, <code>DELETE /v1/voices/{id}</code> (also aliased at <code>/v1/audio/voices*</code>): TVOC v1 voice preset registry with OpenAI voice aliases (<code>alloy</code>, <code>nova</code>, <code>echo</code>, <code>shimmer</code>) and persistent custom voice cloning.</li>
 <li><code>GET /v1/realtime</code>: RFC 6455 WebSocket full-duplex audio/video conversation with binary <code>tag=17</code> media units, binary <code>tag=3</code> <code>24 kHz</code> PCM16 output, barge-in (<code>duplex.interrupt</code>), <code>duplex.text_inject</code>, <code>duplex.tool_result</code>, and <code>duplex.reset</code>.</li>
 </ul>
 <h2 id="running">Running<a class="headerlink" href="#running" title="Permanent link">&para;</a></h2>
