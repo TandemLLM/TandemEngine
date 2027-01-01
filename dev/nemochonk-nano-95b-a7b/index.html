@@ -2038,8 +2038,10 @@ adds back unscaled, is not scaled either.</p>
   keys once into a transient FP8 buffer and scans that.</li>
 </ul>
 <p>Measured on one DGX Spark (GB10) with <code>nemochonk-exl3-h2-mxfp4</code>: five passkeys planted in 255,535
-and 508,517 tokens of filler, thinking off, greedy. The per-token figure is the KV pool's peak
-committed bytes during the 512k run minus the 256k run, over the tokens between them.</p>
+and 508,517 tokens of filler, thinking off, greedy. The per-token figure is the growth of the KV
+pool's peak committed bytes from the 256k run to the 512k run, over the 508,517 tokens of the 512k
+run: the pool still holds the 256k run's state while the 512k one fills, so that growth is the 512k
+run's own cache.</p>
 <table>
 <thead>
 <tr>
@@ -2090,6 +2092,13 @@ committed bytes during the 512k run minus the 256k run, over the tokens between 
 decoding the rows a chunk selects. The <code>phase15</code> row was measured with the decode-rows kernel and
 the BF16 attention, before the decode-inside-attention kernel was added. The packed indexer is a
 memory trade: 0.7 KB a token less, 20–35 % slower in this implementation.</p>
+<p>The setup wizard offers these formats as <strong>KV cache format</strong> (the Methods step): FP8, BF16, the two
+packed formats, and each of them with 3-bit indexer keys. Every option states its bytes a token (the
+sparse layers' K and V plus the indexer keys, which the estimate then uses) and what it costs in
+prefill and decode. Those costs were measured on the H2 + MXFP4 profile on one DGX Spark at 256k and
+512k tokens; other models and quantisations will differ. The field belongs to this model's entry
+alone, and an option may name the weight profiles it works with (<code>profiles</code>), which the wizard then
+refuses with the others.</p>
 <h2 id="packs-and-collection">Packs and collection<a class="headerlink" href="#packs-and-collection" title="Permanent link">&para;</a></h2>
 <p>All three packs are public on Hugging Face with no token needed in <a href="https://huggingface.co/collections/0xBakeer/nemochonk-nano-95b-a7b-exl3-for-tandemllm-6b255072b7c63ab4a5b0a106">one Hugging Face collection</a> (<code>NemoChonk-Nano-95B-A7B: EXL3 for TandemLLM</code>). Each standalone pack bundles the non-expert base trunk, MTP weights, 30-layer Pixtral vision tower, tokenizer, EXL3 trunk, 5-bit EXL3 output head, 48k NVFP4 draft head, and EXL3 routed experts so TandemEngine auto-detects and loads it directly from <code>--model</code>.</p>
 <table>
