@@ -11276,7 +11276,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(*identity_mod.answer(STATE, served_name, weights_profile))
         if path == "/v1/realtime":
             return omni_realtime_mod.upgrade_and_serve(self, STATE.get("duplex"))
-        if path == "/v1/voices":
+        if path in ("/v1/voices", "/v1/audio/voices"):
             voices = STATE.get("voices")
             if voices is None:
                 return self._json(501, {"error": {"message": "voices not available for loaded model",
@@ -11354,13 +11354,14 @@ class Handler(BaseHTTPRequestHandler):
         if self._chat("DELETE"):
             return
         path = self.path.split("?")[0].rstrip("/")
-        if path.startswith("/v1/voices/"):
+        if path.startswith("/v1/voices/") or path.startswith("/v1/audio/voices/"):
             voices = STATE.get("voices")
             if voices is None:
                 return self._json(501, {"error": {"message": "voices not available for loaded model",
                                                   "type": "not_implemented"}})
             from urllib.parse import unquote
-            vid = unquote(path[len("/v1/voices/"):])
+            prefix = "/v1/audio/voices/" if path.startswith("/v1/audio/voices/") else "/v1/voices/"
+            vid = unquote(path[len(prefix):])
             code, res = voices.delete(vid)
             return self._json(code, res)
         if path == "/v1/dashboard/session":
@@ -11496,14 +11497,14 @@ class Handler(BaseHTTPRequestHandler):
                 _account(rec)
             return self._json(400, {"error": {"message": f"bad json: {exc}",
                                               "type": "invalid_request_error"}})
-        if path == "/v1/voices":
+        if path in ("/v1/voices", "/v1/audio/voices"):
             voices = STATE.get("voices")
             if voices is None:
                 return self._json(501, {"error": {"message": "voices not available for loaded model",
                                                   "type": "not_implemented"}})
             code, res = voices.register(body)
             return self._json(code, res)
-        if path == "/v1/voices/preview":
+        if path in ("/v1/voices/preview", "/v1/audio/voices/preview"):
             if isinstance(body, dict) and not body.get("input"):
                 body = dict(body, input="Hello, this is a preview of the selected voice.")
             return self._handle_speech(body)

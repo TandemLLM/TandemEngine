@@ -40,6 +40,11 @@ def snapshot(state, weights, host_available, now=None):
         profile = None
     features = {"vision": state.get("vision") is not None, "speculation": state.get("drafter") is not None,
                 "graphs": bool(getattr(state.get("engine"), "gc", None))}
+    omni = state.get("omni_caps")
+    if isinstance(omni, dict) and omni:
+        for k in ("audio_in", "audio_out", "tts", "speech_streaming", "realtime_duplex"):
+            if k in omni:
+                features[k] = bool(omni[k])
     features = {k: v if loaded else None for k, v in features.items()}
     limits = {"slots": (len(slots) or 1) if loaded else 0,
               "context": state.get("max_len") if loaded else None}

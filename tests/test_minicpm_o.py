@@ -254,6 +254,28 @@ def test_omni_audio_collect_and_compat_and_model_card():
     assert ann["capabilities"]["audio_in"] is True and ann["capabilities"]["audio_out"] is True
     assert ann["capabilities"]["realtime_path"] == "/v1/realtime"
 
+    # /v1/capabilities snapshot exposes Omni features for TandemApp call/realtime readiness
+    from server import capabilities as caps_mod
+    snap = caps_mod.snapshot(
+        {"engine": object(), "vision": object(), "drafter": object(),
+         "max_len": 65536, "version": "0.26.0", "omni_caps": facts["omni_caps"]},
+        {"name": "minicpm-o-5.5-exl3-3.60", "format": "exl3"},
+        host_available=64 << 30,
+        now=1000.0,
+    )
+    assert snap["features"]["audio_in"] is True
+    assert snap["features"]["audio_out"] is True
+    assert snap["features"]["tts"] is True
+    assert snap["features"]["speech_streaming"] is True
+    assert snap["features"]["realtime_duplex"] is True
+    plain = caps_mod.snapshot(
+        {"engine": object(), "vision": None, "drafter": None, "max_len": 65536},
+        {"name": "plain", "format": "exl3"},
+        host_available=64 << 30,
+        now=1000.0,
+    )
+    assert set(plain["features"].keys()) == {"vision", "speculation", "graphs"}
+
 
 def test_engine_reset_clears_mrope_delta_and_mm():
     from engine.models.flashnext.ref import FNState
