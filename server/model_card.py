@@ -102,10 +102,15 @@ def card(facts: dict, models_dir: str | None = None) -> dict:
     efforts = facts.get("effort_caps") or {}
     caps["effort_levels"] = (["off", *[k for k in ("low", "medium", "high", "xhigh")
                                        if k in efforts]] if caps["thinking"] else [])
+    omni = facts.get("omni_caps")
+    if isinstance(omni, dict) and omni:
+        for k in ("audio_in", "audio_out", "tts", "speech_streaming", "realtime_duplex"):
+            if k in omni:
+                caps[k] = bool(omni[k])
     max_len = int(facts.get("max_len") or 0)
     limit = int(c.get("context_limit") or 0)
     window = min(x for x in (max_len, limit) if x) if (max_len or limit) else None
-    return {
+    out = {
         "backend": "engine", "kind": "engine",
         "label": c.get("label") or facts.get("label") or "",
         "model": c.get("model"),
@@ -120,6 +125,12 @@ def card(facts: dict, models_dir: str | None = None) -> dict:
         # it never has the server leave the oldest out (SRV-676); None without the vision tower
         "max_images": int(facts.get("max_images") or 0) or None if caps["vision"] else None,
     }
+    if isinstance(omni, dict) and omni:
+        for k in ("input_modalities", "output_modalities", "speech_formats",
+                  "realtime_path", "default_voice", "voices"):
+            if omni.get(k) is not None:
+                out[k] = omni[k]
+    return out
 
 
 def annotate(entries: list[dict], facts: dict, models_dir: str | None = None) -> list[dict]:
@@ -130,5 +141,23 @@ def annotate(entries: list[dict], facts: dict, models_dir: str | None = None) ->
     extra: dict = {"tandem": t}
     if isinstance(t.get("context_length"), int) and t["context_length"] > 0:
         extra["max_model_len"] = t["context_length"]
+    omni = facts.get("omni_caps")
+    if isinstance(omni, dict) and omni:
+        extra["capabilities"] = {
+            "vision": bool(t["capabilities"].get("vision")),
+            "audio_in": bool(omni.get("audio_in")),
+            "audio_out": bool(omni.get("audio_out")),
+            "tts": bool(omni.get("tts")),
+            "speech_streaming": bool(omni.get("speech_streaming")),
+            "realtime_duplex": bool(omni.get("realtime_duplex")),
+            "tools": bool(t["capabilities"].get("tools")),
+            "thinking": bool(t["capabilities"].get("thinking")),
+            "input_modalities": list(omni.get("input_modalities") or ["text"]),
+            "output_modalities": list(omni.get("output_modalities") or ["text"]),
+            "speech_formats": list(omni.get("speech_formats") or []),
+            "realtime_path": omni.get("realtime_path"),
+            "default_voice": omni.get("default_voice"),
+            "voices": list(omni.get("voices") or []),
+        }
     return [{**extra, **e} if isinstance(e, dict) and "tandem" not in e else e
             for e in entries]

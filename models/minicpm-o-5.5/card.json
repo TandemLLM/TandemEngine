@@ -1,0 +1,14 @@
+{
+  "model": "minicpm-o-5.5",
+  "label": "MiniCPM-o 5.5",
+  "packs": ["minicpm-o-5.5-*", "minicpm-o-5_5-*"],
+  "context_limit": 262144,
+  "max_output": 32768,
+  "capabilities": {
+    "thinking": true,
+    "tools": true,
+    "vision": true,
+    "structured": true,
+    "parallel_tool_calls": true
+  }
+}

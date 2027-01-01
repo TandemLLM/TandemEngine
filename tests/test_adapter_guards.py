@@ -387,6 +387,11 @@ GOLDEN_FP4 = {
     # & 2-stage FP32 Router+Top-6, family-local runtime/commit guards, WindowJointServing, and lossless xml_exact tools.
     # ENG-685: move CUDA kernel/precapture dispatch out of describe.py into kernels.py (zero arithmetic change)
     "cascade3": "908365ee77cc0e71ff58144548cac1aa4f48be994853c2755be8ef835d1f21ae",
+    # MiniCPM-o 5.5 (openbmb/MiniCPM-o-5_5, EXL3 3.60 & 2.65 Full Omni): 40L hybrid (30 GDN + 10 gated 16Q/2KV D=256
+    # GQA + 256E top-8 MoE + 1 shared) subclassing FlashNextEngine with FP16 GEMV lm_head, 27L mid-merge SigLIP ViT +
+    # 16x resampler + Canvas 3D M-RoPE, 24L Whisper-medium audio encoder, 20L Llama causal TTS decoder, 24 kHz Flow/HiFT
+    # causal neural vocoder, TVOC v1 voice registry, and /v1/realtime full-duplex WebSocket session engine.
+    "minicpm_o": "4425858900913ae8bbe130c2e03f838117f40536c92327d7fe7b1024d7a95817",
 }
 #: adapters the refactor may move once (the coordinator's OK, 2026-10-22): Flint's knobs leave the shared
 #: table and its kernels take the generic launch option

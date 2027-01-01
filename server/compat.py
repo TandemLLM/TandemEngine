@@ -174,12 +174,17 @@ def request_shape(body: dict, chat: bool, system_first: bool = True) -> None:
     max_tokens(body)
 
 
-def check(body: dict, chat: bool, structured: bool = False) -> None:
+def check(body: dict, chat: bool, structured: bool = False, audio_out: bool = False) -> None:
     """Refuse what the engine cannot serve, naming the field. Everything else passes.
-    `structured`: the server compiles constraints, so the JSON response formats work."""
+    `structured`: the server compiles constraints, so the JSON response formats work.
+    `audio_out`: the loaded model serves audio output (`modalities: ["text", "audio"]` and `audio`)."""
     table = CHAT_FIELDS if chat else COMPLETION_FIELDS
     for name, disp in table.items():
         if disp == REFUSED and body.get(name) is not None:
+            if name == "audio" and chat and audio_out:
+                if not isinstance(body.get("audio"), dict):
+                    raise Refusal("audio", "audio must be an object")
+                continue
             hint = {"functions": "; use tools", "function_call": "; use tool_choice"}.get(name, "")
             raise Refusal(name, f"{name} is not supported by this engine{hint}")
     n = _int(body, "n", 1, MAX_N, 1)
@@ -194,8 +199,14 @@ def check(body: dict, chat: bool, structured: bool = False) -> None:
                                              f"({', '.join(ok)})")
     if chat:
         mods = body.get("modalities")
-        if mods is not None and list(mods) != ["text"]:
-            raise Refusal("modalities", "text is the only modality this engine serves")
+        if mods is not None:
+            if not isinstance(mods, list) or not mods:
+                raise Refusal("modalities", "modalities must be a non-empty list")
+            allowed_mods = {"text", "audio"} if audio_out else {"text"}
+            if not set(mods).issubset(allowed_mods):
+                msg = ("supported modalities are text and audio" if audio_out
+                       else "text is the only modality this engine serves")
+                raise Refusal("modalities", msg)
         lp = body.get("logprobs")
         if lp is not None and not isinstance(lp, bool):
             raise Refusal("logprobs", "logprobs must be true or false")

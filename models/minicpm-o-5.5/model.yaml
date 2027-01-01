@@ -1,0 +1,463 @@
+# MiniCPM-o 5.5 in TandemEngine: setup guide registry entry (schema 1).
+schema: 1
+id: minicpm-o-5.5
+name: MiniCPM-o 5.5
+family: MiniCPM-o
+engine: minicpm_o
+params: ~36B total (30B hybrid GDN+GQA MoE trunk + 5 Omni towers + causal vocoder), ~3B active
+recommended: false
+order: 24
+pitch: OpenBMB's full-duplex any-to-any Omni MoE model with vision, Whisper audio input, 20-layer Llama speech decoder,
+  24 kHz causal neural vocoder, and /v1/realtime full-duplex voice/video conversation in one standalone EXL3 pack.
+architecture: 40 hybrid decoder layers (30 Gated DeltaNet layers and 10 gated 16Q/2KV head_dim=256 full-attention GQA
+  layers with 3D Canvas M-RoPE, 20 KiB/tok BF16 KV), 256 routed MoE experts (top-8 + 1 shared expert, moe_intermediate 512),
+  canonical BF16 untied lm_head (vocab 248,168), 27-layer mid-merge SigLIP vision tower with 16x resampler, 24-layer
+  Whisper-medium audio encoder with ReLU projector and 5x pooling, 20-layer Llama causal speech-code TTS decoder, and
+  bundled Flow-Matching + Causal HiFT 24 kHz neural vocoder.
+license: Apache-2.0 (see openbmb/MiniCPM-o-5_5 on Hugging Face; TandemEngine is AGPL-3.0 or commercial).
+icon: null
+links:
+- label: Model card
+  url: https://huggingface.co/openbmb/MiniCPM-o-5_5
+- label: EXL3 3.60 bpw pack
+  url: https://huggingface.co/0xBakeer/TandemLLM-MiniCPM-o-5_5-EXL3-3.60
+- label: EXL3 2.65 bpw pack
+  url: https://huggingface.co/0xBakeer/TandemLLM-MiniCPM-o-5_5-EXL3-2.65
+devices:
+- id: dgx-spark
+  label: NVIDIA DGX Spark (128 GB unified memory)
+  total_gib: 121.63
+  reserved_gib: 10.0
+  note: The GPU and CPU share unified memory. MemTotal reads 121.6 GiB of the 128 GB.
+assets:
+- id: qwen3.5-2b
+  label: Qwen3.5-2B (the narrator, and Wren)
+  path: ${HOME}/.qwen38-spark-engine/models/qwen3.5-2b/config.json
+  also: []
+  fetchable: true
+  protected: false
+  hf_repo: Qwen/Qwen3.5-2B
+  fetch:
+  - repo: Qwen/Qwen3.5-2B
+    files:
+    - '*.json'
+    - '*.safetensors'
+    - '*.jinja'
+    - merges.txt
+    - LICENSE
+    to: ${HOME}/.qwen38-spark-engine/models/qwen3.5-2b
+    gb: 4.57
+  source: Public on Hugging Face; downloaded for Wren when the narrator is on.
+- id: laya
+  label: Laya decision models
+  path: ${HOME}/.qwen38-spark-engine/deciders/laya/model.safetensors
+  also: []
+  fetchable: true
+  protected: false
+  hf_repo: convaiinnovations/laya
+  fetch:
+  - repo: convaiinnovations/laya
+    files:
+    - config.json
+    - rl_agent_config.json
+    - model.safetensors
+    - 'encoder/*'
+    - 'tokenizer/*'
+    - 'multilingual/*'
+    - 'typed-decisions/*'
+    to: ${HOME}/.qwen38-spark-engine/deciders/laya
+    gb: 2.35
+  source: Public on Hugging Face; downloads the three classifiers when Laya is on.
+profiles:
+- id: minicpm-o-5.5-exl3-3.60
+  label: EXL3 3.60 bpw (Full Omni)
+  format: exl3
+  bpw: 3.60
+  disk_gb: 22.07
+  weights_gib: 22.6
+  drafters_gib: 0.0
+  hf_repo: 0xBakeer/TandemLLM-MiniCPM-o-5_5-EXL3-3.60
+  hf_private: false
+  made_by: {kind: ours, name: 0xBakeer, github: 0xBakeer}
+  recommended: true
+  badges:
+  - recommended
+  quality:
+    kl_vs_bf16: 0.0092
+    top1_pct: 96.3
+    ppl: 4.462
+    date: '2026-12-31'
+    source: 'Direct same-engine FP32 BF16-vs-EXL3 evaluation against openbmb/MiniCPM-o-5_5 (b2edea78) across 74,285
+      pooled held-out assistant tokens in 6 domains (quality/kld_bf16_vs_exl3.json): mean KL 0.009185 (median 0.001940),
+      BF16 top-1 agreement 96.33 % (peaked 98.84 %), assistant PPL 4.4615 vs BF16 4.4431 (XML tool calls 100.00 % top-1,
+      thinking 97.75 %, code 97.81 %, conversation 97.23 %, omni-grounded 96.44 %). Audited 125,271/125,271 tensors
+      (30,720 routed 3.5-bit EXL3 groups, 250 6-bit dense groups, 1,391/1,391 canonical BF16 tensors SHA-256 matched,
+      0/10,240 zero-hit experts, 10/10 EOT checks passed).'
+  assets_required: []
+  note: 'Standalone Full Omni EXL3 3.60 bpw pack (22.07 GB disk: 19.98 GB trunk + canonical BF16 Omni shards + 2.02 GB
+    causal vocoder assets). Routed MoE experts sit at 3.5 bits (kb=35), dense trunk projections at 6 bits (kb=6), and
+    embed_tokens, lm_head, routers, norms, SigLIP ViT, Whisper audio encoder, and 20L Llama TTS stay in canonical BF16.'
+  max_window: 262144
+- id: minicpm-o-5.5-exl3-2.65
+  label: EXL3 2.65 bpw (Compact Omni)
+  format: exl3
+  bpw: 2.65
+  disk_gb: 18.04
+  weights_gib: 18.6
+  drafters_gib: 0.0
+  hf_repo: 0xBakeer/TandemLLM-MiniCPM-o-5_5-EXL3-2.65
+  hf_private: false
+  made_by: {kind: ours, name: 0xBakeer, github: 0xBakeer}
+  recommended: false
+  badges: []
+  quality:
+    kl_vs_bf16: 0.0295
+    top1_pct: 93.7
+    ppl: 4.535
+    date: '2026-12-31'
+    source: 'Direct same-engine FP32 BF16-vs-EXL3 evaluation against openbmb/MiniCPM-o-5_5 (b2edea78) across 74,285
+      pooled held-out assistant tokens in 6 domains (quality/kld_bf16_vs_exl3.json): mean KL 0.029482 (median 0.006741),
+      BF16 top-1 agreement 93.68 % (peaked 97.92 %), assistant PPL 4.5345 vs BF16 4.4431 (XML tool calls 100.00 % top-1,
+      thinking 96.54 %, code 95.80 %, conversation 94.76 %, omni-grounded 94.86 %). Audited 125,271/125,271 tensors
+      (30,720 routed 2.5-bit EXL3 groups, 250 6-bit dense groups, 1,391/1,391 canonical BF16 tensors SHA-256 matched,
+      0/10,240 zero-hit experts, 10/10 EOT checks passed).'
+  assets_required: []
+  note: 'Compact Full Omni EXL3 2.65 bpw pack (18.04 GB disk: 15.95 GB trunk + canonical BF16 Omni shards + 2.02 GB
+    causal vocoder assets). Routed MoE experts sit at 2.5 bits (kb=25) with 6-bit dense trunk projections and lossless
+    BF16 Omni towers.'
+  max_window: 262144
+measurements:
+  build: 0.26.0
+  date: '2027-01-01'
+  method: 'Measured on NVIDIA DGX Spark GB10 (sm_121a) with TandemEngine (--max-len 65536 --parallel 4 --kv-pool on --drafter mtp).'
+  source: 'Live DGX Spark GB10 verification: EXL3-3.60 (21.00 GiB alloc, 14.0s trunk load, prefill 3,454-3,468 tok/s @ 2.7k-11k / 3,011 tok/s @ 45k, C1 decode 69.8-73.3 tok/s, C4 137.0 tok/s, TTS 0.24x RTF / 249 ms TTFA); EXL3-2.65 (17.00 GiB alloc, 11.6s trunk load, prefill 3,568 tok/s @ 2.7k / 3,105 tok/s @ 45k, C1 decode 72.9-73.2 tok/s, C4 149.5 tok/s, TTS 0.24x RTF / 221 ms TTFA).'
+  rows: []
+memory:
+  parts:
+  - id: engine
+    label: Engine state, Omni tower workspaces, and CUDA graphs (slot 0)
+    gib: 2.2
+    kind: fixed
+    source: 'Estimated fixed runtime overhead for MiniCPM-o 5.5 trunk + Vision/Whisper/TTS/Vocoder workspaces on DGX Spark.'
+  - id: allocator
+    label: Allocator reserve
+    gib: 1.5
+    kind: reserve
+    source: 'PyTorch CUDA caching allocator reserve with expandable_segments:True.'
+  sources:
+  - 'MiniCPM-o 5.5 EXL3 3.60/2.65 memory model on DGX Spark GB10.'
+  per_window_parts:
+  - id: prefill_workspace
+    label: Prefill workspace (chunk activations and dense GQA scratch)
+    bytes_per_token: 16384
+    max_gib: 3.5
+    kind: reserve
+    source: '16Q x head_dim 256 x 2 x 2 = 16 KiB/tok prompt attention scratch above the 1.5 GiB chunk floor.'
+components:
+- id: conductor
+  label: Chat (beta)
+  group: features
+  what: 'On: Chat tab with chatd and conductor session handling. Off (default): engine API and dashboard alone.'
+  default: false
+  required: false
+  memory_gib: 0.0
+  memory_max_gib: null
+  elastic: false
+  disk_gb: 0.1
+  depends_on: []
+  conflicts: []
+  knobs:
+    CONDUCTOR:
+      'on': 'on'
+      'off': raw
+    QSE_CONDUCTOR_CONFIG:
+      'on': ${HOME}/.qwen38-spark-engine/conductor
+      'off': 'off'
+    QSE_MODE:
+      'on': chat
+      'off': engine
+  assets: []
+  docs: docs/server.md
+  note: Off by default.
+- id: narrator
+  label: Narrator
+  group: roles
+  what: Small model that summarizes model thinking status in chat mode.
+  default: false
+  required: false
+  memory_gib: 3.6
+  memory_max_gib: null
+  elastic: true
+  disk_gb: 4.3
+  depends_on:
+  - conductor
+  conflicts: []
+  knobs:
+    TANDEM_ENGINE_NARRATOR_MODEL:
+      'on': qwen3.5-2b
+      'off': ''
+    TANDEM_ENGINE_NARRATOR_DIR:
+      'on': ${HOME}/.qwen38-spark-engine/models/qwen3.5-2b
+      'off': ''
+  assets:
+  - qwen3.5-2b
+  docs: docs/server.md
+  note: Qwen3.5-2B, 3.60 GiB in live memory split.
+- id: laya
+  label: Laya decision models
+  group: roles
+  what: Three tiny classifiers answering conductor routing questions.
+  default: false
+  with_parent: true
+  required: false
+  memory_gib: 1.6
+  memory_max_gib: null
+  elastic: false
+  disk_gb: 2.3
+  depends_on:
+  - conductor
+  conflicts: []
+  knobs:
+    TANDEM_ENGINE_DECIDER_MODELS:
+      'on': laya-english,laya-multilingual,laya-typed-decisions
+      'off': ''
+  assets:
+  - laya
+  docs: docs/server.md
+  note: Falls back to profile default effort when off.
+- id: prompt_cache
+  label: Conversation cache
+  group: caches
+  what: Keeps conversation state prefixes so multi-turn chats resume without re-prefilling.
+  default: true
+  required: false
+  memory_gib: 0.0
+  memory_max_gib: 2.5
+  elastic: true
+  disk_gb: 0.0
+  depends_on: []
+  conflicts: []
+  knobs:
+    RESIDENT_GB:
+      'on': '2.5'
+      'off': '0'
+  assets: []
+  docs: docs/caches.md
+  note: Resident prefix anchors.
+- id: state_store
+  label: State store
+  group: caches
+  what: Saves model states after short chats for instant reuse.
+  default: true
+  required: false
+  memory_gib: 0.0
+  memory_max_gib: 2.0
+  elastic: true
+  disk_gb: 0.0
+  depends_on: []
+  conflicts: []
+  knobs:
+    CACHE_GB:
+      'on': '2'
+      'off': '0'
+  assets: []
+  docs: docs/caches.md
+  note: null
+- id: response_cache
+  label: Response cache
+  group: caches
+  what: Answers identical greedy requests directly from memory.
+  default: false
+  required: false
+  memory_gib: 0.25
+  memory_max_gib: null
+  elastic: false
+  disk_gb: 0.0
+  depends_on: []
+  conflicts: []
+  knobs:
+    RESPONSE_CACHE:
+      'on': 'on'
+      'off': 'off'
+  assets: []
+  docs: docs/caches.md
+  note: Off on reference serving profiles.
+- id: disk_tier
+  label: Disk cache
+  group: disk
+  what: Keeps prompt starts on NVMe SSD so returning sessions resume quickly.
+  default: true
+  required: false
+  memory_gib: 0.0
+  memory_max_gib: null
+  elastic: false
+  disk_gb: 16.0
+  depends_on: []
+  conflicts: []
+  knobs:
+    QSE_DISK_CACHE:
+      'on': null
+      'off': 'off'
+  assets: []
+  docs: docs/caches.md
+  note: Scoped per profile; stale fingerprints are swept automatically.
+- id: nvme_spill
+  label: Session spill
+  group: disk
+  what: Spills paused conversations to SSD instead of dropping them.
+  default: true
+  required: false
+  memory_gib: 0.0
+  memory_max_gib: null
+  elastic: false
+  disk_gb: 64.0
+  depends_on:
+  - disk_tier
+  conflicts: []
+  knobs:
+    SESSION_SPILL:
+      'on': 'on'
+      'off': 'off'
+  assets: []
+  docs: docs/caches.md
+  note: Compressed up to SESSION_SPILL_GB inside disk cache folder.
+parallelism:
+  slots:
+    min: 1
+    max: 8
+    default: 4
+  window:
+    min: 8192
+    max: 262144
+    default: 65536
+    step: 4096
+  kv_pool:
+    default: true
+  floor_gb:
+    min: 10
+    max: 40
+    default: 15
+  kv_hard_floor_gb: 10
+  kv_bytes_per_token: 20480
+  typical_fill_tokens: 16384
+  side_slot_const_gib: 0.25
+  knobs:
+    slots: QSE_PARALLEL
+    window: MAX_LEN
+    side_window: QSE_SIDE_MAX_LEN
+    kv_pool: QSE_KV_POOL
+    floor_gb: QSE_PARALLEL_FLOOR_GB
+  fixed: {}
+methods:
+- id: reasoning_effort
+  label: Thinking effort
+  what: Controls default reasoning effort level when the client omits one.
+  type: enum
+  options:
+  - value: medium
+    label: on (medium, normal reasoning budget)
+  - value: 'off'
+    label: 'off'
+  default: medium
+  recommended: medium
+  knob: REASONING_EFFORT
+  docs: docs/server.md
+- id: default_max_tokens
+  label: Default answer length
+  what: Default max_tokens when a client does not specify one.
+  type: int
+  min: 1024
+  max: 262144
+  default: 32768
+  recommended: 32768
+  knob: DEFAULT_MAX_TOKENS
+  docs: docs/server.md
+- id: request_timeout
+  label: Request time limit
+  what: Maximum seconds per request.
+  type: int
+  min: 60
+  max: 14400
+  default: 3600
+  recommended: 3600
+  knob: REQUEST_TIMEOUT
+  docs: docs/server.md
+- id: max_queue
+  label: Queue length
+  what: Maximum queued requests waiting for a free slot.
+  type: int
+  min: 1
+  max: 64
+  default: 8
+  recommended: 8
+  knob: MAX_QUEUE
+  docs: docs/server.md
+- id: queue_timeout
+  label: Queue wait
+  what: Maximum seconds a request waits in the queue.
+  type: int
+  min: 10
+  max: 3600
+  default: 240
+  recommended: 240
+  knob: QUEUE_TIMEOUT
+  docs: docs/server.md
+advanced:
+- id: port
+  label: Port
+  what: The port the API and dashboard listen on.
+  type: int
+  min: 1024
+  max: 65535
+  default: 8000
+  recommended: 8000
+  knob: PORT
+  docs: docs/operations.md
+- id: host
+  label: Listen on
+  what: Bind to all interfaces or loopback only.
+  type: enum
+  options:
+  - value: 0.0.0.0
+    label: the whole network
+  - value: 127.0.0.1
+    label: this machine only
+  default: 0.0.0.0
+  recommended: 0.0.0.0
+  knob: HOST
+  docs: docs/operations.md
+- id: served_model
+  label: Raw engine name
+  what: Model name advertised by the raw engine endpoint.
+  type: string
+  pattern: ^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$
+  default: qwen38-spark-engine
+  recommended: qwen38-spark-engine
+  knob: SERVED_MODEL
+  docs: docs/server.md
+- id: dashboard_login
+  label: Dashboard login
+  what: Require admin password for the dashboard when set.
+  type: enum
+  options:
+  - value: 'off'
+    label: 'off'
+  - value: 'on'
+    label: 'on'
+  default: 'off'
+  recommended: 'off'
+  knob: QSE_DASHBOARD_LOGIN
+  docs: docs/server.md
+- id: admin_password
+  label: Admin password
+  what: Keep or generate an admin password in secrets.env.
+  type: enum
+  options:
+  - value: keep
+    label: keep as it is
+  - value: generate
+    label: generate one
+  default: keep
+  recommended: keep
+  knob: null
+  docs: docs/operations.md

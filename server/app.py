@@ -91,6 +91,8 @@ from server.api import auth as auth_mod  # noqa: E402
 from server.api import access as access_mod  # noqa: E402  (ENG-456 the HTTP token, allow-from)
 from server.pairing import http as pair_http  # noqa: E402  (ENG-448/SEC-10 pairing, ENG-450 mDNS)
 from server import images as images_mod  # noqa: E402
+from server import omni_audio as omni_audio_mod  # noqa: E402
+from server import omni_realtime as omni_realtime_mod  # noqa: E402
 from server import memlimits  # noqa: E402
 from server import gpu_health  # noqa: E402
 from server import engine_api  # noqa: E402  (SRV-747 the engine API's version in /health)
@@ -9020,14 +9022,16 @@ def build_prompt(body: dict, client: "thinking_mod.Client | None" = None, *, cou
     return ids.to(STATE["device"]), "text", False
 
 
-def _vision_context(ids: list[int], images: list, eng, on_encode=None) -> tuple:
-    """`(ids, mm)`: the prompt with each image's placeholder expanded to its rows and the request's
-    image context, as the served tower writes them: its own `context` (Super VL's RADIO tower:
-    `<img>` rows `</img>`, no rotary, engine/models/nemotron_h/vision.py), else engine/vision.py's
-    (the Qwen towers: the placeholder's rows and their three-axis rotary)."""
-    tower = STATE["vision"]
-    own = getattr(tower, "context", None)
+def _vision_context(ids: list[int], images: list, eng, on_encode=None,
+                    audios: list | None = None) -> tuple:
+    """`(ids, mm)`: the prompt with each image's (and optional audio's) placeholder expanded to its
+    rows and the request's multimodal context."""
+    tower = STATE.get("vision")
+    own = getattr(tower, "context", None) if tower is not None else None
     if own is not None:
+        if audios:
+            return own(ids, images, audios=audios, cache=STATE.get("image_cache"),
+                       on_encode=on_encode)
         return own(ids, images, cache=STATE.get("image_cache"), on_encode=on_encode)
     from engine.vision import MMContext, expand
     full, spans = expand(ids, images, tower.cfg.image_token_id, tower.cfg.spatial_merge_size)
@@ -9035,21 +9039,23 @@ def _vision_context(ids: list[int], images: list, eng, on_encode=None) -> tuple:
                            on_encode=on_encode)
 
 
-def _mm_prompt(prompt: torch.Tensor, images: list, rec=None, quiet: bool = False):
-    """The prompt with each image's one placeholder expanded to its rows, and the
-    request's `MMContext`. `rec.encoding` is the live view's "encoding image i of n"."""
+def _mm_prompt(prompt: torch.Tensor, images: list, rec=None, quiet: bool = False,
+               audios: list | None = None):
+    """The prompt with each image/audio placeholder expanded to its rows, and the
+    request's multimodal context. `rec.encoding` is the live view's "encoding image i of n"."""
     def on_encode(i, n):
         if rec is not None:
             rec.encoding = (i, n) if i is not None else None
 
-    ids, mm = _vision_context(prompt.tolist(), images, STATE["engine"], on_encode)
+    ids, mm = _vision_context(prompt.tolist(), images, STATE["engine"], on_encode, audios=audios)
     # SRV-546: what `_mm_collapse` and `_mm_text_pos` read of the expansion
     mm.n_text = int(prompt.numel())
-    mm.placeholder = int(STATE["vision"].cfg.image_token_id)
+    if STATE.get("vision") is not None:
+        mm.placeholder = int(STATE["vision"].cfg.image_token_id)
     if STATE.get("verbose") and not quiet:
         grids = ",".join("x".join(str(g) for g in im.grid) for im in images)
-        print(f"[vision] {len(images)} image(s) grids={grids} rows={mm.image_tokens} "
-              f"delta={mm.delta} sources={','.join(im.source for im in images)}", flush=True)
+        print(f"[vision] {len(images)} image(s) {len(audios or ())} audio(s) grids={grids} "
+              f"rows={mm.image_tokens} delta={mm.delta}", flush=True)
     return torch.tensor(ids, dtype=torch.long, device=prompt.device), mm
 
 
@@ -9708,10 +9714,19 @@ def _card_facts() -> dict:
     """What the loader serves, for the model card (server/model_card.py): the pack, the window,
     the default output limit, the vision tower, the effort levels' caps, the image cap."""
     w = weights_profile()
-    return {"pack": w.get("name") or w.get("format"), "max_len": STATE.get("max_len"),
-            "max_output": STATE.get("default_max_tokens"), "vision": STATE.get("vision") is not None,
-            "effort_caps": _effort_caps(), "label": served_name(), "loaded": True,
-            "max_images": (STATE.get("image_limits") or images_mod.Limits()).max_images}
+    out = {"pack": w.get("name") or w.get("format"), "max_len": STATE.get("max_len"),
+           "max_output": STATE.get("default_max_tokens"), "vision": STATE.get("vision") is not None,
+           "effort_caps": _effort_caps(), "label": served_name(), "loaded": True,
+           "max_images": (STATE.get("image_limits") or images_mod.Limits()).max_images}
+    omni = STATE.get("omni_caps")
+    if isinstance(omni, dict) and omni:
+        omni_live = dict(omni)
+        voices = STATE.get("voices")
+        if voices is not None:
+            omni_live["voices"] = voices.list_ids()
+            omni_live["default_voice"] = voices.default_id
+        out["omni_caps"] = omni_live
+    return out
 
 
 def _effort_caps() -> dict:
@@ -11259,6 +11274,14 @@ class Handler(BaseHTTPRequestHandler):
             # SRV-741: what replicas compare before they serve one model (server/identity.py); the
             # caller rule of /v1/models
             return self._json(*identity_mod.answer(STATE, served_name, weights_profile))
+        if path == "/v1/realtime":
+            return omni_realtime_mod.upgrade_and_serve(self, STATE.get("duplex"))
+        if path == "/v1/voices":
+            voices = STATE.get("voices")
+            if voices is None:
+                return self._json(501, {"error": {"message": "voices not available for loaded model",
+                                                  "type": "not_implemented"}})
+            return self._json(200, voices.list_records())
         if path == "/v1/models":
             # with an extension that lists models (the conductor's `TandemLLM`), those alone: the raw
             # engine's name is a hidden alias (ENG-413 WP3a: the extension's `models`)
@@ -11331,6 +11354,15 @@ class Handler(BaseHTTPRequestHandler):
         if self._chat("DELETE"):
             return
         path = self.path.split("?")[0].rstrip("/")
+        if path.startswith("/v1/voices/"):
+            voices = STATE.get("voices")
+            if voices is None:
+                return self._json(501, {"error": {"message": "voices not available for loaded model",
+                                                  "type": "not_implemented"}})
+            from urllib.parse import unquote
+            vid = unquote(path[len("/v1/voices/"):])
+            code, res = voices.delete(vid)
+            return self._json(code, res)
         if path == "/v1/dashboard/session":
             return self._session("DELETE")
         if path.startswith("/v1/conductor/memory/notes"):
@@ -11464,6 +11496,19 @@ class Handler(BaseHTTPRequestHandler):
                 _account(rec)
             return self._json(400, {"error": {"message": f"bad json: {exc}",
                                               "type": "invalid_request_error"}})
+        if path == "/v1/voices":
+            voices = STATE.get("voices")
+            if voices is None:
+                return self._json(501, {"error": {"message": "voices not available for loaded model",
+                                                  "type": "not_implemented"}})
+            code, res = voices.register(body)
+            return self._json(code, res)
+        if path == "/v1/voices/preview":
+            if isinstance(body, dict) and not body.get("input"):
+                body = dict(body, input="Hello, this is a preview of the selected voice.")
+            return self._handle_speech(body)
+        if path == "/v1/audio/speech":
+            return self._handle_speech(body)
         if path == "/v1/dashboard/session":
             return self._session("POST", body)
         if path in ("/v1/tokenize", "/tokenize"):
@@ -11605,6 +11650,110 @@ class Handler(BaseHTTPRequestHandler):
                 burst.settle(self._burst_tok)
                 burst.answered(asked)
             self._burst_tok = None
+
+    def _handle_speech(self, body) -> None:
+        """Generic `POST /v1/audio/speech` and `/v1/voices/preview` endpoint."""
+        eng = STATE.get("engine")
+        voices = STATE.get("voices")
+        synth = getattr(eng, "synthesize_speech", None) if eng is not None else None
+        if synth is None or STATE.get("tts") is None:
+            return self._json(501, {"error": {"message": "speech synthesis not available for loaded model",
+                                              "type": "not_implemented"}})
+        if not isinstance(body, dict):
+            return self._json(400, {"error": {"message": "request body must be a JSON object",
+                                              "type": "invalid_request_error"}})
+        text = body.get("input")
+        if not isinstance(text, str) or not text.strip():
+            return self._json(400, {"error": {"message": "missing non-empty input text",
+                                              "type": "invalid_request_error", "param": "input"}})
+        fmt = str(body.get("response_format") or "wav").lower()
+        want_stream = bool(body.get("stream")) or fmt == "pcm_stream"
+        if fmt not in ("wav", "pcm", "pcm_stream", "codes", "json"):
+            return self._json(400, {"error": {"message": f"unsupported response_format {fmt!r}",
+                                              "type": "invalid_request_error", "param": "response_format"}})
+        voice_snap = None
+        if voices is not None:
+            try:
+                voice_snap = voices.resolve_request(body)
+            except ValueError as exc:
+                return self._json(400, {"error": {"message": str(exc),
+                                                  "type": "invalid_request_error", "param": "voice"}})
+        max_tokens = body.get("max_tokens")
+        greedy = bool(body.get("greedy", False))
+        seed = body.get("seed")
+        if seed is not None:
+            try:
+                seed = int(seed)
+            except (TypeError, ValueError):
+                return self._json(400, {"error": {"message": "seed must be an integer",
+                                                  "type": "invalid_request_error", "param": "seed"}})
+        if want_stream:
+            cancel = threading.Event()
+            headers_sent = [False]
+            vid = voice_snap.id if voice_snap is not None else "default"
+
+            def _write_chunk(pcm: bytes) -> None:
+                if not pcm or cancel.is_set():
+                    return
+                try:
+                    if not headers_sent[0]:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "audio/pcm")
+                        self.send_header("Transfer-Encoding", "chunked")
+                        self.send_header("X-Audio-Sample-Rate", "24000")
+                        self.send_header("X-Audio-Channels", "1")
+                        self.send_header("X-Audio-Format", "pcm_s16le")
+                        self.send_header("X-Voice-Id", vid)
+                        self.end_headers()
+                        headers_sent[0] = True
+                    self.wfile.write(f"{len(pcm):x}\r\n".encode("ascii") + pcm + b"\r\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    cancel.set()
+                    self.close_connection = True
+
+            try:
+                with LOCK:
+                    synth(text, voice_snap=voice_snap, response_format="pcm_stream",
+                          max_tokens=max_tokens, greedy=greedy, seed=seed,
+                          cancel_event=cancel, on_pcm_chunk=_write_chunk)
+                if headers_sent[0] and not cancel.is_set():
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                elif not headers_sent[0]:
+                    return self._json(500, {"error": {"message": "empty speech stream", "type": "server_error"}})
+            except ValueError as exc:
+                if not headers_sent[0]:
+                    return self._json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+            except Exception as exc:                               # noqa: BLE001
+                if not headers_sent[0]:
+                    return self._json(500, {"error": {"message": str(exc), "type": "server_error"}})
+            return
+
+        try:
+            with LOCK:
+                res = synth(text, voice_snap=voice_snap, response_format=fmt,
+                            max_tokens=max_tokens, greedy=greedy, seed=seed)
+        except ValueError as exc:
+            return self._json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+        except Exception as exc:                                   # noqa: BLE001
+            return self._json(500, {"error": {"message": str(exc), "type": "server_error"}})
+
+        if fmt in ("codes", "json"):
+            return self._json(200, {"voice": res["voice"], "codes": res["codes"],
+                                    "count": len(res["codes"])})
+        raw = res["bytes"]
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", res["content_type"])
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("X-Audio-Sample-Rate", "24000")
+            self.send_header("X-Audio-Channels", "1")
+            self.send_header("X-Voice-Id", str(res["voice"]))
+            self.end_headers()
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
 
     def _loop_escape(self, body: dict, plan, rec, sampler, cid: str):
         """SRV-475: this request's sampling under the profile's `sampling` section. While the
@@ -11838,8 +11987,9 @@ class Handler(BaseHTTPRequestHandler):
         # a field this engine cannot serve as asked is a 400 that names it, never a silent
         # ignore (server/compat.py holds the disposition of every OpenAI field).
         structured = bool(STATE.get("structured_outputs", True))
+        audio_out_ok = (STATE.get("tts") is not None and STATE.get("vocoder") is not None)
         try:
-            compat.check(body, chat, structured=structured)
+            compat.check(body, chat, structured=structured, audio_out=audio_out_ok)
             # the client's thinking budget, whichever shape it came in (server/api/thinking.py)
             client = thinking_mod.read(body, _effort_caps())
             # the document a request asks for (response_format, structured_outputs); tool_choice
@@ -11865,6 +12015,7 @@ class Handler(BaseHTTPRequestHandler):
         # a request's images are fetched, decoded and preprocessed here, before it
         # queues -- host work, and a bad image is the client's 400, not a queue slot
         images: list = []
+        audios: list = []
         left_out = 0
         if chat:
             try:
@@ -11873,6 +12024,10 @@ class Handler(BaseHTTPRequestHandler):
                     act_budget=int(STATE.get("image_act_budget") or 0),
                     act_bytes=(STATE["vision"].activation_bytes if STATE.get("vision") else None))
             except images_mod.ImageRefusal as exc:
+                return self._json(400, exc.body())
+            try:
+                audios = omni_audio_mod.collect(body, STATE.get("audio_encoder"))
+            except omni_audio_mod.AudioRefusal as exc:
                 return self._json(400, exc.body())
             rec.images = len(images)
             left_out = getattr(images, "left_out", 0)
@@ -12865,18 +13020,18 @@ class Handler(BaseHTTPRequestHandler):
             # what the client sent, without the router's notes or the monitor's: the suffix store
             client_ids = clean_ids or client_ids
             mm = None
-            if images:
+            if images or audios:
                 try:
                     n_text = int(prompt.numel())
                     text_prompt = prompt
-                    prompt, mm = _mm_prompt(prompt, images, rec)
+                    prompt, mm = _mm_prompt(prompt, images, rec, audios=audios)
                     if snaps is not None and snaps.pos is not None:
                         snaps.pos += int(prompt.numel()) - n_text   # the images sit before it
                 except ValueError as exc:
                     return self._json(400, {"error": {"message": str(exc),
                                                       "type": "invalid_request_error",
                                                       "param": "messages"}})
-                if MM_END == "on" and res_ is not None and comp is None and not guest and not cold:
+                if images and not audios and MM_END == "on" and res_ is not None and comp is None and not guest and not cold:
                     # SRV-546: the conversation on the NVMe read back, and the end anchor's replay
                     # and alignment, on the expanded key ids (`_mm_end_replay`); SP4's note
                     # (text positions) moves to the rows' coordinates with it
@@ -13559,6 +13714,22 @@ class Handler(BaseHTTPRequestHandler):
                             message["tool_calls"] = d["calls"]
                         if reasoning is not None:
                             message["reasoning_content"] = reasoning
+                        want_audio_out = (
+                            audio_out_ok and isinstance(body.get("modalities"), list)
+                            and "audio" in body["modalities"] and bool((content or "").strip())
+                        )
+                        if want_audio_out:
+                            synth = getattr(STATE.get("engine"), "synthesize_speech", None)
+                            if synth is not None:
+                                a_cfg = body.get("audio") if isinstance(body.get("audio"), dict) else {}
+                                voices = STATE.get("voices")
+                                v_snap = voices.resolve_request(a_cfg) if voices is not None else None
+                                a_fmt = str(a_cfg.get("format") or "wav").lower()
+                                if a_fmt not in ("wav", "pcm"):
+                                    a_fmt = "wav"
+                                a_res = synth(content, voice_snap=v_snap, response_format=a_fmt)
+                                if a_res.get("bytes"):
+                                    message["audio"] = omni_audio_mod.build_chat_audio(a_res["bytes"], content)
                         choices.append({"index": ci, "finish_reason": d["finish"],
                                         "logprobs": ({"content": fmt_lp.chat(entries)}
                                                      if entries is not None else None),
@@ -15863,6 +16034,8 @@ def _load(a) -> None:
         a.served_model = _default_served_model(m.get("path") or a.model, (m.get("serving") or {}).get("weights_info"))
     _serving_state(a, eng, tok, drafter, cfg_eos, rcache, device=m["device"], spec=_arch_of(a.model).spec,
                    **m["serving"], **caches)
+    if STATE.get("duplex") is not None:
+        STATE["duplex"].bind_lock(LOCK)
     _effort_default_note(a)
     led.mark("caches")
     print(f"[server] {m['describe']} loaded in {time.time() - t0:.1f}s", flush=True)
